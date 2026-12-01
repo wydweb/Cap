@@ -17,8 +17,6 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
-  schedule:
-    - cron: "23 3 * * *"
   push:
     branches:
       - main

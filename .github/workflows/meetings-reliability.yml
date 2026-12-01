@@ -22,8 +22,6 @@ on:
       - "apps/desktop-gpui/tests/fixtures/meetings/**"
       - "scripts/ci/meetings/**"
       - ".github/workflows/meetings-reliability.yml"
-  schedule:
-    - cron: "10 5 * * *"
   workflow_dispatch:
 
 permissions:

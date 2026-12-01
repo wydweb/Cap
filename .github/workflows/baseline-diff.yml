@@ -8,8 +8,6 @@ on:
     workflows: ["Engine verify", "Verify recording (real capture)"]
     types: [completed]
     branches: [main]
-  schedule:
-    - cron: "17 2 * * 1"
   workflow_dispatch:
     inputs:
       main-run:

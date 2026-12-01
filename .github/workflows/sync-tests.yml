@@ -14,8 +14,6 @@ name: A/V Sync Tests
 on:
   merge_group:
   workflow_dispatch:
-  schedule:
-    - cron: "0 5 * * *"
   pull_request:
     paths:
       - "crates/recording/**"

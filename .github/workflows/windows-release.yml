@@ -100,7 +100,10 @@ jobs:
           "@ | Set-Content .env
 
       - name: Prepare native dependencies
-        run: bun run cap-setup
+        shell: bash
+        run: |
+          unset PSModulePath
+          bun run cap-setup
 
       - name: Build desktop sidecars
         shell: bash

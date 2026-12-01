@@ -111,12 +111,14 @@ impl CursorCropMap {
     }
 }
 
+#[derive(PartialEq)]
 struct TimedCursorCropMap {
     start: f64,
     end: f64,
     crop: Option<CursorCropMap>,
 }
 
+#[derive(PartialEq)]
 struct CursorCropMaps {
     base: Option<CursorCropMap>,
     styles: Vec<TimedCursorCropMap>,
@@ -183,9 +185,41 @@ impl CursorCropMaps {
     }
 }
 
+struct ClusterCenters {
+    clusters: Vec<ClickCluster>,
+    time_ordered: bool,
+}
+
+impl ClusterCenters {
+    fn new(clusters: Vec<ClickCluster>) -> Self {
+        let time_ordered =
+            clusters.is_sorted_by(|left, right| left.start_time_ms <= right.start_time_ms);
+        Self {
+            clusters,
+            time_ordered,
+        }
+    }
+
+    fn center_at(&self, time_ms: f64) -> Option<(f64, f64)> {
+        if self.time_ordered {
+            let through_time = self
+                .clusters
+                .partition_point(|cluster| cluster.start_time_ms <= time_ms);
+            self.clusters.get(through_time.saturating_sub(1))
+        } else {
+            self.clusters
+                .iter()
+                .rev()
+                .find(|cluster| cluster.start_time_ms <= time_ms)
+                .or_else(|| self.clusters.first())
+        }
+        .map(ClickCluster::center)
+    }
+}
+
 struct CroppedClusters {
     crop: Option<CursorCropMap>,
-    clusters: Vec<ClickCluster>,
+    clusters: ClusterCenters,
 }
 
 struct TimedClusterVariant {
@@ -195,7 +229,7 @@ struct TimedClusterVariant {
 }
 
 enum ZoomClusters {
-    Static(Vec<ClickCluster>),
+    Static(ClusterCenters),
     Styled {
         variants: Vec<CroppedClusters>,
         styles: Vec<TimedClusterVariant>,
@@ -205,19 +239,21 @@ enum ZoomClusters {
 impl ZoomClusters {
     fn new(
         cursor_events: &CursorEvents,
+        moves_time_ordered: bool,
         recording_start: f64,
         recording_end: f64,
         segment: &ZoomSegment,
         crops: &CursorCropMaps,
     ) -> Self {
         let build = |crop| {
-            build_clusters(
+            ClusterCenters::new(build_clusters(
                 cursor_events,
+                moves_time_ordered,
                 recording_start,
                 recording_end,
                 segment.amount,
                 crop,
-            )
+            ))
         };
         let base = build(crops.base);
         let overlaps =
@@ -273,7 +309,7 @@ impl ZoomClusters {
                 &variants[variant].clusters
             }
         };
-        cluster_center_at_time(clusters, recording_ms)
+        clusters.center_at(recording_ms)
     }
 }
 
@@ -330,6 +366,7 @@ impl ClickCluster {
 /// need no separate pass.
 pub(crate) fn build_clusters(
     cursor_events: &CursorEvents,
+    moves_time_ordered: bool,
     segment_start_secs: f64,
     segment_end_secs: f64,
     zoom_amount: f64,
@@ -351,27 +388,43 @@ pub(crate) fn build_clusters(
         m.x.is_finite() && m.y.is_finite() && m.time_ms.is_finite()
     };
 
-    let events_in_range: Vec<&cap_project::CursorMoveEvent> = cursor_events
-        .moves
+    // The narrowed slices only drop moves the filters below would reject, so
+    // the filters stay and NaN bounds still match a full scan.
+    let moves = cursor_events.moves.as_slice();
+    let (range_moves, moves_until_start, moves_from_start) = if moves_time_ordered {
+        let from_start = moves.partition_point(|m| m.time_ms < start_ms);
+        let through_end = moves
+            .partition_point(|m| m.time_ms <= end_ms)
+            .max(from_start);
+        let through_start = moves.partition_point(|m| m.time_ms <= start_ms);
+        (
+            &moves[from_start..through_end],
+            &moves[..through_start],
+            &moves[from_start..],
+        )
+    } else {
+        (moves, moves, moves)
+    };
+
+    let events_in_range: Vec<&cap_project::CursorMoveEvent> = range_moves
         .iter()
         .filter(finite)
         .filter(|m| m.time_ms >= start_ms && m.time_ms <= end_ms)
         .collect();
 
+    let previous = moves_until_start
+        .iter()
+        .filter(finite)
+        .rev()
+        .find(|m| m.time_ms <= start_ms);
+
     if events_in_range.is_empty() {
-        let fallback = cursor_events
-            .moves
-            .iter()
-            .filter(finite)
-            .rev()
-            .find(|m| m.time_ms <= start_ms)
-            .or_else(|| {
-                cursor_events
-                    .moves
-                    .iter()
-                    .filter(finite)
-                    .find(|m| m.time_ms >= start_ms)
-            });
+        let fallback = previous.or_else(|| {
+            moves_from_start
+                .iter()
+                .filter(finite)
+                .find(|m| m.time_ms >= start_ms)
+        });
 
         if let Some(evt) = fallback {
             let (x, y) = map_uv(evt.x, evt.y);
@@ -380,12 +433,16 @@ pub(crate) fn build_clusters(
         return vec![];
     }
 
+    let mut events = previous
+        .filter(|_| events_in_range[0].time_ms > start_ms)
+        .into_iter()
+        .chain(events_in_range);
     let mut clusters = Vec::new();
-    let first = events_in_range[0];
+    let first = events.next().unwrap();
     let (first_x, first_y) = map_uv(first.x, first.y);
     let mut current = ClickCluster::new(first_x, first_y, first.time_ms);
 
-    for evt in &events_in_range[1..] {
+    for evt in events {
         let (x, y) = map_uv(evt.x, evt.y);
         if current.can_add(x, y, cluster_w, cluster_h) {
             current.add(x, y, evt.time_ms);
@@ -399,27 +456,14 @@ pub(crate) fn build_clusters(
     clusters
 }
 
-/// The active cluster at `time_ms` (RECORDING time) is the last cluster whose
-/// first event time is <= t; the spring smooths the discrete re-aims.
-pub(crate) fn cluster_center_at_time(
-    clusters: &[ClickCluster],
-    time_ms: f64,
-) -> Option<(f64, f64)> {
-    clusters
-        .iter()
-        .rev()
-        .find(|c| c.start_time_ms <= time_ms)
-        .or_else(|| clusters.first())
-        .map(|c| c.center())
-}
-
 /// One entry of the timeline-time -> recording-time mapping derived from
 /// [`TimelineConfiguration::get_segment_time`]'s accumulation logic.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct TimeMapSegment {
     timeline_start: f64,
     timeline_end: f64,
     recording_start: f64,
+    recording_end: f64,
     timescale: f64,
     recording_clip: u32,
 }
@@ -445,6 +489,7 @@ fn build_time_map(timeline: Option<&TimelineConfiguration>) -> Vec<TimeMapSegmen
             timeline_start: accum,
             timeline_end: accum + duration,
             recording_start: segment.start,
+            recording_end: segment.end,
             timescale: segment.timescale,
             recording_clip: segment.recording_clip,
         });
@@ -478,6 +523,7 @@ fn build_time_map(timeline: Option<&TimelineConfiguration>) -> Vec<TimeMapSegmen
                     timeline_start: piece_start_out,
                     timeline_end: hold_start,
                     recording_start: piece_start_rec,
+                    recording_end: piece_start_rec + len * segment.timescale,
                     timescale: segment.timescale,
                     recording_clip: segment.recording_clip,
                 });
@@ -490,6 +536,7 @@ fn build_time_map(timeline: Option<&TimelineConfiguration>) -> Vec<TimeMapSegmen
                 timeline_start: piece_start_out,
                 timeline_end: piece_start_out + hold_len,
                 recording_start: piece_start_rec,
+                recording_end: piece_start_rec,
                 timescale: 0.0,
                 recording_clip: segment.recording_clip,
             });
@@ -502,12 +549,35 @@ fn build_time_map(timeline: Option<&TimelineConfiguration>) -> Vec<TimeMapSegmen
                 timeline_start: piece_start_out,
                 timeline_end: piece_start_out + remaining,
                 recording_start: piece_start_rec,
+                recording_end: segment.recording_end,
                 timescale: segment.timescale,
                 recording_clip: segment.recording_clip,
             });
         }
     }
     out
+}
+
+fn ordered_time_map(map: &[TimeMapSegment]) -> bool {
+    map.iter()
+        .all(|segment| segment.timeline_start.is_finite() && segment.timeline_end.is_finite())
+        && map.windows(2).all(|pair| {
+            pair[0].timeline_start <= pair[1].timeline_start
+                && pair[0].timeline_end <= pair[1].timeline_end
+        })
+}
+
+fn time_map_at(map: &[TimeMapSegment], time: f64, ordered: bool) -> &[TimeMapSegment] {
+    if !ordered || !time.is_finite() {
+        return map;
+    }
+    let first = map.partition_point(|segment| segment.timeline_end <= time);
+    let end = map.partition_point(|segment| segment.timeline_start <= time);
+    if first < end && time > map[first].timeline_start {
+        &map[first..end]
+    } else {
+        map
+    }
 }
 
 /// Maps a timeline timestamp to recording seconds. Identity when no timeline
@@ -552,6 +622,98 @@ fn map_timeline_to_recording_secs(
     last.recording_start + (last.timeline_end - last.timeline_start) * last.timescale
 }
 
+fn cursor_events_across_cut(
+    time_map: &[TimeMapSegment],
+    segment: &ZoomSegment,
+    recording_clip: Option<u32>,
+    cursor_events: &CursorEvents,
+) -> Option<(CursorEvents, f64, f64)> {
+    // A zoom ending exactly at a cut maps its end into the incoming range, so
+    // the span starting there still counts as a cut even though it adds no time.
+    let spans: Vec<_> = time_map
+        .iter()
+        .filter(|span| span.timeline_start <= segment.end && span.timeline_end > segment.start)
+        .collect();
+    let continues = |span: &TimeMapSegment, next: &TimeMapSegment| {
+        span.recording_clip == next.recording_clip && span.recording_end == next.recording_start
+    };
+    if spans.windows(2).all(|pair| continues(pair[0], pair[1])) {
+        return None;
+    }
+    let ranges: Vec<_> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| {
+            span.timeline_start < segment.end
+                && recording_clip.is_none_or(|clip| span.recording_clip == clip)
+        })
+        .map(|(index, span)| {
+            let to_recording_ms = |timeline_secs: f64| {
+                (span.recording_start + (timeline_secs - span.timeline_start) * span.timescale)
+                    * 1000.0
+            };
+            (
+                to_recording_ms(segment.start.max(span.timeline_start)),
+                to_recording_ms(segment.end.min(span.timeline_end)),
+                // The end is inclusive unless it is the cut-out instant.
+                segment.end < span.timeline_end
+                    || spans
+                        .get(index + 1)
+                        .is_some_and(|next| continues(span, next)),
+            )
+        })
+        .collect();
+    if ranges.is_empty() {
+        return None;
+    }
+    let recording_start = ranges
+        .iter()
+        .map(|range| range.0)
+        .fold(f64::INFINITY, f64::min)
+        / 1000.0;
+    let recording_end = ranges
+        .iter()
+        .map(|range| range.1)
+        .fold(f64::NEG_INFINITY, f64::max)
+        / 1000.0;
+    let finite_moves = cursor_events
+        .moves
+        .iter()
+        .filter(|event| event.x.is_finite() && event.y.is_finite() && event.time_ms.is_finite());
+    // The cursor shown when a kept range starts is the last position at or
+    // before it, even if that move was cut out.
+    let carried = ranges.iter().filter_map(|&(start_ms, ..)| {
+        finite_moves
+            .clone()
+            .filter(|event| event.time_ms <= start_ms)
+            .max_by(|a, b| a.time_ms.total_cmp(&b.time_ms))
+            .map(|event| cap_project::CursorMoveEvent {
+                time_ms: start_ms,
+                ..event.clone()
+            })
+    });
+    let mut moves: Vec<_> = finite_moves
+        .clone()
+        .filter(|event| {
+            ranges.iter().any(|&(start_ms, end_ms, closed)| {
+                event.time_ms > start_ms
+                    && (event.time_ms < end_ms || closed && event.time_ms == end_ms)
+            })
+        })
+        .cloned()
+        .chain(carried)
+        .collect();
+    moves.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
+    Some((
+        CursorEvents {
+            moves,
+            clicks: Vec::new(),
+        },
+        recording_start,
+        recording_end,
+    ))
+}
+
 /// One precomputed step. Sample times are implicit: `samples[i]` is the state
 /// at `i * STEP_MS`, so lookup is pure index math.
 #[derive(Clone, Copy, Debug)]
@@ -580,6 +742,64 @@ struct StepTargets {
     snap: bool,
 }
 
+/// Segments with a NaN bound can never be active, so they are left out of the
+/// binary-searched index.
+#[derive(Default)]
+struct ZoomSegmentIndex {
+    ordered: Vec<usize>,
+    starts: Vec<f64>,
+    /// Running maximum of `end`, so the first entry reaching `t` is also the
+    /// first segment whose own end reaches `t`.
+    max_ends: Vec<f64>,
+    instant_windows: Vec<(f64, f64)>,
+}
+
+impl ZoomSegmentIndex {
+    fn new(zoom_segments: &[ZoomSegment]) -> Self {
+        let mut index = Self::default();
+        let mut max_end = f64::NEG_INFINITY;
+        for (i, segment) in zoom_segments.iter().enumerate() {
+            if segment.instant_animation {
+                index.instant_windows.push((
+                    segment.start - INSTANT_SNAP_WINDOW_SECS,
+                    segment.end + INSTANT_SNAP_WINDOW_SECS,
+                ));
+            }
+            if segment.start.is_nan() || segment.end.is_nan() {
+                continue;
+            }
+            max_end = max_end.max(segment.end);
+            index.ordered.push(i);
+            index.starts.push(segment.start);
+            index.max_ends.push(max_end);
+        }
+        index
+    }
+
+    /// Same active predicate `SegmentsCursor` used: (start, end].
+    fn active_at(&self, timeline_secs: f64) -> Option<usize> {
+        let started = self.starts.partition_point(|&start| timeline_secs > start);
+        let first_reaching = self
+            .max_ends
+            .partition_point(|&max_end| max_end < timeline_secs);
+        (first_reaching < started).then(|| self.ordered[first_reaching])
+    }
+
+    fn snaps_at(&self, timeline_secs: f64) -> bool {
+        self.instant_windows
+            .iter()
+            .any(|&(start, end)| timeline_secs >= start && timeline_secs <= end)
+    }
+
+    fn starting_within(&self, timeline_secs: f64, lead_secs: f64) -> Option<usize> {
+        let next = self.starts.partition_point(|&start| start < timeline_secs);
+        self.starts
+            .get(next)
+            .filter(|&&start| start - timeline_secs <= lead_secs)
+            .map(|_| self.ordered[next])
+    }
+}
+
 /// Deterministic, lazily precomputed zoom transform timeline.
 ///
 /// Construction is cheap (clusters only); integration happens on demand via
@@ -590,12 +810,15 @@ pub struct ZoomTransformTimeline {
     samples: Vec<TimelineSample>,
     state: Option<PrecomputeState>,
     zoom_segments: Vec<ZoomSegment>,
+    segment_index: ZoomSegmentIndex,
     /// Parallel to `zoom_segments`: prebuilt clusters (RECORDING-time ms) for
     /// Auto segments, `None` for Manual ones.
     clusters: Vec<Option<ZoomClusters>>,
     time_map: Vec<TimeMapSegment>,
+    time_map_ordered: bool,
     recording_clip: Option<u32>,
     prefer_outgoing: bool,
+    lead_in_secs: f64,
     /// Total number of samples covering [0, duration] plus one lerp partner.
     total_samples: usize,
 }
@@ -646,12 +869,20 @@ impl ZoomTransformTimeline {
         } = selection;
         let mut zoom_segments = zoom_segments.to_vec();
         zoom_segments.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+        let segment_index = ZoomSegmentIndex::new(&zoom_segments);
+        let moves_time_ordered = zoom_segments
+            .iter()
+            .any(|segment| matches!(segment.mode, ZoomMode::Auto))
+            && cursor_events
+                .moves
+                .is_sorted_by(|a, b| a.time_ms <= b.time_ms);
 
         let time_map = if zoom_segments.is_empty() {
             Vec::new()
         } else {
             build_time_map(timeline)
         };
+        let time_map_ordered = ordered_time_map(&time_map);
         let clusters = zoom_segments
             .iter()
             .map(|segment| match segment.mode {
@@ -669,8 +900,15 @@ impl ZoomTransformTimeline {
                         prefer_outgoing,
                     )
                     .max(recording_start);
+                    let cut =
+                        cursor_events_across_cut(&time_map, segment, recording_clip, cursor_events);
+                    let (events, recording_start, recording_end) = match &cut {
+                        Some((events, start, end)) => (events, *start, *end),
+                        None => (cursor_events, recording_start, recording_end),
+                    };
                     Some(ZoomClusters::new(
-                        cursor_events,
+                        events,
+                        moves_time_ordered || cut.is_some(),
                         recording_start,
                         recording_end,
                         segment,
@@ -688,16 +926,24 @@ impl ZoomTransformTimeline {
         };
         // One sample per step across the duration, plus one trailing sample so
         // a lookup right at the end always has a lerp partner.
-        let total_samples = (duration_secs * 1000.0 / STEP_MS).ceil() as usize + 2;
+        let total_samples = ((duration_secs * 1000.0 / STEP_MS).ceil() as usize).saturating_add(2);
+        let lead_in_secs = if spring.start_zooms_early {
+            ScreenMovementSpring::EARLY_START_SECS
+        } else {
+            0.0
+        };
         if zoom_segments.is_empty() {
             return Self {
                 samples: Vec::new(),
                 state: None,
                 zoom_segments,
+                segment_index,
                 clusters,
                 time_map,
+                time_map_ordered,
                 recording_clip,
                 prefer_outgoing,
+                lead_in_secs,
                 total_samples: 1,
             };
         }
@@ -712,16 +958,21 @@ impl ZoomTransformTimeline {
             samples: Vec::new(),
             state: None,
             zoom_segments,
+            segment_index,
             clusters,
             time_map,
+            time_map_ordered,
             recording_clip,
             prefer_outgoing,
+            lead_in_secs,
             total_samples,
         };
 
         // Seed the simulations at rest on the t=0 target so the very first
         // frame is already correct and `samples` is never empty.
-        let initial = timeline.targets_at(0.0, XY::new(0.5, 0.5));
+        // Seeded without the lead-in: a zoom starting within it still has to
+        // animate in from the unzoomed opening frame.
+        let initial = timeline.targets_with_lead(0.0, XY::new(0.5, 0.5), 0.0);
         let mut center_sim = SpringMassDamperSimulation::new(spring_config);
         center_sim.set_position(initial.center);
         center_sim.set_velocity(XY::new(0.0, 0.0));
@@ -747,6 +998,39 @@ impl ZoomTransformTimeline {
             held_center_target: initial.center,
         });
         timeline
+    }
+
+    /// Whether a project edit can keep zoom samples for unchanged recording
+    /// data, screen dimensions, clip selection, and explicit duration.
+    pub fn project_inputs_match(
+        before: &ProjectConfiguration,
+        after: &ProjectConfiguration,
+        screen_size: XY<u32>,
+    ) -> bool {
+        let before_timeline = before.timeline.as_ref();
+        let after_timeline = after.timeline.as_ref();
+        let before_zooms = before_timeline
+            .map(|timeline| timeline.zoom_segments.as_slice())
+            .unwrap_or_default();
+        let after_zooms = after_timeline
+            .map(|timeline| timeline.zoom_segments.as_slice())
+            .unwrap_or_default();
+        let had_outgoing = before_timeline.is_some_and(|timeline| !timeline.transitions.is_empty());
+        let needs_outgoing =
+            after_timeline.is_some_and(|timeline| !timeline.transitions.is_empty());
+        if before_zooms != after_zooms || had_outgoing != needs_outgoing {
+            return false;
+        }
+        if before_zooms.is_empty() {
+            return true;
+        }
+
+        before.screen_movement_spring == after.screen_movement_spring
+            && before_timeline.map(TimelineConfiguration::duration)
+                == after_timeline.map(TimelineConfiguration::duration)
+            && build_time_map(before_timeline) == build_time_map(after_timeline)
+            && CursorCropMaps::from_project(before, screen_size)
+                == CursorCropMaps::from_project(after, screen_size)
     }
 
     /// Convenience constructor pulling zoom segments, edit mapping, spring
@@ -839,7 +1123,9 @@ impl ZoomTransformTimeline {
         }
         let need_ms = (f64::from(timeline_secs).max(0.0)) * 1000.0;
         // +2: floor index plus its lerp partner.
-        let need_samples = ((need_ms / STEP_MS).ceil() as usize + 2).min(self.total_samples);
+        let need_samples = ((need_ms / STEP_MS).ceil() as usize)
+            .saturating_add(2)
+            .min(self.total_samples);
         while self.samples.len() < need_samples && self.state.is_some() {
             self.advance_one_step();
         }
@@ -976,21 +1262,33 @@ impl ZoomTransformTimeline {
     }
 
     fn targets_at(&self, timeline_secs: f64, held_center: XY<f32>) -> StepTargets {
-        // Same active predicate `SegmentsCursor` used: (start, end].
-        let active = self
-            .zoom_segments
-            .iter()
-            .position(|s| timeline_secs > s.start && timeline_secs <= s.end);
+        self.targets_with_lead(timeline_secs, held_center, self.lead_in_secs)
+    }
 
-        let snap = self.zoom_segments.iter().any(|s| {
-            s.instant_animation
-                && timeline_secs >= s.start - INSTANT_SNAP_WINDOW_SECS
-                && timeline_secs <= s.end + INSTANT_SNAP_WINDOW_SECS
+    fn targets_with_lead(
+        &self,
+        timeline_secs: f64,
+        held_center: XY<f32>,
+        lead_in_secs: f64,
+    ) -> StepTargets {
+        let snap = self.segment_index.snaps_at(timeline_secs);
+        let active = self.segment_index.active_at(timeline_secs).or_else(|| {
+            // An early zoom aims at the upcoming segment's framing; instant
+            // segments keep their cut.
+            (lead_in_secs > 0.0 && !snap)
+                .then(|| {
+                    self.segment_index
+                        .starting_within(timeline_secs, lead_in_secs)
+                })
+                .flatten()
+                .filter(|&index| !self.zoom_segments[index].instant_animation)
         });
 
         match active {
             Some(index) => {
                 let segment = &self.zoom_segments[index];
+                // During the lead-in, frame the segment as it opens.
+                let timeline_secs = timeline_secs.max(segment.start);
                 let amount = if segment.amount.is_finite() {
                     segment.amount.max(1.0)
                 } else {
@@ -1002,7 +1300,7 @@ impl ZoomTransformTimeline {
                     }
                     ZoomMode::Auto => {
                         let recording_ms = map_timeline_to_recording_secs(
-                            &self.time_map,
+                            time_map_at(&self.time_map, timeline_secs, self.time_map_ordered),
                             timeline_secs,
                             self.recording_clip,
                             self.prefer_outgoing,
@@ -1106,6 +1404,139 @@ mod tests {
         )
     }
 
+    fn precomputed(
+        segments: &[ZoomSegment],
+        spring: ScreenMovementSpring,
+        duration: f64,
+    ) -> ZoomTransformTimeline {
+        let mut timeline = ZoomTransformTimeline::new(
+            segments,
+            None,
+            &CursorEvents::default(),
+            spring,
+            duration,
+            None,
+        );
+        timeline.precompute();
+        timeline
+    }
+
+    fn amount_at(timeline: &ZoomTransformTimeline, secs: f64) -> f32 {
+        timeline.samples[(secs * 1000.0 / STEP_MS).round() as usize].amount
+    }
+
+    fn early(spring: ScreenMovementSpring) -> ScreenMovementSpring {
+        ScreenMovementSpring {
+            start_zooms_early: true,
+            ..spring
+        }
+    }
+
+    /// Seconds from `start` until the amount first covers `fraction` of the
+    /// way to `target`, and the highest amount reached.
+    fn rise(
+        timeline: &ZoomTransformTimeline,
+        start: f64,
+        target: f32,
+        fraction: f32,
+    ) -> (f64, f32) {
+        let threshold = 1.0 + (target - 1.0) * fraction;
+        let first = timeline
+            .samples
+            .iter()
+            .position(|sample| sample.amount >= threshold)
+            .unwrap();
+        let peak = timeline
+            .samples
+            .iter()
+            .map(|sample| sample.amount)
+            .fold(f32::MIN, f32::max);
+        (first as f64 * STEP_MS / 1000.0 - start, peak)
+    }
+
+    #[test]
+    fn new_project_zoom_is_quicker_without_overshoot() {
+        // New projects reach 90% of a zoom by about 317 ms with no
+        // overshoot; saved projects keep the old spring, about 383 ms.
+        let segments = [manual_segment(0.5, 6.0, 2.0, 0.5, 0.5)];
+        let fresh = precomputed(&segments, ScreenMovementSpring::NEW_PROJECT, 6.0);
+        let (t90, peak) = rise(&fresh, 0.5, 2.0, 0.9);
+        assert!((0.30..=0.33).contains(&t90), "new project t90 {t90}");
+        assert!(peak <= 2.0 + 2e-3, "new project overshoot {peak}");
+
+        let saved = precomputed(&segments, ScreenMovementSpring::default(), 6.0);
+        let (t90, _) = rise(&saved, 0.5, 2.0, 0.9);
+        assert!((0.37..=0.40).contains(&t90), "saved project t90 {t90}");
+    }
+
+    #[test]
+    fn early_zooms_start_ahead_of_their_segment_only_when_on() {
+        let segments = [manual_segment(1.0, 3.0, 2.0, 0.3, 0.6)];
+        for spring in [
+            ScreenMovementSpring::default(),
+            ScreenMovementSpring::NEW_PROJECT,
+        ] {
+            let on_time = precomputed(&segments, spring, 5.0);
+            let early_zoom = precomputed(&segments, early(spring), 5.0);
+
+            assert_eq!(amount_at(&on_time, 0.96), 1.0);
+            assert_eq!(amount_at(&early_zoom, 0.6), 1.0);
+            assert!(amount_at(&early_zoom, 0.8) > 1.0);
+            assert!(amount_at(&early_zoom, 1.0) > amount_at(&on_time, 1.0) + 0.3);
+            // Zooming out is not moved: both leave at the segment end.
+            assert!((amount_at(&early_zoom, 2.96) - amount_at(&on_time, 2.96)).abs() < 1e-3);
+            for secs in [3.2, 3.5, 4.0, 4.9] {
+                assert!(
+                    (amount_at(&early_zoom, secs) - amount_at(&on_time, secs)).abs() < 1e-3,
+                    "{secs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn early_zooms_near_the_start_still_animate_in() {
+        // Starts before, at and after the lead-in all open unzoomed, and a
+        // start just past the lead-in moves like one just inside it.
+        let spring = early(ScreenMovementSpring::NEW_PROJECT);
+        for start in [0.0, 0.2, 0.35, 0.36, 0.5] {
+            let timeline = precomputed(&[manual_segment(start, 3.0, 2.0, 0.5, 0.5)], spring, 4.0);
+            assert_eq!(timeline.samples[0].amount, 1.0, "start {start}");
+            assert!(amount_at(&timeline, 0.016) < 1.1, "start {start}");
+        }
+        let at_lead = precomputed(&[manual_segment(0.35, 3.0, 2.0, 0.5, 0.5)], spring, 4.0);
+        let after_lead = precomputed(&[manual_segment(0.36, 3.0, 2.0, 0.5, 0.5)], spring, 4.0);
+        assert!((amount_at(&at_lead, 0.6) - amount_at(&after_lead, 0.616)).abs() < 0.05);
+    }
+
+    #[test]
+    fn early_zooms_keep_instant_cuts_and_seek_like_playback() {
+        let mut instant = manual_segment(1.0, 3.0, 2.0, 0.5, 0.5);
+        instant.instant_animation = true;
+        assert_samples_identical(
+            &precomputed(&[instant.clone()], ScreenMovementSpring::NEW_PROJECT, 4.0),
+            &precomputed(&[instant], early(ScreenMovementSpring::NEW_PROJECT), 4.0),
+        );
+
+        let segments = [
+            manual_segment(1.0, 2.0, 2.0, 0.2, 0.2),
+            manual_segment(2.2, 3.0, 1.5, 0.8, 0.8),
+        ];
+        let full = precomputed(&segments, early(ScreenMovementSpring::NEW_PROJECT), 4.0);
+        let mut lazy = ZoomTransformTimeline::new(
+            &segments,
+            None,
+            &CursorEvents::default(),
+            early(ScreenMovementSpring::NEW_PROJECT),
+            4.0,
+            None,
+        );
+        for secs in [2.5_f32, 0.4, 3.9, 1.1] {
+            lazy.ensure_precomputed_until(secs);
+            assert_eq!(lazy.sample(secs).bounds, full.sample(secs).bounds, "{secs}");
+        }
+    }
+
     fn project_with_crop_styles(
         zoom_segments: Vec<ZoomSegment>,
         style_segments: Vec<StyleSegment>,
@@ -1118,6 +1549,7 @@ mod tests {
                 scene_segments: Vec::new(),
                 style_segments,
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
                 mask_segments: Vec::new(),
                 text_segments: Vec::new(),
                 caption_segments: Vec::new(),
@@ -1160,6 +1592,293 @@ mod tests {
     fn follow_center(focus: (f64, f64)) -> XY<f32> {
         let (x, y) = SegmentBounds::calculate_follow_center(focus, 0.25);
         XY::new(x as f32, y as f32)
+    }
+
+    fn project_for_zoom_reuse() -> ProjectConfiguration {
+        let mut project = project_with_crop_styles(
+            vec![auto_segment(0.5, 18.0, 2.0)],
+            vec![crop_style(3.0, 8.0, 0, None)],
+        );
+        let timeline = project.timeline.as_mut().unwrap();
+        timeline.segments = vec![
+            TimelineSegment {
+                end: 10.0,
+                timescale: 1.0,
+                ..Default::default()
+            },
+            TimelineSegment {
+                recording_clip: 1,
+                start: 5.0,
+                end: 15.0,
+                timescale: 1.0,
+                ..Default::default()
+            },
+        ];
+        timeline.transitions.push(ClipTransition {
+            segment_index: 1,
+            kind: ClipTransitionType::CrossFade,
+            duration: 0.5,
+        });
+        timeline.text_segments.push(
+            serde_json::from_value(serde_json::json!({
+                "start": 4.0, "end": 5.0, "layout": "fullscreen"
+            }))
+            .unwrap(),
+        );
+        project
+    }
+
+    #[test]
+    fn narrowed_time_maps_match_full_scans_at_boundaries_and_overlaps() {
+        let span = |start, end, clip| TimeMapSegment {
+            timeline_start: start,
+            timeline_end: end,
+            recording_start: -0.0,
+            recording_end: (end - start) * 1.5,
+            timescale: 1.5,
+            recording_clip: clip,
+        };
+        for map in [
+            vec![],
+            vec![span(0.0, 2.0, 0)],
+            vec![span(0.0, 4.0, 0), span(3.0, 7.0, 1), span(6.0, 10.0, 0)],
+            vec![span(0.0, 10.0, 0), span(1.0, 3.0, 1)],
+            vec![span(3.0, 5.0, 1), span(0.0, 4.0, 0)],
+            vec![span(0.0, 3.0, 0), span(0.0, 4.0, 1)],
+            vec![span(0.0, 2.0, 0), span(3.0, 4.0, 1)],
+            vec![
+                span(0.0, 2.0, 0),
+                TimeMapSegment {
+                    timescale: 0.0,
+                    ..span(2.0, 4.0, 0)
+                },
+                span(4.0, 6.0, 1),
+            ],
+            vec![span(0.0, f64::INFINITY, 0)],
+            vec![span(f64::NAN, 4.0, 0)],
+        ] {
+            let ordered = ordered_time_map(&map);
+            let mut queries = vec![
+                f64::NEG_INFINITY,
+                -1.0,
+                -0.0,
+                0.0,
+                1.5,
+                3.5,
+                8.0,
+                20.0,
+                f64::INFINITY,
+                f64::NAN,
+            ];
+            for segment in &map {
+                for boundary in [segment.timeline_start, segment.timeline_end] {
+                    queries.extend([boundary.next_down(), boundary, boundary.next_up()]);
+                }
+            }
+            for query in queries {
+                let selected = time_map_at(&map, query, ordered);
+                if !ordered || !query.is_finite() {
+                    assert!(std::ptr::eq(selected, map.as_slice()));
+                }
+                for clip in [None, Some(0), Some(1), Some(99)] {
+                    for outgoing in [false, true] {
+                        let expected = map_timeline_to_recording_secs(&map, query, clip, outgoing);
+                        let actual =
+                            map_timeline_to_recording_secs(selected, query, clip, outgoing);
+                        if expected.is_nan() {
+                            assert!(actual.is_nan());
+                        } else {
+                            assert_eq!(
+                                actual.to_bits(),
+                                expected.to_bits(),
+                                "query {query}, clip {clip:?}, outgoing {outgoing}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let map = [span(0.0, 2.0, 0), span(2.0, 4.0, 1), span(4.0, 6.0, 0)];
+        assert_eq!(time_map_at(&map, 3.0, ordered_time_map(&map)).len(), 1);
+    }
+
+    #[test]
+    fn indexed_mapping_preserves_complete_zoom_simulation_samples() {
+        let project = project_for_zoom_reuse();
+        let duration = project.timeline.as_ref().unwrap().duration();
+        let cursor = CursorEvents {
+            moves: vec![
+                move_event(0.0, 0.1, 0.2),
+                move_event(5000.0, 0.4, 0.8),
+                move_event(10000.0, 0.8, 0.3),
+                move_event(20000.0, 0.2, 0.6),
+            ],
+            clicks: vec![click_event(4500.0), click_event(11000.0)],
+        };
+        for clip in [0, 1] {
+            for outgoing in [false, true] {
+                let build = || {
+                    if outgoing {
+                        ZoomTransformTimeline::from_project_for_outgoing_clip(
+                            &project,
+                            &cursor,
+                            duration,
+                            XY::new(1920, 1080),
+                            clip,
+                        )
+                    } else {
+                        ZoomTransformTimeline::from_project_for_clip(
+                            &project,
+                            &cursor,
+                            duration,
+                            XY::new(1920, 1080),
+                            clip,
+                        )
+                    }
+                };
+                let mut expected = build();
+                expected.time_map_ordered = false;
+                let mut actual = build();
+                assert!(actual.time_map_ordered);
+                expected.precompute();
+                actual.precompute();
+                assert_samples_identical(&expected, &actual);
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_project_edits_preserve_incoming_and_outgoing_zoom_samples() {
+        let project = project_for_zoom_reuse();
+        let mut edited = project.clone();
+        edited.background.padding = 24.0;
+        edited.camera.rounding = 0.75;
+        edited.cursor.size = 150;
+        let timeline = edited.timeline.as_mut().unwrap();
+        timeline.segments[0].name = Some("Intro".to_string());
+        timeline.segments[0].volume = Some(0.5);
+        timeline.text_segments[0].content = "Edited title".to_string();
+        timeline.style_segments[0]
+            .overrides
+            .background
+            .as_mut()
+            .unwrap()
+            .rounding = 12.0;
+        let screen = XY::new(1000, 1000);
+        assert!(ZoomTransformTimeline::project_inputs_match(
+            &project, &edited, screen
+        ));
+
+        let cursor = CursorEvents {
+            moves: vec![
+                move_event(0.0, 0.2, 0.8),
+                move_event(4000.0, 0.4, 0.3),
+                move_event(10000.0, 0.9, 0.7),
+                move_event(18000.0, 0.3, 0.2),
+            ],
+            clicks: vec![click_event(1000.0), click_event(7000.0)],
+        };
+        let duration = project.timeline.as_ref().unwrap().duration();
+        for recording_clip in [0, 1] {
+            for outgoing in [false, true] {
+                let build = |project| {
+                    ZoomTransformTimeline::from_project_for_recording_clip(
+                        project,
+                        &cursor,
+                        duration,
+                        screen,
+                        Some(recording_clip),
+                        outgoing,
+                    )
+                };
+                let mut retained = build(&project);
+                retained.ensure_precomputed_until(5.0);
+                let mut rebuilt = build(&edited);
+                for time in [9.0, 4.0, 0.0, 17.0, duration as f32] {
+                    retained.ensure_precomputed_until(time);
+                    rebuilt.ensure_precomputed_until(time);
+                    assert_samples_identical(&retained, &rebuilt);
+                    assert_eq!(retained.sample(time).bounds, rebuilt.sample(time).bounds);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_inputs_invalidate_when_framing_or_timing_changes() {
+        let project = project_for_zoom_reuse();
+        let changes: [fn(&mut ProjectConfiguration); 9] = [
+            |project| project.timeline.as_mut().unwrap().zoom_segments[0].amount = 3.0,
+            |project| project.screen_movement_spring.stiffness += 1.0,
+            |project| {
+                project.background.crop = Some(Crop {
+                    position: XY::new(100, 0),
+                    size: XY::new(500, 1000),
+                });
+            },
+            |project| {
+                project.timeline.as_mut().unwrap().style_segments[0]
+                    .overrides
+                    .background
+                    .as_mut()
+                    .unwrap()
+                    .crop = Some(Crop {
+                    position: XY::new(0, 100),
+                    size: XY::new(1000, 500),
+                });
+            },
+            |project| {
+                let segment = &mut project.timeline.as_mut().unwrap().segments[0];
+                segment.start += 1.0;
+                segment.end += 1.0;
+            },
+            |project| project.timeline.as_mut().unwrap().segments[0].timescale = 2.0,
+            |project| project.timeline.as_mut().unwrap().segments[0].recording_clip = 1,
+            |project| project.timeline.as_mut().unwrap().transitions[0].duration = 0.75,
+            |project| {
+                project.timeline.as_mut().unwrap().text_segments.push(
+                    serde_json::from_value(serde_json::json!({
+                        "start": 12.0, "end": 14.0, "layout": "fullscreen"
+                    }))
+                    .unwrap(),
+                );
+            },
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            let mut edited = project.clone();
+            change(&mut edited);
+            assert!(
+                !ZoomTransformTimeline::project_inputs_match(
+                    &project,
+                    &edited,
+                    XY::new(1000, 1000)
+                ),
+                "change {index} reused stale zoom samples"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_zoom_tracks_still_refresh_outgoing_timeline_availability() {
+        let mut before = project_for_zoom_reuse();
+        before.timeline.as_mut().unwrap().zoom_segments.clear();
+        let mut after = before.clone();
+        after.timeline.as_mut().unwrap().transitions.clear();
+        let screen = XY::new(1000, 1000);
+
+        assert!(!ZoomTransformTimeline::project_inputs_match(
+            &before, &after, screen
+        ));
+        assert!(!ZoomTransformTimeline::project_inputs_match(
+            &after, &before, screen
+        ));
+        let no_transitions = after.clone();
+        after.background.padding = 24.0;
+        assert!(ZoomTransformTimeline::project_inputs_match(
+            &no_transitions,
+            &after,
+            screen
+        ));
     }
 
     #[test]
@@ -1330,6 +2049,7 @@ mod tests {
                 name: None,
                 speed_audio_mode: None,
                 hide_cursor: None,
+                voice_eq: None,
                 volume: None,
             },
             TimelineSegment {
@@ -1340,6 +2060,7 @@ mod tests {
                 name: None,
                 speed_audio_mode: None,
                 hide_cursor: None,
+                voice_eq: None,
                 volume: None,
             },
         ];
@@ -1767,6 +2488,69 @@ mod tests {
     }
 
     #[test]
+    fn auto_zoom_uses_position_at_segment_start_over_earlier_movement() {
+        let cursor = CursorEvents {
+            moves: vec![
+                move_event(0.0, 0.9, 0.9),
+                move_event(2000.0, 0.1, 0.1),
+                move_event(6000.0, 0.9, 0.9),
+            ],
+            clicks: Vec::new(),
+        };
+        for ordered in [false, true] {
+            let clusters = build_clusters(&cursor, ordered, 2.0, 10.0, 2.0, None);
+            assert_eq!(
+                ClusterCenters::new(clusters).center_at(2000.0),
+                Some((0.1, 0.1))
+            );
+        }
+    }
+
+    #[test]
+    fn auto_zoom_keeps_idle_cursor_visible_until_movement_resumes() {
+        for (recording_start, timescale) in [(0.0, 1.0), (10.0, 2.0)] {
+            let segment = auto_segment(2.0, 10.0, 2.0);
+            let mut project = project_with_crop_styles(vec![segment], Vec::new());
+            project.timeline.as_mut().unwrap().segments = vec![TimelineSegment {
+                recording_clip: 0,
+                start: recording_start,
+                end: recording_start + 12.0 * timescale,
+                timescale,
+                name: None,
+                speed_audio_mode: None,
+                hide_cursor: None,
+                voice_eq: None,
+                volume: None,
+            }];
+            let cursor = CursorEvents {
+                moves: vec![
+                    move_event(recording_start * 1000.0, 0.1, 0.1),
+                    move_event((recording_start + 6.0 * timescale) * 1000.0, 0.9, 0.9),
+                ],
+                clicks: Vec::new(),
+            };
+            let mut timeline = ZoomTransformTimeline::from_project_for_clip(
+                &project,
+                &cursor,
+                12.0,
+                XY::new(1920, 1080),
+                0,
+            );
+            timeline.precompute();
+
+            for (time, position) in [(4.0, 0.1), (8.0, 0.9)] {
+                let zoom = timeline.sample(time);
+                let (left, top, size) = visible_viewport(&zoom);
+                assert!(
+                    (left..=left + size).contains(&position)
+                        && (top..=top + size).contains(&position),
+                    "cursor {position} outside viewport at {time}s: {zoom:?}, source start={recording_start}, speed={timescale}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hovering_into_a_corner_re_aims_without_a_click() {
         // Regression for the real-recording report: clicks early near the
         // center, then the cursor HOVERS (no click) into the bottom-right
@@ -2094,6 +2878,360 @@ mod tests {
         );
     }
 
+    fn benchmark_project(duration_secs: f64, zoom_count: usize) -> ProjectConfiguration {
+        let spacing = duration_secs / zoom_count as f64;
+        let zoom_segments = (0..zoom_count)
+            .map(|i| {
+                let start = i as f64 * spacing + spacing * 0.25;
+                auto_segment(start, start + 4.0, 2.0)
+            })
+            .collect();
+        let mut project = project_with_crop_styles(zoom_segments, Vec::new());
+        if let Some(timeline) = project.timeline.as_mut() {
+            timeline.segments.push(TimelineSegment {
+                recording_clip: 0,
+                timescale: 1.0,
+                start: 0.0,
+                end: duration_secs,
+                name: None,
+                speed_audio_mode: None,
+                volume: None,
+                hide_cursor: None,
+                voice_eq: None,
+            });
+        }
+        project
+    }
+
+    fn benchmark_cursor(duration_secs: f64) -> CursorEvents {
+        let moves = (0..(duration_secs * 60.0) as usize)
+            .map(|i| {
+                move_event(
+                    i as f64 * 1000.0 / 60.0,
+                    ((i as f64 * 0.0011).sin() + 1.0) / 2.0,
+                    ((i as f64 * 0.0007).cos() + 1.0) / 2.0,
+                )
+            })
+            .collect();
+        CursorEvents {
+            moves,
+            clicks: Vec::new(),
+        }
+    }
+
+    fn samples_hash(timeline: &ZoomTransformTimeline) -> u64 {
+        timeline
+            .samples
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325, |hash, sample| {
+                [
+                    sample.amount.to_bits(),
+                    sample.center.x.to_bits(),
+                    sample.center.y.to_bits(),
+                    sample.activity.to_bits(),
+                    u32::from(sample.snapped),
+                ]
+                .into_iter()
+                .fold(hash, |hash, word| {
+                    (hash ^ u64::from(word)).wrapping_mul(0x0100_0000_01b3)
+                })
+            })
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --release --ignored --nocapture"]
+    fn benchmark_zoom_timeline_rebuild() {
+        use std::time::{Duration, Instant};
+
+        const RUNS: usize = 15;
+        let screen_size = XY::new(1920, 1080);
+        let percentile = |times: &mut Vec<Duration>, p: f64| {
+            times.sort_unstable();
+            let index = ((times.len() - 1) as f64 * p).round() as usize;
+            times[index].as_secs_f64() * 1000.0
+        };
+
+        println!(
+            "| recording | auto zooms | playhead | build p50 | precompute p50 | rebuild p50 | rebuild p95 | samples hash |"
+        );
+        println!("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |");
+        for (minutes, zoom_count) in [(10.0, 20), (30.0, 60), (60.0, 120)] {
+            let duration_secs = minutes * 60.0;
+            let project = benchmark_project(duration_secs, zoom_count);
+            let cursor = benchmark_cursor(duration_secs);
+            for playhead_fraction in [0.5, 1.0] {
+                let playhead = (duration_secs * playhead_fraction) as f32;
+                let mut build_times = Vec::with_capacity(RUNS);
+                let mut precompute_times = Vec::with_capacity(RUNS);
+                let mut rebuild_times = Vec::with_capacity(RUNS);
+                let mut checksum = 0.0f64;
+                let mut hash = 0;
+                for _ in 0..RUNS {
+                    let build_start = Instant::now();
+                    let mut timeline = ZoomTransformTimeline::from_project_for_clip(
+                        &project,
+                        &cursor,
+                        duration_secs,
+                        screen_size,
+                        0,
+                    );
+                    let build_elapsed = build_start.elapsed();
+                    let precompute_start = Instant::now();
+                    timeline.ensure_precomputed_until(playhead);
+                    let precompute_elapsed = precompute_start.elapsed();
+                    checksum += timeline.sample(playhead).display_amount();
+                    hash = samples_hash(&timeline);
+                    build_times.push(build_elapsed);
+                    precompute_times.push(precompute_elapsed);
+                    rebuild_times.push(build_elapsed + precompute_elapsed);
+                }
+                std::hint::black_box(checksum);
+                println!(
+                    "| {minutes} min | {zoom_count} | {:.0}% | {:.3} ms | {:.3} ms | {:.3} ms | {:.3} ms | {hash:016x} |",
+                    playhead_fraction * 100.0,
+                    percentile(&mut build_times, 0.5),
+                    percentile(&mut precompute_times, 0.5),
+                    percentile(&mut rebuild_times, 0.5),
+                    percentile(&mut rebuild_times, 0.95),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn auto_zoom_ignores_cursor_moves_in_timeline_cuts() {
+        for (first, second, timescale) in [(0.0, 10.0, 1.0), (10.0, 0.0, 2.0)] {
+            let mut project =
+                project_with_crop_styles(vec![auto_segment(0.5, 7.9 / timescale, 2.0)], Vec::new());
+            project.timeline.as_mut().unwrap().segments = [first, second]
+                .into_iter()
+                .map(|start| TimelineSegment {
+                    start,
+                    end: start + 4.0,
+                    timescale,
+                    ..Default::default()
+                })
+                .collect();
+            let retained = vec![move_event(0.0, 0.2, 0.2), move_event(10000.0, 0.8, 0.8)];
+            let mut polluted = retained.clone();
+            polluted.extend([move_event(4000.0, 0.9, 0.9), move_event(7000.0, 0.1, 0.1)]);
+            for sorted in [false, true] {
+                let build = |mut moves: Vec<CursorMoveEvent>| {
+                    if sorted {
+                        moves.sort_by(|a, b| a.time_ms.total_cmp(&b.time_ms));
+                    }
+                    let mut timeline = ZoomTransformTimeline::from_project_for_clip(
+                        &project,
+                        &CursorEvents {
+                            moves,
+                            clicks: Vec::new(),
+                        },
+                        8.0 / timescale,
+                        XY::new(1920, 1080),
+                        0,
+                    );
+                    timeline.precompute();
+                    timeline
+                };
+                let expected = build(retained.clone());
+                assert_samples_identical(&expected, &build(polluted.clone()));
+                for (time, position) in [(2.0 / timescale, first), (6.0 / timescale, second)] {
+                    let focus = if position == 0.0 { 0.2 } else { 0.8 };
+                    assert_eq!(
+                        expected.targets_at(time, XY::new(0.5, 0.5)).center,
+                        follow_center((focus, focus))
+                    );
+                }
+            }
+        }
+    }
+
+    fn cut_zoom_timeline(
+        zoom: ZoomSegment,
+        kept: &[(f64, f64)],
+        moves: Vec<CursorMoveEvent>,
+    ) -> ZoomTransformTimeline {
+        let mut project = project_with_crop_styles(vec![zoom], Vec::new());
+        project.timeline.as_mut().unwrap().segments = kept
+            .iter()
+            .map(|&(start, end)| TimelineSegment {
+                start,
+                end,
+                timescale: 1.0,
+                ..Default::default()
+            })
+            .collect();
+        let mut timeline = ZoomTransformTimeline::from_project_for_clip(
+            &project,
+            &CursorEvents {
+                moves,
+                clicks: Vec::new(),
+            },
+            8.0,
+            XY::new(1920, 1080),
+            0,
+        );
+        timeline.precompute();
+        timeline
+    }
+
+    #[test]
+    fn auto_zoom_across_cut_keeps_cursor_carried_into_each_range() {
+        let timeline = cut_zoom_timeline(
+            auto_segment(0.5, 7.9, 2.0),
+            &[(10.0, 14.0), (20.0, 24.0)],
+            vec![move_event(9000.0, 0.2, 0.2), move_event(19000.0, 0.8, 0.8)],
+        );
+        for (time, focus) in [(2.0, 0.2), (6.0, 0.8)] {
+            assert_eq!(
+                timeline.targets_at(time, XY::new(0.5, 0.5)).center,
+                follow_center((focus, focus))
+            );
+        }
+    }
+
+    #[test]
+    fn auto_zoom_ending_at_cut_ignores_cut_cursor_moves() {
+        let build = |moves| {
+            cut_zoom_timeline(
+                auto_segment(0.5, 4.0, 2.0),
+                &[(0.0, 4.0), (10.0, 14.0)],
+                moves,
+            )
+        };
+        let kept = vec![move_event(1000.0, 0.2, 0.2), move_event(11000.0, 0.8, 0.8)];
+        let mut with_cut_moves = kept.clone();
+        with_cut_moves.push(move_event(7000.0, 0.9, 0.9));
+        let expected = build(kept);
+        assert_samples_identical(&expected, &build(with_cut_moves));
+        assert_eq!(
+            expected.targets_at(2.0, XY::new(0.5, 0.5)).center,
+            follow_center((0.2, 0.2))
+        );
+    }
+
+    #[test]
+    fn auto_zoom_across_cut_ignores_moves_at_the_cut_instant() {
+        let build = |moves| {
+            cut_zoom_timeline(
+                auto_segment(0.5, 7.9, 2.0),
+                &[(0.0, 4.0), (10.0, 14.0)],
+                moves,
+            )
+        };
+        let kept = vec![move_event(1000.0, 0.4, 0.4), move_event(10000.0, 0.8, 0.8)];
+        let mut with_cut_move = kept.clone();
+        with_cut_move.push(move_event(4000.0, 0.6, 0.4));
+        assert_samples_identical(&build(kept), &build(with_cut_move));
+    }
+
+    #[test]
+    fn auto_zoom_ending_at_a_split_keeps_its_end_move() {
+        let moves = vec![
+            move_event(1000.0, 0.4, 0.4),
+            move_event(11000.0, 0.4, 0.4),
+            move_event(14000.0, 0.6, 0.4),
+        ];
+        let build = |kept: &[(f64, f64)]| {
+            cut_zoom_timeline(auto_segment(0.5, 8.0, 2.0), kept, moves.clone())
+        };
+        assert_samples_identical(
+            &build(&[(0.0, 4.0), (10.0, 18.0)]),
+            &build(&[(0.0, 4.0), (10.0, 14.0), (14.0, 18.0)]),
+        );
+    }
+
+    #[test]
+    fn auto_zoom_without_internal_cuts_matches_original_clusters() {
+        let cursor = CursorEvents {
+            moves: vec![
+                move_event(0.0, 0.1, 0.1),
+                move_event(2000.0, 0.3, 0.2),
+                move_event(4000.0, 0.4, 0.3),
+                move_event(6000.0, 0.9, 0.9),
+                move_event(10000.0, 0.2, 0.2),
+            ],
+            clicks: Vec::new(),
+        };
+        for split in [None, Some(3.0), Some(3.754321)] {
+            for (timescale, held) in [(1.0, false), (1.5, false), (1.5, true)] {
+                let mut project = project_with_crop_styles(
+                    vec![auto_segment(0.5, 6.0 / timescale, 2.0)],
+                    vec![crop_style(
+                        1.0,
+                        3.0,
+                        0,
+                        Some(Crop {
+                            position: XY::new(100, 100),
+                            size: XY::new(1000, 800),
+                        }),
+                    )],
+                );
+                let config = project.timeline.as_mut().unwrap();
+                config.segments = vec![TimelineSegment {
+                    start: 0.0,
+                    end: split.unwrap_or(8.0),
+                    timescale,
+                    ..Default::default()
+                }];
+                if let Some(split) = split {
+                    config.segments.push(TimelineSegment {
+                        start: split,
+                        end: 8.0,
+                        timescale,
+                        ..Default::default()
+                    });
+                }
+                config.segments.push(TimelineSegment {
+                    start: 12.0,
+                    end: 16.0,
+                    timescale: 1.0,
+                    ..Default::default()
+                });
+                if held {
+                    config.text_segments.push(
+                        serde_json::from_value(serde_json::json!({
+                            "start": 2.0, "end": 3.0, "layout": "fullscreen"
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let build = || {
+                    ZoomTransformTimeline::from_project_for_clip(
+                        &project,
+                        &cursor,
+                        12.0,
+                        XY::new(1920, 1080),
+                        0,
+                    )
+                };
+                let mut actual = build();
+                let mut original = build();
+                let segment = &original.zoom_segments[0];
+                let start = map_timeline_to_recording_secs(
+                    &original.time_map,
+                    segment.start,
+                    Some(0),
+                    false,
+                );
+                let end =
+                    map_timeline_to_recording_secs(&original.time_map, segment.end, Some(0), false)
+                        .max(start);
+                original.clusters[0] = Some(ZoomClusters::new(
+                    &cursor,
+                    true,
+                    start,
+                    end,
+                    segment,
+                    &CursorCropMaps::from_project(&project, XY::new(1920, 1080)),
+                ));
+                actual.precompute();
+                original.precompute();
+                assert_samples_identical(&actual, &original);
+            }
+        }
+    }
+
     #[test]
     fn timeline_mapping_filters_clusters_in_recording_time() {
         // Timeline: single segment showing recording range [10s, 20s] at 1x,
@@ -2108,6 +3246,7 @@ mod tests {
                 name: None,
                 speed_audio_mode: None,
                 hide_cursor: None,
+                voice_eq: None,
                 volume: None,
             }],
             transitions: vec![],
@@ -2115,6 +3254,7 @@ mod tests {
             scene_segments: vec![],
             style_segments: vec![],
             image_segments: vec![],
+            shape_segments: Vec::new(),
             mask_segments: vec![],
             text_segments: vec![],
             caption_segments: vec![],
@@ -2169,6 +3309,7 @@ mod tests {
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 },
                 TimelineSegment {
@@ -2179,6 +3320,7 @@ mod tests {
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 },
             ],
@@ -2191,6 +3333,7 @@ mod tests {
             scene_segments: Vec::new(),
             style_segments: Vec::new(),
             image_segments: Vec::new(),
+            shape_segments: Vec::new(),
             mask_segments: Vec::new(),
             text_segments: Vec::new(),
             caption_segments: Vec::new(),
@@ -2316,5 +3459,170 @@ mod tests {
             top_flush,
             settled.bounds
         );
+    }
+
+    #[test]
+    fn segment_index_matches_linear_segment_scan() {
+        let mut instant = manual_segment(4.0, 4.5, 2.0, 0.5, 0.5);
+        instant.instant_animation = true;
+        let mut instant_nan = manual_segment(f64::NAN, 9.0, 2.0, 0.5, 0.5);
+        instant_nan.instant_animation = true;
+        let cases = [
+            vec![],
+            vec![manual_segment(1.0, 2.0, 2.0, 0.5, 0.5)],
+            vec![
+                manual_segment(1.0, 6.0, 2.0, 0.5, 0.5),
+                manual_segment(2.0, 3.0, 3.0, 0.5, 0.5),
+                manual_segment(2.0, 3.0, 4.0, 0.5, 0.5),
+                manual_segment(3.0, 3.0, 2.0, 0.5, 0.5),
+                manual_segment(5.0, 4.0, 2.0, 0.5, 0.5),
+                instant,
+            ],
+            vec![
+                manual_segment(f64::NAN, 2.0, 2.0, 0.5, 0.5),
+                manual_segment(-f64::NAN, 2.0, 2.0, 0.5, 0.5),
+                manual_segment(1.0, f64::NAN, 2.0, 0.5, 0.5),
+                manual_segment(-0.0, 0.0, 2.0, 0.5, 0.5),
+                manual_segment(f64::NEG_INFINITY, 0.5, 2.0, 0.5, 0.5),
+                manual_segment(7.0, f64::INFINITY, 2.0, 0.5, 0.5),
+                instant_nan,
+            ],
+        ];
+        for segments in cases {
+            let timeline = timeline_for(&segments, &CursorEvents::default(), 10.0);
+            let mut times: Vec<f64> = segments
+                .iter()
+                .flat_map(|s| [s.start, s.end, s.start - 0.1, s.end + 0.1])
+                .flat_map(|t| [t, t.next_down(), t.next_up()])
+                .collect();
+            times.extend((0..=1300).map(|step| step as f64 * STEP_MS / 1000.0));
+            for t in times {
+                let linear_active = timeline
+                    .zoom_segments
+                    .iter()
+                    .position(|s| t > s.start && t <= s.end);
+                let linear_snap = timeline.zoom_segments.iter().any(|s| {
+                    s.instant_animation
+                        && t >= s.start - INSTANT_SNAP_WINDOW_SECS
+                        && t <= s.end + INSTANT_SNAP_WINDOW_SECS
+                });
+                assert_eq!(timeline.segment_index.active_at(t), linear_active, "t={t}");
+                assert_eq!(timeline.segment_index.snaps_at(t), linear_snap, "t={t}");
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_cluster_search_matches_full_scan() {
+        let moves = vec![
+            move_event(f64::NEG_INFINITY, 0.1, 0.1),
+            move_event(0.0, 0.2, 0.2),
+            move_event(500.0, f64::NAN, 0.5),
+            move_event(500.0, 0.9, 0.9),
+            move_event(500.0, 0.1, 0.9),
+            move_event(1_000.0, 0.5, f64::INFINITY),
+            move_event(2_000.0, 0.95, 0.05),
+            move_event(2_000.0, 0.05, 0.95),
+            move_event(3_500.0, 0.6, 0.4),
+            move_event(9_000.0, 0.3, 0.7),
+            move_event(f64::INFINITY, 0.8, 0.2),
+        ];
+        let cursor = CursorEvents {
+            moves,
+            clicks: vec![],
+        };
+        assert!(cursor.moves.is_sorted_by(|a, b| a.time_ms <= b.time_ms));
+        let crop = CursorCropMap::from_crop(
+            &Crop {
+                position: XY::new(100, 50),
+                size: XY::new(1600, 900),
+            },
+            XY::new(1920, 1080),
+        );
+        let bounds = [
+            (0.0, 0.0),
+            (0.0, 0.5),
+            (0.5, 0.5),
+            (0.5, 2.0),
+            (0.6, 0.9),
+            (2.5, 3.0),
+            (4.0, 8.0),
+            (10.0, 20.0),
+            (-5.0, -1.0),
+            (f64::NAN, 2.0),
+            (0.5, f64::NAN),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ];
+        for (start, end) in bounds {
+            for amount in [1.0, 2.0, 4.0] {
+                for crop in [None, crop] {
+                    let ordered = build_clusters(&cursor, true, start, end, amount, crop);
+                    let scanned = build_clusters(&cursor, false, start, end, amount, crop);
+                    assert_eq!(
+                        format!("{ordered:?}"),
+                        format!("{scanned:?}"),
+                        "range {start}..{end} amount {amount}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn linear_cluster_center_at_time(
+        clusters: &[ClickCluster],
+        time_ms: f64,
+    ) -> Option<(f64, f64)> {
+        clusters
+            .iter()
+            .rev()
+            .find(|cluster| cluster.start_time_ms <= time_ms)
+            .or_else(|| clusters.first())
+            .map(ClickCluster::center)
+    }
+
+    #[test]
+    fn cluster_centers_match_linear_lookup_for_all_short_sequences() {
+        let starts = [
+            f64::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1.0,
+            2.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        let queries = [
+            f64::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            1.0_f64.next_down(),
+            1.0,
+            1.0_f64.next_up(),
+            2.0,
+            3.0,
+            f64::INFINITY,
+            f64::NAN,
+        ];
+        for length in 0..=4 {
+            for mut sequence in 0..starts.len().pow(length) {
+                let clusters = (0..length)
+                    .map(|index| {
+                        let start = starts[sequence % starts.len()];
+                        sequence /= starts.len();
+                        ClickCluster::new(f64::from(index), f64::from(index) * 0.5, start)
+                    })
+                    .collect();
+                let centers = ClusterCenters::new(clusters);
+                for time in queries {
+                    assert_eq!(
+                        centers.center_at(time),
+                        linear_cluster_center_at_time(&centers.clusters, time),
+                        "clusters {:?}, time {time}",
+                        centers.clusters
+                    );
+                }
+            }
+        }
     }
 }

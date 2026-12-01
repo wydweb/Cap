@@ -11,6 +11,9 @@ import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import {
 	forwardRef,
+	type RefObject,
+	Suspense,
+	use,
 	useCallback,
 	useEffect,
 	useImperativeHandle,
@@ -20,14 +23,15 @@ import {
 } from "react";
 import { finalizeDesktopSegmentsRecording } from "@/actions/video/finalize-desktop-segments";
 import { Tooltip } from "@/components/Tooltip";
-import { isRetryableDesktopSegmentsFinalizationError } from "@/lib/desktop-segments-retryable-errors";
+import type { ShareCallToAction } from "@/lib/share-call-to-action";
+import type { SpaceUpNext } from "@/lib/space-up-next";
 import type { VideoData } from "../types";
 import { type CaptionLanguage, useCaptionContext } from "./CaptionContext";
 import {
 	PreparingVideoOverlay,
 	RecordingInProgressOverlay,
 } from "./RecordingInProgress";
-import { ShareableLinkLimitOverlay } from "./ShareableLinkLimitOverlay";
+import { useContinueFromUpNext } from "./up-next-playback";
 import {
 	isRecordingUpload,
 	shouldDeferPlaybackSource,
@@ -51,6 +55,11 @@ const CapVideoPlayer = dynamic(() =>
 const HLSVideoPlayer = dynamic(() =>
 	import("./HLSVideoPlayer").then((m) => m.HLSVideoPlayer),
 );
+const ShareableLinkLimitOverlay = dynamic(() =>
+	import("./ShareableLinkLimitOverlay").then(
+		(m) => m.ShareableLinkLimitOverlay,
+	),
+);
 
 // Both ride outside the first paint: the tracker only mounts mid-upload (its
 // RPC client drags the Effect runtime along), and the upgrade modal — which
@@ -61,6 +70,32 @@ const UploadProgressTracker = dynamic(() => import("./UploadProgressTracker"), {
 const importUpgradeModal = () =>
 	import("@/components/UpgradeModal").then((m) => m.UpgradeModal);
 const UpgradeModal = dynamic(importUpgradeModal, { ssr: false });
+const UpNextOverlay = dynamic(
+	() => import("./UpNextOverlay").then((m) => m.UpNextOverlay),
+	{ ssr: false },
+);
+
+// The next Cap is looked up after the page starts streaming, so opening a Cap
+// from a large Space does not wait on the Space's order before first paint.
+function UpNextWhenReady({
+	upNext,
+	videoRef,
+	holdAutoplay,
+}: {
+	upNext: Promise<SpaceUpNext | null>;
+	videoRef: RefObject<HTMLVideoElement | null>;
+	holdAutoplay: boolean;
+}) {
+	const next = use(upNext);
+	if (!next) return null;
+	return (
+		<UpNextOverlay
+			upNext={next}
+			videoRef={videoRef}
+			holdAutoplay={holdAutoplay}
+		/>
+	);
+}
 
 type AiGenerationStatus =
 	| "QUEUED"
@@ -80,10 +115,13 @@ export const ShareVideo = forwardRef<
 			hasActiveUpload?: boolean;
 		};
 		initialPlaybackUrl?: Promise<string | null>;
+		serverPlaybackUrl?: string | null;
+		posterUrl?: string | null;
 		comments: MaybePromise<CommentWithAuthor[]>;
 		chapters?: { title: string; start: number }[];
 		areChaptersDisabled?: boolean;
 		areCaptionsDisabled?: boolean;
+		captionsInitiallyOff?: boolean;
 		areCommentStampsDisabled?: boolean;
 		areReactionStampsDisabled?: boolean;
 		/** Timeline view scrubs on the deck below the video, not in it. */
@@ -96,17 +134,23 @@ export const ShareVideo = forwardRef<
 		showPlaybackStatusBadge?: boolean;
 		isEditProcessing: boolean;
 		recordingStopped?: boolean;
+		earlySegmentPlayback?: boolean;
 		defaultPlaybackSpeed?: number;
 		viewerIsOwner?: boolean;
+		callToAction?: ShareCallToAction | null;
+		upNext?: Promise<SpaceUpNext | null> | null;
 	}
 >(
 	(
 		{
 			data,
 			initialPlaybackUrl,
+			serverPlaybackUrl = null,
+			posterUrl = null,
 			comments,
 			chapters = NO_CHAPTERS,
 			areCaptionsDisabled,
+			captionsInitiallyOff = false,
 			areChaptersDisabled,
 			areCommentStampsDisabled,
 			areReactionStampsDisabled,
@@ -117,13 +161,17 @@ export const ShareVideo = forwardRef<
 			showPlaybackStatusBadge = false,
 			isEditProcessing,
 			recordingStopped = false,
+			earlySegmentPlayback = false,
 			defaultPlaybackSpeed,
 			viewerIsOwner = false,
+			callToAction = null,
+			upNext = null,
 		},
 		ref,
 	) => {
 		const videoRef = useRef<HTMLVideoElement | null>(null);
 		useImperativeHandle(ref, () => videoRef.current as HTMLVideoElement, []);
+		useContinueFromUpNext(videoRef, data.id);
 		const router = useRouter();
 		const handleUploadComplete = useCallback(() => {
 			router.refresh();
@@ -332,6 +380,13 @@ export const ShareVideo = forwardRef<
 			data.source.type === "desktopMP4" || data.source.type === "webMP4";
 		const isSegmentsSource = data.source.type === "desktopSegments";
 		const isOverShareLimit = data.ownerIsOverShareLimit === true;
+		const isOverDurationLimit = data.ownerIsOverDurationLimit === true;
+		const isPlaybackPending = data.playbackPending === true;
+		useEffect(() => {
+			if (!isPlaybackPending) return;
+			const timer = setInterval(() => router.refresh(), 3000);
+			return () => clearInterval(timer);
+		}, [isPlaybackPending, router]);
 		const isActivelyRecording =
 			isSegmentsSource &&
 			(data.hasActiveUpload ?? false) &&
@@ -391,9 +446,7 @@ export const ShareVideo = forwardRef<
 			canFinalizeDesktopSegments &&
 			!userConfirmedStopped &&
 			segmentUploadProgress?.status === "error" &&
-			isRetryableDesktopSegmentsFinalizationError(
-				segmentUploadProgress.errorMessage,
-			);
+			segmentUploadProgress.errorKind === "retryable";
 		useEffect(() => {
 			if (
 				!shouldAutoFinalizeFailedSegments ||
@@ -471,8 +524,12 @@ export const ShareVideo = forwardRef<
 		let enableCrossOrigin = false;
 
 		if (isSegmentsSource) {
-			const requireComplete = userConfirmedStopped ? "&requireComplete=1" : "";
-			videoSrc = `/api/playlist?userId=${data.owner.id}&videoId=${data.id}&videoType=segments-master${requireComplete}`;
+			const stoppedMode = userConfirmedStopped
+				? earlySegmentPlayback
+					? "&earlyPlayback=1"
+					: "&requireComplete=1"
+				: "";
+			videoSrc = `/api/playlist?userId=${data.owner.id}&videoId=${data.id}&videoType=segments-master${stoppedMode}`;
 		} else if (isMp4Source) {
 			videoSrc = `/api/playlist?userId=${data.owner.id}&videoId=${data.id}&videoType=mp4`;
 			enableCrossOrigin = true;
@@ -522,15 +579,16 @@ export const ShareVideo = forwardRef<
 								/>
 							</div>
 						</div>
-					) : isProcessingInProgress ? (
+					) : isProcessingInProgress || isPlaybackPending ? (
 						<PreparingVideoOverlay className="h-full" />
-					) : isOverShareLimit ? (
+					) : isOverShareLimit || isOverDurationLimit ? (
 						// Quota gate: the player is never mounted, so the video is not
 						// fetched or playable until the owner upgrades (server recomputes
 						// the flag on the next load). Recording/processing branches above
 						// keep priority so in-flight uploads always finalize.
 						<ShareableLinkLimitOverlay
 							isOwner={viewerIsOwner}
+							reason={isOverShareLimit ? "links" : "duration"}
 							onUpgrade={openUpgradeModal}
 							onUpgradeHover={() => {
 								void importUpgradeModal();
@@ -549,10 +607,12 @@ export const ShareVideo = forwardRef<
 							videoSrc={videoSrc}
 							rawFallbackSrc={rawFallbackSrc}
 							initialPlaybackUrl={initialPlaybackUrl}
+							serverPlaybackUrl={serverPlaybackUrl}
 							duration={data.duration}
 							defaultPlaybackSpeed={defaultPlaybackSpeed}
 							showPlaybackStatusBadge={showPlaybackStatusBadge}
 							disableCaptions={areCaptionsDisabled ?? false}
+							captionsInitiallyOff={captionsInitiallyOff}
 							disableCommentStamps={areCommentStampsDisabled ?? false}
 							disableReactionStamps={areReactionStampsDisabled ?? false}
 							externalTimeline={externalTimeline}
@@ -575,6 +635,8 @@ export const ShareVideo = forwardRef<
 								liveVttContent != null
 							}
 							canRetryProcessing={canRetryProcessing}
+							callToAction={callToAction}
+							posterUrl={posterUrl}
 						/>
 					) : (
 						<HLSVideoPlayer
@@ -589,6 +651,7 @@ export const ShareVideo = forwardRef<
 							externalTimeline={externalTimeline}
 							controlsPortalEl={controlsPortalEl}
 							disableCaptions={areCaptionsDisabled ?? false}
+							captionsInitiallyOff={captionsInitiallyOff}
 							chaptersSrc={areChaptersDisabled ? "" : chaptersUrl || ""}
 							captionsSrc={areCaptionsDisabled ? "" : subtitleUrl || ""}
 							videoRef={videoRef}
@@ -597,6 +660,9 @@ export const ShareVideo = forwardRef<
 							onSourceComplete={handleSourceComplete}
 							allowSegmentProbeDuringUpload={
 								isSegmentsSource && userConfirmedStopped
+							}
+							earlyPlayback={
+								isSegmentsSource && userConfirmedStopped && earlySegmentPlayback
 							}
 							captionLanguage={captionContext.selectedLanguage}
 							onCaptionLanguageChange={handleCaptionLanguageChange}
@@ -607,7 +673,18 @@ export const ShareVideo = forwardRef<
 								liveVttContent != null
 							}
 							canRetryProcessing={canRetryProcessing}
+							callToAction={callToAction}
+							posterUrl={posterUrl}
 						/>
+					)}
+					{upNext && !isActivelyRecording && (
+						<Suspense fallback={null}>
+							<UpNextWhenReady
+								upNext={upNext}
+								videoRef={videoRef}
+								holdAutoplay={callToAction !== null}
+							/>
+						</Suspense>
 					)}
 					{showFinalizeRecordingControl && (
 						<div className="absolute bottom-3 left-3 z-30 flex max-w-[calc(100%-1.5rem)] flex-col items-start gap-1.5">
@@ -652,7 +729,7 @@ export const ShareVideo = forwardRef<
 					)}
 				</div>
 
-				{!data.owner.isPro && !isOverShareLimit && (
+				{!data.owner.isPro && !isOverShareLimit && !isOverDurationLimit && (
 					<div className="absolute top-4 left-4 z-30">
 						<button
 							type="button"

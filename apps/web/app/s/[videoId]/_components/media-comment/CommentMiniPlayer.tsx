@@ -1,7 +1,8 @@
 "use client";
 
 import { Dialog, DialogContent, DialogTitle } from "@cap/ui";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
+import { watchExpiredMediaSource } from "../media-source-refresh";
 import {
 	MediaPlayer,
 	MediaPlayerControls,
@@ -51,6 +52,7 @@ export function CommentMiniPlayer({
 	const attachVideo = useCallback((el: HTMLVideoElement | null) => {
 		videoRef.current = el;
 		if (!el) return;
+		watchExpiredMediaSource(el);
 		claimPlayback(el, () => el.pause());
 		suspendMainVideo();
 	}, []);
@@ -70,7 +72,7 @@ export function CommentMiniPlayer({
 
 	// The host card can unmount the whole dialog (list re-order, tab switch);
 	// the interaction is over either way, so settle up like a close would.
-	useEffect(
+	useLayoutEffect(
 		() => () => {
 			const el = videoRef.current;
 			if (!el) return;

@@ -67,6 +67,7 @@ export async function transitionVideoToProcessing({
 				: and(
 						eq(videoUploads.videoId, videoId),
 						ne(videoUploads.phase, "processing"),
+						ne(videoUploads.phase, "generating_thumbnail"),
 						// "complete" is terminal for implicit starts: a multipart
 						// completion retried after an uncertain network outcome can
 						// land after the first processing run already finished, and
@@ -89,7 +90,10 @@ export async function transitionVideoToProcessing({
 		throw new Error("No upload record found");
 	}
 
-	if (upload.phase === "processing") {
+	if (
+		upload.phase === "processing" ||
+		upload.phase === "generating_thumbnail"
+	) {
 		return "already-processing";
 	}
 
@@ -109,6 +113,7 @@ export async function startVideoProcessingWorkflow({
 	startFailureMessage,
 	mode,
 	forceRestart,
+	prefetchToken,
 }: {
 	videoId: Video.VideoId;
 	userId: string;
@@ -118,6 +123,7 @@ export async function startVideoProcessingWorkflow({
 	startFailureMessage: string;
 	mode?: "singlepart" | "multipart";
 	forceRestart?: boolean;
+	prefetchToken?: string;
 }): Promise<VideoProcessingStartStatus> {
 	const status = await transitionVideoToProcessing({
 		videoId,
@@ -138,6 +144,7 @@ export async function startVideoProcessingWorkflow({
 				userId,
 				rawFileKey,
 				bucketId: bucketId as S3Bucket.S3BucketId | null,
+				...(prefetchToken ? { prefetchToken } : {}),
 			},
 		]);
 		return "started";

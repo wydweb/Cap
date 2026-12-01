@@ -10,6 +10,50 @@ use ffmpeg::{
     frame,
 };
 
+pub trait PacketSink {
+    fn stream_time_base(&self, stream_index: usize) -> Rational;
+    fn write_packet(&mut self, packet: Packet) -> Result<(), ffmpeg::Error>;
+}
+
+impl PacketSink for format::context::Output {
+    fn stream_time_base(&self, stream_index: usize) -> Rational {
+        self.stream(stream_index).unwrap().time_base()
+    }
+
+    fn write_packet(&mut self, packet: Packet) -> Result<(), ffmpeg::Error> {
+        packet.write_interleaved(self)
+    }
+}
+
+pub struct PacketQueue {
+    stream_time_base: Rational,
+    packets: Vec<Packet>,
+}
+
+impl PacketQueue {
+    pub fn new(stream_time_base: Rational) -> Self {
+        Self {
+            stream_time_base,
+            packets: Vec::new(),
+        }
+    }
+
+    pub fn take(&mut self) -> Vec<Packet> {
+        std::mem::take(&mut self.packets)
+    }
+}
+
+impl PacketSink for PacketQueue {
+    fn stream_time_base(&self, _stream_index: usize) -> Rational {
+        self.stream_time_base
+    }
+
+    fn write_packet(&mut self, packet: Packet) -> Result<(), ffmpeg::Error> {
+        self.packets.push(packet);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncodedPacket {
     pub bytes: u64,
@@ -54,6 +98,10 @@ pub struct EncoderBase {
     /// capture gap that lands on a fragment cut, playing post-gap content
     /// during the gap. The bool records whether the duration was synthesized.
     held_packet: Option<(Packet, bool)>,
+    frames_sent: u64,
+    packets_received: u64,
+    #[cfg(test)]
+    leave_packets_in_codec: bool,
 }
 
 impl EncoderBase {
@@ -66,7 +114,23 @@ impl EncoderBase {
             stream_index,
             last_written_dts: None,
             held_packet: None,
+            frames_sent: 0,
+            packets_received: 0,
+            #[cfg(test)]
+            leave_packets_in_codec: false,
         }
+    }
+
+    pub fn frames_in_codec(&self) -> u64 {
+        self.frames_sent.saturating_sub(self.packets_received)
+    }
+
+    /// The pts [`Self::update_pts`] would give a frame captured at
+    /// `timestamp`, without changing any state.
+    pub fn next_pts(&self, timestamp: Duration, time_base: ffmpeg::Rational) -> i64 {
+        let rate = time_base.denominator() as f64 / time_base.numerator() as f64;
+        let pts = (timestamp.as_secs_f64() * rate).round() as i64;
+        normalize_input_pts(pts - self.first_pts.unwrap_or(pts), self.last_frame_pts)
     }
 
     pub fn set_packet_stats(&mut self, stats: Arc<EncodedPacketStats>) {
@@ -109,6 +173,17 @@ impl EncoderBase {
     /// whereas [`Self::update_pts`] uses the encoder's own (output) time
     /// base. Mixing the two conventions plays non-48kHz microphones at the
     /// wrong speed.
+    /// Re-expresses the stored timestamp state, kept in input-rate samples,
+    /// at a new input rate.
+    pub fn rescale_input_rate(&mut self, from: f64, to: f64) {
+        if from <= 0.0 || to <= 0.0 || from == to {
+            return;
+        }
+        let rescale = |pts: i64| (pts as f64 * to / from).round() as i64;
+        self.first_pts = self.first_pts.map(rescale);
+        self.last_frame_pts = self.last_frame_pts.map(rescale);
+    }
+
     pub fn update_pts_with_rate(
         &mut self,
         frame: &mut frame::Frame,
@@ -141,27 +216,69 @@ impl EncoderBase {
         }
     }
 
-    pub fn send_frame(
+    pub fn send_frame<S: PacketSink + ?Sized>(
         &mut self,
         frame: &frame::Frame,
-        output: &mut format::context::Output,
+        output: &mut S,
         encoder: &mut encoder::encoder::Encoder,
     ) -> Result<(), ffmpeg::Error> {
         encoder.send_frame(frame)?;
+        self.frames_sent += 1;
 
         self.process_packets(output, encoder)
     }
 
-    fn process_packets(
+    /// Ends `encoder`'s stream and writes everything it still held, keeping
+    /// the last packet back so the next encoder's first packet stamps its
+    /// real duration and the timeline stays continuous across the change.
+    /// A failure returns the error with the frames that never came back.
+    pub fn drain_for_handover<S: PacketSink + ?Sized>(
         &mut self,
-        output: &mut format::context::Output,
+        output: &mut S,
+        encoder: &mut encoder::encoder::Encoder,
+    ) -> Result<(), (ffmpeg::Error, u64)> {
+        let result = encoder
+            .send_eof()
+            .and_then(|()| self.process_packets(output, encoder))
+            .map_err(|error| (error, self.frames_in_codec()));
+        self.frames_sent = 0;
+        self.packets_received = 0;
+        result
+    }
+
+    /// Drops the codec's state the way a failed drain does, returning the
+    /// frames that never came back.
+    #[cfg(test)]
+    pub(crate) fn abandon_for_handover(&mut self) -> u64 {
+        let lost = self.frames_in_codec();
+        self.frames_sent = 0;
+        self.packets_received = 0;
+        self.leave_packets_in_codec = false;
+        lost
+    }
+
+    /// Discards the packets of the frames sent from now on, so they never
+    /// come back from the codec, like frames a hardware encoder still holds.
+    #[cfg(test)]
+    pub(crate) fn leave_packets_in_codec(&mut self) {
+        self.leave_packets_in_codec = true;
+    }
+
+    fn process_packets<S: PacketSink + ?Sized>(
+        &mut self,
+        output: &mut S,
         encoder: &mut encoder::encoder::Encoder,
     ) -> Result<(), ffmpeg::Error> {
         while packet_available(encoder.receive_packet(&mut self.packet))? {
+            #[cfg(test)]
+            if self.leave_packets_in_codec {
+                continue;
+            }
+            self.packets_received += 1;
             self.packet.set_stream(self.stream_index);
             self.packet.rescale_ts(
                 encoder.time_base(),
-                output.stream(self.stream_index).unwrap().time_base(),
+                output.stream_time_base(self.stream_index),
             );
 
             match (self.packet.pts(), self.packet.dts()) {
@@ -173,7 +290,7 @@ impl EncoderBase {
             let duration_synthesized = self.packet.duration() <= 0;
             if duration_synthesized
                 && let Some(duration) = nominal_packet_duration(
-                    output.stream(self.stream_index).unwrap().time_base(),
+                    output.stream_time_base(self.stream_index),
                     encoder.frame_rate(),
                 )
             {
@@ -211,7 +328,7 @@ impl EncoderBase {
                 {
                     previous.set_duration(cur_dts - prev_dts);
                 }
-                previous.write_interleaved(output)?;
+                output.write_packet(previous)?;
             }
             self.held_packet = Some((current, duration_synthesized));
         }
@@ -219,9 +336,9 @@ impl EncoderBase {
         Ok(())
     }
 
-    pub fn process_eof(
+    pub fn process_eof<S: PacketSink + ?Sized>(
         &mut self,
-        output: &mut format::context::Output,
+        output: &mut S,
         encoder: &mut encoder::encoder::Encoder,
     ) -> Result<(), ffmpeg::Error> {
         encoder.send_eof()?;
@@ -229,7 +346,7 @@ impl EncoderBase {
         self.process_packets(output, encoder)?;
 
         if let Some((previous, _)) = self.held_packet.take() {
-            previous.write_interleaved(output)?;
+            output.write_packet(previous)?;
         }
 
         Ok(())
@@ -283,6 +400,40 @@ fn normalize_input_pts(pts: i64, last_pts: Option<i64>) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guard sentinel E02 (scripts/verify/guards.toml): a stream whose first
+    /// frame carries a non-zero pts is rebased to start at 0 and keeps its
+    /// frame spacing. Exports start at 0 anyway, so removing the rebase
+    /// changes no export output today; this checks the rebase itself.
+    #[test]
+    fn guard_e02_rebases_a_stream_whose_first_pts_is_not_zero() {
+        ffmpeg::init().unwrap();
+        let mut encoder = ffmpeg::codec::context::Context::new().encoder();
+        let mut base = EncoderBase::new(0);
+        let mut seen = Vec::new();
+        for pts in [3_000_i64, 3_512, 4_024, 4_536] {
+            let mut frame = frame::Video::new(ffmpeg::format::Pixel::YUV420P, 2, 2);
+            frame.set_pts(Some(pts));
+            base.update_pts(&mut frame, Duration::MAX, &mut encoder);
+            seen.push(frame.pts());
+        }
+        assert_eq!(seen, [Some(0), Some(512), Some(1_024), Some(1_536)]);
+
+        // Capture timestamps (time base 1/90000) starting 2.5 s in.
+        let mut video = ffmpeg::codec::context::Context::new()
+            .encoder()
+            .video()
+            .unwrap();
+        video.set_time_base((1, 90_000));
+        let mut base = EncoderBase::new(0);
+        let mut seen = Vec::new();
+        for ms in [2_500_u64, 2_533, 2_567, 2_600] {
+            let mut frame = frame::Video::new(ffmpeg::format::Pixel::YUV420P, 2, 2);
+            base.update_pts(&mut frame, Duration::from_millis(ms), &mut video);
+            seen.push(frame.pts());
+        }
+        assert_eq!(seen, [Some(0), Some(2_970), Some(6_030), Some(9_000)]);
+    }
 
     #[test]
     fn normalize_input_pts_passes_monotonic_input_through() {

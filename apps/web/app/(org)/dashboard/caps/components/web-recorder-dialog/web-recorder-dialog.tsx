@@ -9,7 +9,13 @@ import {
 } from "@cap/ui";
 import { AnimatePresence, motion } from "framer-motion";
 import { MonitorIcon } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+	type ReactElement,
+	useCallback,
+	useEffect,
+	useRef,
+	useState,
+} from "react";
 import { toast } from "sonner";
 import { useDashboardContext } from "../../../Contexts";
 import {
@@ -21,6 +27,12 @@ import { HowItWorksButton } from "./HowItWorksButton";
 import { HowItWorksPanel } from "./HowItWorksPanel";
 import { InProgressRecordingBar } from "./InProgressRecordingBar";
 import { MicrophoneSelector } from "./MicrophoneSelector";
+import { MicrophoneUnavailablePrompt } from "./MicrophoneUnavailablePrompt";
+import { NoMicrophonePrompt } from "./NoMicrophonePrompt";
+import {
+	rememberNoMicrophoneAnswered,
+	shouldConfirmNoMicrophone,
+} from "./no-microphone-confirm";
 import { RecordingButton } from "./RecordingButton";
 import {
 	type RecordingMode,
@@ -32,6 +44,7 @@ import { SystemAudioToggle } from "./SystemAudioToggle";
 import { useCameraDevices } from "./useCameraDevices";
 import { useDevicePreferences } from "./useDevicePreferences";
 import { useDialogInteractions } from "./useDialogInteractions";
+import { useMediaPermission } from "./useMediaPermission";
 import { useMicrophoneDevices } from "./useMicrophoneDevices";
 import { useWebRecorder } from "./useWebRecorder";
 import {
@@ -55,7 +68,11 @@ const waitForNextFrame = () =>
 		window.requestAnimationFrame(() => resolve());
 	});
 
-export const WebRecorderDialog = () => {
+export const WebRecorderDialog = ({
+	trigger,
+}: {
+	trigger?: ReactElement;
+} = {}) => {
 	const [open, setOpen] = useState(false);
 	const [settingsOpen, setSettingsOpen] = useState(false);
 	const [howItWorksOpen, setHowItWorksOpen] = useState(false);
@@ -63,6 +80,8 @@ export const WebRecorderDialog = () => {
 		useState<RecordingMode>("fullscreen");
 	const [cameraSelectOpen, setCameraSelectOpen] = useState(false);
 	const [micSelectOpen, setMicSelectOpen] = useState(false);
+	const [noMicPromptOpen, setNoMicPromptOpen] = useState(false);
+	const [requestingMic, setRequestingMic] = useState(false);
 	const dialogContentRef = useRef<HTMLDivElement>(null);
 	const startSoundRef = useRef<HTMLAudioElement | null>(null);
 	const stopSoundRef = useRef<HTMLAudioElement | null>(null);
@@ -120,6 +139,7 @@ export const WebRecorderDialog = () => {
 		selectedMicId,
 		systemAudioEnabled,
 		setSelectedCameraId,
+		isMicExplicitlyOff,
 		handleCameraChange,
 		handleMicChange,
 		handleSystemAudioChange,
@@ -131,6 +151,14 @@ export const WebRecorderDialog = () => {
 	});
 
 	const micEnabled = selectedMicId !== null;
+	const { requestPermission: requestMicPermission } = useMediaPermission(
+		"microphone",
+		open,
+	);
+
+	useEffect(() => {
+		if (micEnabled) setNoMicPromptOpen(false);
+	}, [micEnabled]);
 
 	useEffect(() => {
 		if (
@@ -148,9 +176,14 @@ export const WebRecorderDialog = () => {
 		hasAudioTrack,
 		chunkUploads,
 		errorDownload,
+		canRetryUpload,
+		retryUpload,
+		prepareNewRecording,
 		completedShareUrl,
 		recoveredDownloads,
 		isSettingUp,
+		isMicrophoneUnavailable,
+		respondToMicrophoneFailure,
 		isRecording,
 		isBusy,
 		isRestarting,
@@ -224,6 +257,7 @@ export const WebRecorderDialog = () => {
 			setRecordingMode("fullscreen");
 			setSettingsOpen(false);
 			setHowItWorksOpen(false);
+			setNoMicPromptOpen(false);
 		}
 		setOpen(next);
 	};
@@ -234,7 +268,7 @@ export const WebRecorderDialog = () => {
 		});
 	};
 
-	const handleStartClick = useCallback(async () => {
+	const beginRecording = useCallback(async () => {
 		if (recordingMode === "camera") {
 			cameraPreviewRef.current?.stopStream();
 			await waitForNextFrame();
@@ -242,6 +276,44 @@ export const WebRecorderDialog = () => {
 
 		await startRecording();
 	}, [recordingMode, startRecording]);
+
+	const handleStartClick = useCallback(async () => {
+		if (
+			shouldConfirmNoMicrophone({
+				micEnabled,
+				micExplicitlyOff: isMicExplicitlyOff(),
+			})
+		) {
+			setNoMicPromptOpen(true);
+			return;
+		}
+
+		await beginRecording();
+	}, [micEnabled, isMicExplicitlyOff, beginRecording]);
+
+	const handleRecordWithoutMicrophone = () => {
+		rememberNoMicrophoneAnswered();
+		setNoMicPromptOpen(false);
+		void beginRecording();
+	};
+
+	const handleTurnOnMicrophone = async () => {
+		setRequestingMic(true);
+		try {
+			if (await requestMicPermission()) {
+				rememberNoMicrophoneAnswered();
+				await refreshMics();
+				setNoMicPromptOpen(false);
+			}
+		} catch (error) {
+			console.error("Microphone permission request failed", error);
+			toast.error(
+				"Unable to access your microphone. Check browser permissions.",
+			);
+		} finally {
+			setRequestingMic(false);
+		}
+	};
 
 	const handleClose = () => {
 		if (!isBusy) {
@@ -271,10 +343,16 @@ export const WebRecorderDialog = () => {
 		<>
 			<Dialog open={open} onOpenChange={handleOpenChange}>
 				<DialogTrigger asChild>
-					<Button variant="blue" size="sm" className="flex items-center gap-2">
-						<MonitorIcon className="size-3.5" />
-						Record in Browser
-					</Button>
+					{trigger ?? (
+						<Button
+							variant="blue"
+							size="sm"
+							className="flex gap-2 items-center px-4 h-9"
+						>
+							<MonitorIcon className="size-3.5" />
+							Record in browser
+						</Button>
+					)}
 				</DialogTrigger>
 				<DialogContent
 					ref={dialogContentRef}
@@ -359,12 +437,26 @@ export const WebRecorderDialog = () => {
 										onToggle={handleSystemAudioChange}
 									/>
 								)}
-								<RecordingButton
-									isRecording={isRecording}
-									disabled={!canStartRecording || (isBusy && !isRecording)}
-									onStart={handleStartClick}
-									onStop={handleStopClick}
-								/>
+								{isMicrophoneUnavailable ? (
+									<MicrophoneUnavailablePrompt
+										onRespond={respondToMicrophoneFailure}
+									/>
+								) : noMicPromptOpen ? (
+									<NoMicrophonePrompt
+										isRequesting={requestingMic}
+										onTurnOnMicrophone={handleTurnOnMicrophone}
+										onRecordWithout={handleRecordWithoutMicrophone}
+									/>
+								) : (
+									<RecordingButton
+										isRecording={isRecording}
+										disabled={
+											isRecording ? isRestarting : !canStartRecording || isBusy
+										}
+										onStart={handleStartClick}
+										onStop={handleStopClick}
+									/>
+								)}
 								{!isBrowserSupported && unsupportedReason && (
 									<div className="rounded-md border border-red-6 bg-red-3/70 px-3 py-2 text-xs leading-snug text-red-12">
 										{unsupportedReason}
@@ -412,12 +504,6 @@ export const WebRecorderDialog = () => {
 															href={download.url}
 															download={download.fileName}
 															className="font-medium text-blue-11 hover:text-blue-12"
-															onClick={() =>
-																setTimeout(
-																	() => dismissRecoveredDownload(download.id),
-																	500,
-																)
-															}
 														>
 															Download
 														</a>
@@ -449,6 +535,11 @@ export const WebRecorderDialog = () => {
 					hasAudioTrack={hasAudioTrack}
 					chunkUploads={chunkUploads}
 					errorDownload={errorDownload}
+					onRetryUpload={canRetryUpload ? retryUpload : undefined}
+					onNewRecording={async () => {
+						if (await prepareNewRecording()) setOpen(true);
+					}}
+					shareUrl={completedShareUrl}
 					onStop={handleStopClick}
 					onPause={pauseRecording}
 					onResume={resumeRecording}

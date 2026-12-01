@@ -14,22 +14,37 @@ use gpui::{
 };
 use std::{cell::Cell, rc::Rc};
 
+use crate::i18n::tr;
+use crate::theme::LocaleFont as _;
 use crate::{
     MAIN_WINDOW_WIDTH, app_windows, devices,
     devices::{CameraOption, DeviceSnapshot, DisplayOption, MicrophoneOption, WindowOption},
     feeds::{self, Feeds},
     library::{self, RecordingItem, ScreenshotItem},
+    media_access::MediaAccess,
+    permissions::OSPermission,
     recording,
     session::{Phase, RecordingSession},
     settings_window::Page,
+    sign_in::{SignIn, SignInEvent, SignInOrigin, SignInOutcome},
     target_thumbnails,
     theme::Theme,
     ui,
 };
 use gpui::{Entity, Task};
 
+
+/// How long the mode panel's doodles take to draw in. After this they render
+/// still, so an open panel stops asking for frames.
+const MODE_INFO_DRAW_DURATION: std::time::Duration = std::time::Duration::from_millis(1900);
+
 /// `h-9` on `.cap-window-header`.
 const HEADER_HEIGHT: f32 = 36.;
+const MODE_PILL_HEIGHT: f32 = 34.;
+/// From a mode button's bottom edge to the hover card: past the pill's own
+/// padding and the mode caption under it, so the card never covers the name
+/// of the mode it describes.
+const MODE_HOVER_CARD_OFFSET: f32 = 3. + 4. + 11. + 8.;
 
 /// `h-[42px]` in deviceRowStyles.ts.
 const DEVICE_ROW_HEIGHT: f32 = 42.;
@@ -51,10 +66,20 @@ fn remembered_camera(id: &recording::DeviceOrModelID, cameras: &[CameraOption]) 
                 recording::DeviceOrModelID::ModelID(model) => Some(model.clone()),
                 recording::DeviceOrModelID::DeviceID(_) => None,
             },
-            label: "Camera".to_string(),
+            label: String::new(),
             best_format: None,
             formats: Vec::new(),
         })
+}
+
+/// A remembered camera that isn't connected has no device name, so its row
+/// reads the fallback through the active locale on every render.
+pub(crate) fn camera_label(label: &str) -> String {
+    if label.is_empty() {
+        tr::main::device::fallback_camera().to_string()
+    } else {
+        label.to_string()
+    }
 }
 
 fn remembered_microphone(name: &str, microphones: &[MicrophoneOption]) -> MicrophoneOption {
@@ -67,6 +92,25 @@ fn remembered_microphone(name: &str, microphones: &[MicrophoneOption]) -> Microp
             sample_rate: None,
             channels: None,
         })
+}
+
+const LINK_START_DEVICE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkStartDevices {
+    Ready,
+    Wait,
+    NotReady,
+}
+
+fn link_start_devices(enumerating: bool, format_pending: bool) -> LinkStartDevices {
+    if format_pending {
+        LinkStartDevices::NotReady
+    } else if enumerating {
+        LinkStartDevices::Wait
+    } else {
+        LinkStartDevices::Ready
+    }
 }
 
 fn take_pending_recording_inputs(
@@ -88,11 +132,23 @@ pub enum Mode {
     Screenshot,
 }
 
-fn effective_recording_mode(preferred: Mode, editor_recording: bool) -> Mode {
+fn recording_mode_for(mode: Mode) -> Option<recording::RecordingMode> {
+    match mode {
+        Mode::Instant => Some(recording::RecordingMode::Instant),
+        Mode::Studio => Some(recording::RecordingMode::Studio),
+        Mode::Screenshot => None,
+    }
+}
+
+fn effective_recording_mode(
+    preferred: Mode,
+    capture: Option<Mode>,
+    editor_recording: bool,
+) -> Mode {
     if editor_recording {
         Mode::Studio
     } else {
-        preferred
+        capture.unwrap_or(preferred)
     }
 }
 
@@ -125,6 +181,15 @@ impl Mode {
             .unwrap_or(Self::Instant)
     }
 
+    /// The mode a "Record …" shortcut or tray item records in: this one, or
+    /// Studio when this is Screenshot, so a Record command always records.
+    pub fn for_recording(self) -> Self {
+        match self {
+            Self::Screenshot => Self::Studio,
+            mode => mode,
+        }
+    }
+
     pub fn icon(self) -> &'static str {
         match self {
             Self::Instant => "icons/instant.svg",
@@ -134,7 +199,7 @@ impl Mode {
     }
 
     /// `size-4` for instant, `size-[0.9rem]` for the other two.
-    fn icon_size(self) -> f32 {
+    pub(crate) fn icon_size(self) -> f32 {
         match self {
             Self::Instant => 16.,
             Self::Studio | Self::Screenshot => 14.4,
@@ -152,49 +217,250 @@ impl Mode {
         }
     }
 
-    fn panel_description(self) -> &'static str {
+    /// [`Self::panel_title`] in the UI language. `panel_title` stays English:
+    /// it names element ids and log fields.
+    pub(crate) fn display_name(self) -> &'static str {
         match self {
-            Self::Instant => {
-                "Share instantly with a link. Your recording uploads as you record, so you \
-                 can share it immediately when you're done."
-            }
-            Self::Studio => {
-                "Record locally in the highest quality for editing later. Perfect for \
-                 creating polished content with effects and transitions."
-            }
-            Self::Screenshot => {
-                "Capture and annotate screenshots instantly. Great for quick captures, bug \
-                 reports, and visual communication."
-            }
+            Self::Instant => tr::main::mode::name::instant(),
+            Self::Studio => tr::main::mode::name::studio(),
+            Self::Screenshot => tr::main::mode::name::screenshot(),
+        }
+    }
+
+    pub(crate) fn hover_title(self) -> &'static str {
+        match self {
+            Self::Instant => tr::main::mode::hover::instant(),
+            Self::Studio => tr::main::mode::hover::studio(),
+            Self::Screenshot => tr::main::mode::hover::screenshot(),
+        }
+    }
+
+    fn header_title(self) -> &'static str {
+        match self {
+            Self::Instant => tr::main::mode::header::instant(),
+            Self::Studio => tr::main::mode::header::studio(),
+            Self::Screenshot => tr::main::mode::header::screenshot(),
         }
     }
 }
 
-fn capture_hover_fill(theme: Theme, selected: bool, chevron: bool) -> Hsla {
-    if selected {
-        if chevron {
-            Theme::with_alpha(theme.blue_9, if theme.is_dark() { 0.30 } else { 0.22 })
-        } else {
-            theme.tile_selected_hover_bg()
-        }
+pub(crate) fn glass_tint(theme: Theme, light: f32, dark: f32) -> Hsla {
+    if theme.is_dark() {
+        gpui::hsla(0., 0., 1., dark)
     } else {
-        Theme::with_alpha(theme.blue_9, if chevron { 0.16 } else { 0.07 })
+        gpui::hsla(0., 0., 0., light)
     }
 }
 
-#[derive(Default)]
-struct ModeHoverState {
-    trigger: Option<Mode>,
-    card: Option<Mode>,
-    visible: Option<Mode>,
+pub(crate) fn grouped_list(theme: Theme, rows: Vec<gpui::AnyElement>, inset: f32) -> gpui::Div {
+    let count = rows.len();
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .p(px(4.))
+        .rounded(px(10.))
+        .map(|this| glass_button(this, theme, false));
+    for (index, row) in rows.into_iter().enumerate() {
+        group = group.child(row);
+        if index + 1 < count {
+            group = group.child(
+                div()
+                    .h(px(1.))
+                    .ml(px(inset))
+                    .mr(px(8.))
+                    .bg(glass_tint(theme, 0.08, 0.1)),
+            );
+        }
+    }
+    group
 }
 
-impl ModeHoverState {
-    fn target(&self) -> Option<Mode> {
+pub(crate) fn glass_hover(theme: Theme) -> Hsla {
+    glass_tint(theme, 0.06, 0.07)
+}
+
+pub(crate) fn glass_press(theme: Theme) -> Hsla {
+    glass_tint(theme, 0.1, 0.11)
+}
+
+fn shadow(color: Hsla, y: f32, blur: f32, spread: f32, inset: bool) -> gpui::BoxShadow {
+    gpui::BoxShadow {
+        color,
+        offset: gpui::point(px(0.), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset,
+    }
+}
+
+/// A control on the main window's glass, as macOS draws one inside a glass
+/// window (`scripts/glass-reference/gallery.swift`): a flat, soft fill with
+/// no outline, gradient or lift, since glass does not stack on glass. The
+/// selected card takes the accent as a tint.
+pub(crate) fn glass_button<E: Styled>(element: E, theme: Theme, selected: bool) -> E {
+    let fill = match (selected, theme.is_dark()) {
+        (false, false) => gpui::hsla(0., 0., 0., 0.05),
+        (false, true) => gpui::hsla(0., 0., 1., 0.08),
+        (true, false) => Theme::with_alpha(theme.blue_9, 0.14),
+        (true, true) => Theme::with_alpha(theme.blue_9, 0.28),
+    };
+    // A hairline so the control holds its shape over whatever shows through
+    // the window's glass, light or dark.
+    let edge = if theme.is_dark() {
+        gpui::hsla(0., 0., 1., 0.1)
+    } else {
+        gpui::hsla(0., 0., 0., 0.08)
+    };
+    element.bg(fill).border_1().border_color(edge)
+}
+
+const LIBRARY_TILE_RADIUS: f32 = 12.;
+const LIBRARY_THUMB_RADIUS: f32 = 8.;
+const LIBRARY_THUMB_HEIGHT: f32 = 84.;
+
+fn library_tile(tile: gpui::Stateful<gpui::Div>, theme: Theme) -> gpui::Stateful<gpui::Div> {
+    tile.flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(2.))
+        .p(px(4.))
+        .rounded(px(LIBRARY_TILE_RADIUS))
+        .map(|this| glass_button(this, theme, false))
+        .hover(move |style| style.bg(library_tile_hover(theme)))
+}
+
+fn library_tile_hover(theme: Theme) -> Hsla {
+    glass_tint(theme, 0.08, 0.12)
+}
+
+fn library_thumb_frame(theme: Theme) -> gpui::Div {
+    div()
+        .relative()
+        .w_full()
+        .h(px(LIBRARY_THUMB_HEIGHT))
+        .rounded(px(LIBRARY_THUMB_RADIUS))
+        .overflow_hidden()
+        .bg(glass_tint(theme, 0.04, 0.08))
+}
+
+/// A hairline over the preview's edge, drawn after it so a light or dark
+/// picture still reads as its own panel.
+fn library_thumb_rim(theme: Theme) -> gpui::Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(LIBRARY_THUMB_RADIUS))
+        .border_1()
+        .border_color(glass_tint(theme, 0.08, 0.1))
+}
+
+fn library_placeholder(theme: Theme, icon: &'static str) -> gpui::Div {
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::linear_gradient(
+            160.,
+            gpui::linear_color_stop(glass_tint(theme, 0.02, 0.04), 0.),
+            gpui::linear_color_stop(glass_tint(theme, 0.07, 0.11), 1.),
+        ))
+        .child(
+            div()
+                .size(px(34.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(glass_tint(theme, 0.05, 0.1))
+                .child(svg().path(icon).size(px(16.)).text_color(theme.gray_10)),
+        )
+}
+
+fn library_badge(label: impl Into<SharedString>) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(6.))
+        .top(px(6.))
+        .rounded_full()
+        .bg(black_alpha(0.5))
+        .px(px(7.))
+        .py(px(2.))
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(gpui::white())
+        .child(label.into())
+}
+
+fn library_caption(theme: Theme, label: String, subtitle: Option<String>) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .min_w_0()
+        .gap(px(1.))
+        .px(px(4.))
+        .pt(px(6.))
+        .pb(px(2.))
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.gray_12)
+                .child(label),
+        )
+        .children(subtitle.map(|subtitle| {
+            div()
+                .w_full()
+                .truncate()
+                .text_size(px(11.))
+                .text_color(theme.gray_10)
+                .child(subtitle)
+        }))
+}
+
+fn capture_hover_fill(theme: Theme, selected: bool) -> Hsla {
+    if selected {
+        Theme::with_alpha(theme.blue_9, 0.06)
+    } else {
+        glass_tint(theme, 0.04, 0.05)
+    }
+}
+
+fn capture_press_fill(theme: Theme, selected: bool) -> Hsla {
+    if selected {
+        Theme::with_alpha(theme.blue_9, 0.12)
+    } else {
+        glass_tint(theme, 0.07, 0.09)
+    }
+}
+
+struct ModeHoverState<T = Mode> {
+    trigger: Option<T>,
+    card: Option<T>,
+    visible: Option<T>,
+}
+
+impl<T> Default for ModeHoverState<T> {
+    fn default() -> Self {
+        Self {
+            trigger: None,
+            card: None,
+            visible: None,
+        }
+    }
+}
+
+impl<T: Copy + PartialEq> ModeHoverState<T> {
+    fn target(&self) -> Option<T> {
         self.trigger.or(self.card)
     }
 
-    fn update(&mut self, mode: Mode, card: bool, hovered: bool) {
+    fn update(&mut self, mode: T, card: bool, hovered: bool) {
         if !card && hovered && self.card != Some(mode) {
             self.card = None;
         }
@@ -222,13 +488,9 @@ impl gpui::RenderOnce for ModeHoverCard {
         let theme = self.theme;
         let mode = self.mode;
         let description = match mode {
-            Mode::Instant => {
-                "No rendering required — uploads on the fly so you can share the link the moment you stop."
-            }
-            Mode::Studio => {
-                "Saves to your computer and opens the editor when you stop. Choose recording quality in settings."
-            }
-            Mode::Screenshot => "Capture and annotate stills.",
+            Mode::Instant => tr::main::mode::hover::instant_description(),
+            Mode::Studio => tr::main::mode::hover::studio_description(),
+            Mode::Screenshot => tr::main::mode::hover::screenshot_description(),
         };
         div()
             .flex()
@@ -246,7 +508,7 @@ impl gpui::RenderOnce for ModeHoverCard {
             .child(
                 div()
                     .text_size(px(12.))
-                    .child(format!("{} mode", mode.panel_title())),
+                    .child(mode.hover_title()),
             )
             .child(
                 div()
@@ -255,38 +517,41 @@ impl gpui::RenderOnce for ModeHoverCard {
                     .text_color(theme.gray_4)
                     .child(description),
             )
-            .when(mode != Mode::Screenshot, |this| {
-                this.child(
-                    div()
-                        .id("mode-quality-settings")
-                        .group("mode-quality-settings")
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .mx(px(-4.))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .text_size(px(11.))
-                        .text_color(theme.gray_4)
-                        .hover(|style| style.bg(theme.gray_11).text_color(theme.gray_1))
-                        .child(
-                            svg()
-                                .path("icons/settings.svg")
-                                .size(px(12.))
-                                .text_color(theme.gray_4)
-                                .group_hover("mode-quality-settings", |style| {
-                                    style.text_color(theme.gray_1)
-                                }),
-                        )
-                        .child("Quality settings")
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.defer(move |cx| app_windows::open_quality_settings(mode, cx));
-                        }),
-                )
-            })
+            .when_some(
+                (mode != Mode::Screenshot).then_some(mode),
+                |this, mode| {
+                    this.child(
+                        div()
+                            .id("mode-quality-settings")
+                            .group("mode-quality-settings")
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .mx(px(-4.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .text_size(px(11.))
+                            .text_color(theme.gray_4)
+                            .hover(|style| style.bg(theme.gray_11).text_color(theme.gray_1))
+                            .child(
+                                svg()
+                                    .path("icons/settings.svg")
+                                    .size(px(12.))
+                                    .text_color(theme.gray_4)
+                                    .group_hover("mode-quality-settings", |style| {
+                                        style.text_color(theme.gray_1)
+                                    }),
+                            )
+                            .child(tr::main::mode::hover::quality_settings())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.defer(move |cx| app_windows::open_quality_settings(mode, cx));
+                            }),
+                    )
+                },
+            )
     }
 }
 
@@ -296,6 +561,7 @@ pub enum TargetType {
     Window,
     Area,
     CameraOnly,
+    AudioOnly,
 }
 
 impl TargetType {
@@ -305,6 +571,19 @@ impl TargetType {
             Self::Window => "Window",
             Self::Area => "Area",
             Self::CameraOnly => "Camera Only",
+            Self::AudioOnly => "Audio Only",
+        }
+    }
+
+    /// [`Self::label`] in the UI language. `label` stays English: it names
+    /// element ids.
+    fn display_label(self) -> &'static str {
+        match self {
+            Self::Display => tr::main::target::display(),
+            Self::Window => tr::main::target::window(),
+            Self::Area => tr::main::target::area(),
+            Self::CameraOnly => tr::main::target::camera_only(),
+            Self::AudioOnly => tr::main::target::audio_only(),
         }
     }
 
@@ -314,6 +593,7 @@ impl TargetType {
             Self::Window => "icons/window.svg",
             Self::Area => "icons/area.svg",
             Self::CameraOnly => "icons/camera.svg",
+            Self::AudioOnly => "icons/microphone.svg",
         }
     }
 }
@@ -444,6 +724,31 @@ enum DeviceFormat {
 }
 
 impl DeviceFormat {
+    fn parts(self) -> (String, Option<String>) {
+        match self {
+            Self::Camera(settings) => {
+                match (settings.width, settings.height, settings.frame_rate) {
+                    (Some(width), Some(height), Some(rate)) => (
+                        format!("{width} × {height}"),
+                        Some(format!("{rate:.0} fps")),
+                    ),
+                    _ => (tr::main::device::format::default().into(), None),
+                }
+            }
+            Self::Microphone(settings) => match (settings.sample_rate, settings.channels) {
+                (Some(rate), Some(channels)) => {
+                    let channels: String = match channels {
+                        1 => tr::main::device::format::mono().into(),
+                        2 => tr::main::device::format::stereo().into(),
+                        count => tr::main::device::format::channels(usize::from(count)),
+                    };
+                    (format!("{} kHz", rate as f32 / 1000.), Some(channels))
+                }
+                _ => (tr::main::device::format::default().into(), None),
+            },
+        }
+    }
+
     fn label(self) -> String {
         match self {
             Self::Camera(settings) => {
@@ -451,19 +756,19 @@ impl DeviceFormat {
                     (Some(width), Some(height), Some(rate)) => {
                         format!("{width}×{height} @ {rate:.0}fps")
                     }
-                    _ => "Default".into(),
+                    _ => tr::main::device::format::default().into(),
                 }
             }
             Self::Microphone(settings) => match (settings.sample_rate, settings.channels) {
                 (Some(rate), Some(channels)) => {
                     let channels = match channels {
-                        1 => "Mono".into(),
-                        2 => "Stereo".into(),
-                        count => format!("{count} channels"),
+                        1 => tr::main::device::format::mono().into(),
+                        2 => tr::main::device::format::stereo().into(),
+                        count => tr::main::device::format::channels(usize::from(count)),
                     };
                     format!("{}kHz {channels}", rate as f32 / 1000.)
                 }
-                _ => "Default".into(),
+                _ => tr::main::device::format::default().into(),
             },
         }
     }
@@ -490,7 +795,7 @@ fn complete_format_request(
         if save(&pending.target, pending.format) {
             Ok(pending.format)
         } else {
-            Err("Could not save the device format preference. Try again.".to_string())
+            Err(tr::main::device::format::save_failed().to_string())
         }
     }))
 }
@@ -512,17 +817,32 @@ fn save_device_format(target: &DeviceFormatTarget, format: DeviceFormat) -> bool
 }
 
 impl DeviceMenu {
-    fn title(self) -> &'static str {
+    fn permission(self) -> OSPermission {
+        match self {
+            Self::Camera => OSPermission::Camera,
+            Self::Microphone => OSPermission::Microphone,
+        }
+    }
+
+    /// Element ids; [`Self::title`] is the label.
+    fn id_name(self) -> &'static str {
         match self {
             Self::Camera => "Camera",
             Self::Microphone => "Microphone",
         }
     }
 
+    fn title(self) -> &'static str {
+        match self {
+            Self::Camera => tr::main::device::camera(),
+            Self::Microphone => tr::main::device::microphone(),
+        }
+    }
+
     fn none_label(self) -> &'static str {
         match self {
-            Self::Camera => "No Camera",
-            Self::Microphone => "No Microphone",
+            Self::Camera => tr::main::device::no_camera(),
+            Self::Microphone => tr::main::device::no_microphone(),
         }
     }
 
@@ -535,10 +855,10 @@ impl DeviceMenu {
 
     fn empty_message(self, searching: bool) -> &'static str {
         match (self, searching) {
-            (Self::Camera, false) => "No cameras found",
-            (Self::Camera, true) => "No matching cameras",
-            (Self::Microphone, false) => "No microphones found",
-            (Self::Microphone, true) => "No matching microphones",
+            (Self::Camera, false) => tr::main::device::no_cameras(),
+            (Self::Camera, true) => tr::main::device::no_matching_cameras(),
+            (Self::Microphone, false) => tr::main::device::no_microphones(),
+            (Self::Microphone, true) => tr::main::device::no_matching_microphones(),
         }
     }
 }
@@ -565,38 +885,70 @@ pub enum Panel {
 pub enum LibraryKind {
     Recordings,
     Screenshots,
+    Notes,
 }
 
 impl LibraryKind {
-    fn settings_page(self) -> Page {
+    const ALL: [Self; 3] = [Self::Recordings, Self::Screenshots, Self::Notes];
+
+    fn id(self) -> &'static str {
         match self {
-            Self::Recordings => Page::Recordings,
-            Self::Screenshots => Page::Screenshots,
+            Self::Recordings => "recordings",
+            Self::Screenshots => "screenshots",
+            Self::Notes => "notes",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+
+    /// The tab the Library button opens: the one last used, else Recordings.
+    fn remembered(state: &crate::store::PersistedState) -> Self {
+        state
+            .library_tab
+            .as_deref()
+            .and_then(Self::from_id)
+            .unwrap_or(Self::Recordings)
+    }
+
+    fn tab_label(self) -> &'static str {
+        match self {
+            Self::Recordings => tr::main::header::recordings(),
+            Self::Screenshots => tr::main::header::screenshots(),
+            Self::Notes => tr::main::header::notes(),
+        }
+    }
+
+    fn settings_page(self) -> Option<Page> {
+        match self {
+            Self::Recordings => Some(Page::Recordings),
+            Self::Screenshots => Some(Page::Screenshots),
+            Self::Notes => None,
         }
     }
 
     fn import_label(self) -> &'static str {
         match self {
-            Self::Recordings => "Import",
-            Self::Screenshots => "Import image",
+            Self::Recordings => tr::main::library::import_recordings(),
+            Self::Screenshots => tr::main::library::import_screenshots(),
+            Self::Notes => tr::main::library::open_notes(),
         }
     }
 
     fn empty_title(self) -> &'static str {
         match self {
-            Self::Recordings => "No recordings yet",
-            Self::Screenshots => "No screenshots yet",
+            Self::Recordings => tr::main::library::no_recordings(),
+            Self::Screenshots => tr::main::library::no_screenshots(),
+            Self::Notes => tr::main::library::no_notes(),
         }
     }
 
     fn empty_description(self) -> &'static str {
         match self {
-            Self::Recordings => {
-                "Your screen recordings will appear here. Start recording to get started!"
-            }
-            Self::Screenshots => {
-                "Your screenshots will appear here. Take a screenshot to get started!"
-            }
+            Self::Recordings => tr::main::library::recordings_description(),
+            Self::Screenshots => tr::main::library::screenshots_description(),
+            Self::Notes => tr::main::library::notes_description(),
         }
     }
 
@@ -604,20 +956,23 @@ impl LibraryKind {
         match self {
             Self::Recordings => "icons/square-play.svg",
             Self::Screenshots => "icons/image.svg",
+            Self::Notes => "icons/notebook.svg",
         }
     }
 
     fn view_all_label(self) -> &'static str {
         match self {
-            Self::Recordings => "View All Recordings",
-            Self::Screenshots => "View All Screenshots",
+            Self::Recordings => tr::main::library::view_all_recordings(),
+            Self::Screenshots => tr::main::library::view_all_screenshots(),
+            Self::Notes => tr::main::library::open_notes(),
         }
     }
 
     fn no_match(self) -> &'static str {
         match self {
-            Self::Recordings => "No matching recordings",
-            Self::Screenshots => "No matching screenshots",
+            Self::Recordings => tr::main::library::no_matching_recordings(),
+            Self::Screenshots => tr::main::library::no_matching_screenshots(),
+            Self::Notes => tr::main::library::no_matching_notes(),
         }
     }
 }
@@ -625,6 +980,51 @@ impl LibraryKind {
 enum LibraryItems {
     Recordings(Vec<LibraryRow<RecordingItem>>),
     Screenshots(Vec<LibraryRow<ScreenshotItem>>),
+    Notes(Vec<NoteRow>),
+}
+
+const LIBRARY_NOTES_LIMIT: usize = 40;
+
+#[derive(Debug, Clone, PartialEq)]
+struct NoteRow {
+    id: String,
+    title: String,
+    at: chrono::DateTime<chrono::Utc>,
+}
+
+impl NoteRow {
+    fn display_title(&self) -> String {
+        if self.title.trim().is_empty() {
+            tr::documents::untitled().to_string()
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+/// Newest first, trash left out, like the notes window's home.
+fn recent_notes(library: &cap_meetings::library::Library, limit: usize) -> Vec<NoteRow> {
+    let listing = match library.list(&cap_meetings::library::ListFilter::default()) {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::warn!(%error, "could not list notes for the library panel");
+            return Vec::new();
+        }
+    };
+    newest_notes(listing.docs, limit)
+}
+
+fn newest_notes(mut docs: Vec<cap_meetings::library::DocMeta>, limit: usize) -> Vec<NoteRow> {
+    docs.retain(|doc| !doc.is_trashed());
+    docs.sort_by(|a, b| b.sort_time().cmp(&a.sort_time()));
+    docs.truncate(limit);
+    docs.into_iter()
+        .map(|doc| NoteRow {
+            at: doc.sort_time(),
+            id: doc.id,
+            title: doc.title,
+        })
+        .collect()
 }
 
 struct LibraryRow<T> {
@@ -675,6 +1075,17 @@ impl RecordingStartPermit {
     }
 }
 
+/// Instant Mode's sign-in gate, shown here when the overlay's "Sign In To
+/// Use" is pressed: the overlays close so the browser is reachable, and they
+/// re-open for `kind` once the account is signed in.
+struct SignInPrompt {
+    kind: TargetType,
+    /// The mode a Start shortcut asked for, so signing in carries on in it
+    /// without changing the selected mode.
+    mode: Option<Mode>,
+    error: Option<String>,
+}
+
 struct MicrophoneWarning {
     config: recording::StartConfig,
     permit: RecordingStartPermit,
@@ -682,18 +1093,69 @@ struct MicrophoneWarning {
     error: Option<String>,
 }
 
+struct QueuedLinkStart<T> {
+    config: T,
+    permit: RecordingStartPermit,
+    _timeout: Task<()>,
+}
+
+struct LinkStartSlot<T>(Option<QueuedLinkStart<T>>);
+
+impl<T> Default for LinkStartSlot<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> LinkStartSlot<T> {
+    fn queue(&mut self, config: T, permit: RecordingStartPermit, timeout: Task<()>) {
+        self.0 = Some(QueuedLinkStart {
+            config,
+            permit,
+            _timeout: timeout,
+        });
+    }
+
+    fn take(&mut self) -> Option<(T, RecordingStartPermit)> {
+        self.0.take().map(|queued| (queued.config, queued.permit))
+    }
+
+    fn expire(&mut self, permit: &RecordingStartPermit) -> bool {
+        if !self
+            .0
+            .as_ref()
+            .is_some_and(|queued| queued.permit.same(permit))
+        {
+            return false;
+        }
+        self.0 = None;
+        true
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+}
+
 pub struct MainWindow {
-    theme: Theme,
+    pub(crate) theme: Theme,
     mode: Mode,
+    /// The mode the shortcut or tray item that opened the picker asked for,
+    /// in place of `mode` until that capture ends, the picker is dismissed,
+    /// or the user arms it or picks a mode themselves. Those commands name
+    /// what they capture; `mode` stays the user's own pick.
+    capture_mode: Option<Mode>,
     mode_hover: ModeHoverState,
     mode_hover_task: Option<Task<()>>,
     mode_hover_bounds: [Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>; 3],
-    target: Option<TargetType>,
-    devices: DeviceSnapshot,
+    pub(crate) target: Option<TargetType>,
+    pub(crate) devices: DeviceSnapshot,
     camera: Option<CameraOption>,
     camera_id: Option<recording::DeviceOrModelID>,
+    camera_picture_restored: bool,
     microphone: Option<MicrophoneOption>,
     microphone_level: Entity<ui::MicrophoneLevel>,
+    device_microphone_level: Entity<ui::MicrophoneLevel>,
     pending_device_restore: crate::store::RecordingInputSettings,
     device_restore_suspended: bool,
     device_format_target: Option<DeviceFormatTarget>,
@@ -706,7 +1168,11 @@ pub struct MainWindow {
     /// Which display/window is selected for each split target.
     selected_display: Option<DisplayOption>,
     selected_window: Option<WindowOption>,
-    panel: Option<Panel>,
+    pub(crate) panel: Option<Panel>,
+    mode_info_opened_at: std::time::Instant,
+    pub(crate) mode_info_preview: Option<Mode>,
+    pub(crate) mode_info_focus: [gpui::FocusHandle; 3],
+    pub(crate) mode_info_focused: Option<Mode>,
     /// Live filter text for the device and target panels -- a mirror of
     /// `search_input`'s value, kept as a plain `String` because every list in
     /// the panel filters against it from a `&self` method.
@@ -717,16 +1183,20 @@ pub struct MainWindow {
     _search_events: gpui::Subscription,
     /// True until the background enumeration has reported back, so the panel can
     /// say "Loading..." rather than "No cameras found".
-    enumerating: bool,
+    pub(crate) enumerating: bool,
     /// The app-wide recording session; the lifecycle itself lives there so the
     /// controls bar window can drive the same recording.
-    session: Entity<RecordingSession>,
+    pub(crate) session: Entity<RecordingSession>,
     checking_storage: bool,
     deep_link_start: Option<RecordingStartPermit>,
+    queued_link_start: LinkStartSlot<recording::StartConfig>,
     microphone_warning: Option<MicrophoneWarning>,
+    sign_in_prompt: Option<SignInPrompt>,
+    copied_error: Option<String>,
     /// Header recordings / screenshots panel. Scanned only while that panel
     /// is open so a large library is not walked on every home paint.
     library: Option<LibraryItems>,
+    library_kind: LibraryKind,
     library_task: Option<gpui::Task<()>>,
     incomplete_recording: Option<library::IncompleteRecordingItem>,
     recovery_error: Option<String>,
@@ -751,6 +1221,9 @@ pub struct MainWindow {
     input_enumeration_gate: devices::InputEnumerationGate,
     /// `scheduleTargetListPrewarm` (`new-main/index.tsx:1897-1965`).
     prewarm_task: Option<gpui::Task<()>>,
+    pub(crate) keyboard_nav: bool,
+    _keyboard_nav: gpui::Subscription,
+    pub(crate) meeting_row: crate::meetings_ui::main_row::MeetingRow,
 }
 
 /// `createLicenseQuery` (`utils/queries.ts:257-273`): pro from the auth
@@ -782,9 +1255,9 @@ impl MainWindow {
     ) -> Self {
         crate::theme::bind_window(window, cx);
         window.on_window_should_close(cx, |_, cx| {
-            // The custom Windows X minimizes; native close requests must still quit.
+            // The custom Windows X hides to the tray; native close requests must still quit.
             #[cfg(target_os = "windows")]
-            cx.defer(crate::menus::quit);
+            cx.defer(|cx| crate::menus::quit(crate::menus::QuitSource::MainWindowClose, cx));
             #[cfg(not(target_os = "windows"))]
             cx.defer(app_windows::request_close_main);
             false
@@ -792,6 +1265,8 @@ impl MainWindow {
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 this.clear_mode_hover();
+            } else {
+                MediaAccess::global(cx).update(cx, |access, cx| access.refresh(cx));
             }
             #[cfg(target_os = "windows")]
             if window.is_window_active() && !this.devices.displays.is_empty() {
@@ -809,8 +1284,57 @@ impl MainWindow {
                 this.clear_mode_hover();
             }
             if phase == Phase::Idle && previous_phase != Phase::Idle {
+                this.end_capture_mode(cx);
                 this.scan_incomplete_recordings(window, cx, std::time::Duration::ZERO);
-                if let Some(notice) = session.read(cx).storage_notice.clone() {
+                let notice = {
+                    let session = session.read(cx);
+                    session
+                        .storage_notice
+                        .clone()
+                        .map(|notice| (tr::main::storage::title(), notice))
+                        .or_else(|| {
+                            session.capture_source_lost.then(|| {
+                                (
+                                    tr::dialog::capture::source_lost_title(),
+                                    tr::dialog::capture::source_lost().into(),
+                                )
+                            })
+                        })
+                };
+                let still_saving = notice.is_none() && session.read(cx).recording_still_saving;
+                #[cfg(not(windows))]
+                debug_assert!(!still_saving);
+                #[cfg(windows)]
+                if still_saving {
+                    let (title, message) = if session.read(cx).recording_save_stalled {
+                        (
+                            tr::dialog::saving::stalled_title(),
+                            tr::dialog::saving::stalled(),
+                        )
+                    } else {
+                        (
+                            tr::dialog::saving::title(),
+                            tr::dialog::saving::in_background(),
+                        )
+                    };
+                    // Shown in the window: a native dialog can stall the
+                    // window while the earlier recording is still being written.
+                    let main = cx.global::<app_windows::AppWindows>().main;
+                    cx.spawn(async move |_, cx| {
+                        let response = cx.update(|cx| {
+                            app_windows::show_main_window(cx);
+                            cx.activate(true);
+                            main.update(cx, |_, window, cx| {
+                                crate::editor_modal::informational_alert(title, message, window, cx)
+                            })
+                        });
+                        if let Ok(response) = response {
+                            let _ = response.await;
+                        }
+                    })
+                    .detach();
+                }
+                if let Some((title, notice)) = notice {
                     let main = cx.global::<app_windows::AppWindows>().main;
                     cx.spawn(async move |_, cx| {
                         let receiver = cx.update(|cx| {
@@ -819,9 +1343,9 @@ impl MainWindow {
                             main.update(cx, |_, window, cx| {
                                 window.prompt(
                                     gpui::PromptLevel::Warning,
-                                    "Low storage",
+                                    title,
                                     Some(&notice),
-                                    &[gpui::PromptButton::cancel("OK")],
+                                    &[gpui::PromptButton::cancel(tr::common::ok())],
                                     cx,
                                 )
                             })
@@ -840,13 +1364,25 @@ impl MainWindow {
 
         // Track the app-scoped feeds: the camera bubble's close button
         // deselects the camera there, and this window's selection has to
-        // follow. Repaints are gated to what is actually visible -- the mic
-        // meter notifies at ~20Hz and would otherwise repaint the home view
-        // for a level bar only the microphone picker shows.
+        // follow. Repaints are gated to what is actually visible.
         let feeds = Feeds::global(cx);
-        let microphone_level = cx.new(|cx| ui::MicrophoneLevel::new(&feeds, window, cx));
+        let mic_level = feeds.read(cx).mic_level().clone();
+        let microphone_level = cx.new(|cx| {
+            ui::MicrophoneLevel::new(
+                ui::MicrophoneLevelKind::CaptureButton,
+                &mic_level,
+                window,
+                cx,
+            )
+        });
+        let device_microphone_level = cx.new(|cx| {
+            ui::MicrophoneLevel::new(ui::MicrophoneLevelKind::DeviceRow, &mic_level, window, cx)
+        });
         cx.observe(&feeds, |this: &mut Self, feeds, cx| {
             let feeds = feeds.read(cx);
+            if feeds.camera_picture.is_some() {
+                this.pending_device_restore.camera_id = None;
+            }
             let camera_id = feeds.camera.as_ref().map(|camera| &camera.id);
             let camera_changed = this.camera_id.as_ref() != camera_id;
             if camera_changed {
@@ -901,13 +1437,73 @@ impl MainWindow {
         let search_input = cx.new(|cx| ui::TextInputState::single_line(window, cx));
         let search_events = cx.subscribe(&search_input, Self::on_search_event);
 
+        let media = MediaAccess::global(cx);
+        let mut media_allowed = (
+            media.read(cx).allowed(OSPermission::Camera),
+            media.read(cx).allowed(OSPermission::Microphone),
+        );
+        cx.observe(&media, move |this: &mut Self, media, cx| {
+            let allowed = (
+                media.read(cx).allowed(OSPermission::Camera),
+                media.read(cx).allowed(OSPermission::Microphone),
+            );
+            // A grant that lands after a device was picked (the prompt
+            // answered, or the switch flipped in System Settings) retries
+            // that device instead of leaving its failed start behind.
+            if allowed.0 && !media_allowed.0 && this.camera.is_some() {
+                let (camera, id) = (this.camera.clone(), this.camera_id.clone());
+                this.apply_camera_selection(camera, id, cx);
+            }
+            if allowed.1 && !media_allowed.1 && this.microphone.is_some() {
+                let microphone = this.microphone.clone();
+                this.apply_microphone_selection(microphone, cx);
+            }
+            media_allowed = allowed;
+            cx.notify();
+        })
+        .detach();
+
+        let sign_in = SignIn::global(cx);
+        cx.observe(&sign_in, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&sign_in, |this, _, event, cx| {
+            let SignInEvent::Finished { origin, outcome } = event else {
+                return;
+            };
+            let Some(prompt) = this.sign_in_prompt.as_mut() else {
+                return;
+            };
+            match outcome {
+                SignInOutcome::SignedIn => {
+                    let (kind, mode) = (prompt.kind, prompt.mode);
+                    this.sign_in_prompt = None;
+                    let session = this.session.read(cx);
+                    if session.phase == Phase::Idle && session.editor_recording_target().is_none() {
+                        this.arm_overlay_in(kind, mode, cx);
+                    }
+                }
+                SignInOutcome::Failed(error) if matches!(origin, SignInOrigin::Overlay(_)) => {
+                    prompt.error = Some(error.clone());
+                }
+                SignInOutcome::TimedOut if matches!(origin, SignInOrigin::Overlay(_)) => {
+                    prompt.error = Some(tr::main::sign_in::timed_out().into());
+                }
+                _ => {}
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let keyboard_nav = ui::keyboard_nav::install(window, cx, Self::keyboard_nav_blocked);
+        let meeting_row = crate::meetings_ui::main_row::MeetingRow::new(cx);
+
         Self {
             theme,
             // `rawOptions.mode` -- the recording mode is a persisted setting,
-            // and the tray's Select Mode submenu writes the same key, so the
+            // and the tray's mode picker writes the same key, so the
             // window has to start where the store left it rather than at a
             // hardcoded Instant.
             mode: Mode::from_store(),
+            capture_mode: None,
             mode_hover: ModeHoverState::default(),
             mode_hover_task: None,
             mode_hover_bounds: std::array::from_fn(|_| Rc::new(Cell::new(None))),
@@ -915,8 +1511,10 @@ impl MainWindow {
             devices: DeviceSnapshot::default(),
             camera: None,
             camera_id: None,
+            camera_picture_restored: false,
             microphone: None,
             microphone_level,
+            device_microphone_level,
             pending_device_restore: crate::store::RecordingInputSettings::load(),
             device_restore_suspended: false,
             device_format_target: None,
@@ -925,10 +1523,14 @@ impl MainWindow {
             device_format_generation: 0,
             device_format_pending: None,
             device_format_notice: None,
-            system_audio: false,
+            system_audio: crate::store::recording_system_audio(),
             selected_display: None,
             selected_window: None,
             panel: None,
+            mode_info_opened_at: std::time::Instant::now(),
+            mode_info_preview: None,
+            mode_info_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            mode_info_focused: None,
             search: String::new(),
             search_input,
             _search_events: search_events,
@@ -936,8 +1538,12 @@ impl MainWindow {
             session,
             checking_storage: false,
             deep_link_start: None,
+            queued_link_start: LinkStartSlot::default(),
             microphone_warning: None,
+            sign_in_prompt: None,
+            copied_error: None,
             library: None,
+            library_kind: LibraryKind::remembered(&crate::store::load()),
             library_task: None,
             incomplete_recording: None,
             recovery_error: None,
@@ -953,7 +1559,18 @@ impl MainWindow {
             input_poll_generation: 0,
             input_enumeration_gate: devices::InputEnumerationGate::default(),
             prewarm_task: None,
+            keyboard_nav: false,
+            _keyboard_nav: keyboard_nav,
+            meeting_row,
         }
+    }
+
+    fn keyboard_nav_blocked(&self, cx: &gpui::App) -> bool {
+        self.session.read(cx).phase != Phase::Idle
+            || self.microphone_warning.is_some()
+            || self.sign_in_prompt.is_some()
+            || self.idle_error(cx).is_some()
+            || app_windows::clean_capture_pending(cx)
     }
 
     /// Kick off device enumeration.
@@ -984,6 +1601,7 @@ impl MainWindow {
                 this.enumerating = false;
 
                 this.restore_recording_inputs(cx);
+                this.resume_queued_link_start(cx);
 
                 // `CAP_GPUI_AUTO_CAMERA=1`: select the first camera the way a
                 // click would -- the automated check drives the preview window
@@ -1013,15 +1631,28 @@ impl MainWindow {
                         this.set_microphone_selection(Some(microphone), cx);
                     }
                 }
-                // `CAP_GPUI_AUTO_PANEL=display|window`: open that target
-                // picker panel the way the chevron click does. Same reason as
-                // `CAP_GPUI_AUTO_CAMERA` above -- the chrome screenshots need
-                // the card grid on screen and synthetic clicks are dropped.
+                // `CAP_GPUI_AUTO_PANEL=display|window|camera|microphone|
+                // recordings|screenshots|modes`: open that panel the way a click
+                // does. Same reason as `CAP_GPUI_AUTO_CAMERA` above -- the
+                // chrome screenshots need the panel on screen and synthetic
+                // clicks are dropped.
                 match std::env::var("CAP_GPUI_AUTO_PANEL").as_deref() {
                     Ok("display") => {
                         this.open_panel(Panel::Target(TargetType::Display), window, cx)
                     }
                     Ok("window") => this.open_panel(Panel::Target(TargetType::Window), window, cx),
+                    Ok("camera") => this.open_panel(Panel::Device(DeviceMenu::Camera), window, cx),
+                    Ok("microphone") => {
+                        this.open_panel(Panel::Device(DeviceMenu::Microphone), window, cx)
+                    }
+                    Ok("recordings") => {
+                        this.open_panel(Panel::Library(LibraryKind::Recordings), window, cx)
+                    }
+                    Ok("screenshots") => {
+                        this.open_panel(Panel::Library(LibraryKind::Screenshots), window, cx)
+                    }
+                    Ok("notes") => this.open_panel(Panel::Library(LibraryKind::Notes), window, cx),
+                    Ok("modes") => this.open_panel(Panel::ModeInfo, window, cx),
                     _ => {}
                 }
                 // `if (!targetMode) scheduleTargetListPrewarm()` on
@@ -1101,11 +1732,14 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for image in self.thumbnails.retain_displays(&displays) {
+        let dropped = self.thumbnails.retain_displays(&displays);
+        let changed = self.devices.install_displays(displays) || !dropped.is_empty();
+        for image in dropped {
             let _ = window.drop_image(image);
         }
-        self.devices.displays = displays;
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn install_windows(
@@ -1114,11 +1748,14 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for image in self.thumbnails.retain_windows(&windows) {
+        let dropped = self.thumbnails.retain_windows(&windows);
+        let changed = self.devices.install_windows(windows) || !dropped.is_empty();
+        for image in dropped {
             let _ = window.drop_image(image);
         }
-        self.devices.windows = windows;
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Start one capture sweep, or return `None` because one is already in
@@ -1140,6 +1777,9 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Task<()>> {
+        if target_thumbnails::captures_paused() {
+            return None;
+        }
         match kind {
             TargetType::Display => {
                 if self.thumbnails.display_inflight() {
@@ -1182,9 +1822,13 @@ impl MainWindow {
                     // `setDisplayThumbnailsSignature` runs
                     // (`new-main/index.tsx:2617-2620`). Committing the
                     // signature at `Listed` time instead would mark a sweep
-                    // that never landed as up to date.
+                    // that never landed as up to date. Likewise a sweep that a
+                    // capture hang cut short: it stays stale so the picker
+                    // retries it once the pause lifts.
                     this.update(cx, |this, cx| {
-                        if let Some(signature) = swept {
+                        if let Some(signature) = swept
+                            && !target_thumbnails::captures_paused()
+                        {
                             this.thumbnails.set_display_signature(signature);
                         }
                         this.thumbnails.set_display_inflight(false);
@@ -1204,8 +1848,9 @@ impl MainWindow {
                 self.thumbnails.set_window_inflight(true);
 
                 let (events_tx, events) = flume::unbounded();
+                let current = self.thumbnails.captured_windows();
                 let capture = gpui_tokio::Tokio::spawn(cx, async move {
-                    target_thumbnails::capture_windows(events_tx).await;
+                    target_thumbnails::capture_windows(events_tx, current).await;
                 });
 
                 Some(cx.spawn_in(window, async move |this, cx| {
@@ -1229,7 +1874,9 @@ impl MainWindow {
                         }
                     }
                     this.update(cx, |this, cx| {
-                        if let Some(signature) = swept {
+                        if let Some(signature) = swept
+                            && !target_thumbnails::captures_paused()
+                        {
                             this.thumbnails.set_window_signature(signature);
                         }
                         this.thumbnails.set_window_inflight(false);
@@ -1239,8 +1886,8 @@ impl MainWindow {
                     .ok();
                 }))
             }
-            // Area and Camera Only have no cards to fill.
-            TargetType::Area | TargetType::CameraOnly => None,
+            // Area, Camera Only and Audio Only have no cards to fill.
+            TargetType::Area | TargetType::CameraOnly | TargetType::AudioOnly => None,
         }
     }
 
@@ -1258,7 +1905,10 @@ impl MainWindow {
     /// Nothing here runs while no target panel is open: `close_panel` drops the
     /// task, which is the `enabled:` on every one of those queries.
     fn start_target_poll(&mut self, kind: TargetType, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(kind, TargetType::Area | TargetType::CameraOnly) {
+        if matches!(
+            kind,
+            TargetType::Area | TargetType::CameraOnly | TargetType::AudioOnly
+        ) {
             self.target_poll_task = None;
             return;
         }
@@ -1425,11 +2075,12 @@ impl MainWindow {
                     id,
                     image,
                     app_icon,
+                    entry,
                 } => {
                     let icon = app_icon.map(|bytes| {
                         std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, bytes))
                     });
-                    if let Some(old) = self.thumbnails.insert_window(&id, image, icon) {
+                    if let Some(old) = self.thumbnails.insert_window(&id, image, icon, entry) {
                         let _ = window.drop_image(old);
                     }
                 }
@@ -1473,6 +2124,11 @@ impl MainWindow {
                 this.incomplete_recording = incomplete.into_iter().next();
                 if this.incomplete_recording.is_none() {
                     this.recovery_error = None;
+                } else if std::env::var("CAP_GPUI_AUTO_RECOVER").is_ok_and(|value| value == "1") {
+                    // The crash harness presses Recover, since unprivileged
+                    // synthetic clicks are dropped (as for every
+                    // `CAP_GPUI_AUTO_*` hook).
+                    this.process_incomplete_recording(true, window, cx);
                 }
                 cx.notify();
                 window.refresh();
@@ -1496,9 +2152,9 @@ impl MainWindow {
         if !recover
             && !crate::platform::confirm_dialog(
                 "Cap",
-                "Are you sure you want to delete this recording?",
-                "Yes",
-                "No",
+                tr::main::delete_recording_confirm(),
+                tr::common::yes(),
+                tr::common::no(),
                 false,
             )
         {
@@ -1540,7 +2196,7 @@ impl MainWindow {
                         this.scan_incomplete_recordings(window, cx, std::time::Duration::ZERO);
                         if recover {
                             if project_path.join("content/output.mp4").is_file() {
-                                cx.reveal_path(&project_path.join("content/output.mp4"));
+                                library::reveal_path(&project_path.join("content/output.mp4"), cx);
                             } else {
                                 cx.defer(move |cx| app_windows::open_editor(project_path, cx));
                             }
@@ -1625,7 +2281,16 @@ impl MainWindow {
     /// Called when the overlays are dismissed (Escape, their close button) so
     /// the armed tile stops looking armed.
     pub fn clear_target(&mut self, cx: &mut Context<Self>) {
+        self.end_capture_mode(cx);
         if self.target.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Back to the saved mode: the capture a shortcut or tray item opened the
+    /// picker for is over, or the user took the picker over.
+    pub fn end_capture_mode(&mut self, cx: &mut Context<Self>) {
+        if self.capture_mode.take().is_some() {
             cx.notify();
         }
     }
@@ -1639,6 +2304,7 @@ impl MainWindow {
     pub(crate) fn effective_mode(&self, cx: &gpui::App) -> Mode {
         effective_recording_mode(
             self.mode(),
+            self.capture_mode,
             self.session.read(cx).editor_recording_target().is_some(),
         )
     }
@@ -1650,15 +2316,26 @@ impl MainWindow {
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.clear_mode_hover();
         cx.notify();
-        if self.mode == mode
-            || self.is_preparing_recording()
+        if self.is_preparing_recording()
             || self.session.read(cx).editor_recording_target().is_some()
         {
             return;
         }
+        // A pick ends the capture command's mode, so a picker it opened
+        // follows the pick even when that is already the saved mode.
+        let select = crate::target_overlay::TargetSelect::global(cx);
+        if self
+            .capture_mode
+            .take()
+            .is_some_and(|capture| capture != mode)
+        {
+            select.update(cx, |select, cx| select.set_recording_mode(mode, cx));
+        }
+        if self.mode == mode {
+            return;
+        }
         self.mode = mode;
         // Open overlays label their start button with the mode.
-        let select = crate::target_overlay::TargetSelect::global(cx);
         select.update(cx, |select, cx| select.set_recording_mode(mode, cx));
         tracing::info!(
             mode = mode.panel_title(),
@@ -1669,7 +2346,7 @@ impl MainWindow {
         // `RecordingSettingsStore::set_mode` plus the two tray refreshes it
         // triggers (`handle_mode_selection`). Every mode affordance -- the
         // pill, the info panel, the mode select window and the tray's own
-        // Select Mode submenu -- reaches this method, so this is the one place
+        // mode picker -- reaches this method, so this is the one place
         // the setting is written.
         // Written inline, like every other store write in this app (and like
         // `RecordingSettingsStore::set_mode` itself): a background write would
@@ -1683,7 +2360,7 @@ impl MainWindow {
     /// The concrete capture target the current UI state describes, or `None`
     /// when starting makes no sense yet (no target mode, Window mode with no
     /// window picked, Area mode -- which is drawn on the overlay).
-    fn armed_target(&self) -> Option<ScreenCaptureTarget> {
+    pub(crate) fn armed_target(&self) -> Option<ScreenCaptureTarget> {
         match self.target? {
             TargetType::Display => {
                 // The Tauri flow preselects the primary display the moment the
@@ -1705,17 +2382,14 @@ impl MainWindow {
             }
             TargetType::Area => None,
             TargetType::CameraOnly => Some(ScreenCaptureTarget::CameraOnly),
+            TargetType::AudioOnly => Some(ScreenCaptureTarget::AudioOnly),
         }
     }
 
     /// The recording mode the Mode pill maps to, `None` for Screenshot (that
     /// path does not go through the recording actors at all).
     fn recording_mode(&self, cx: &gpui::App) -> Option<recording::RecordingMode> {
-        match self.effective_mode(cx) {
-            Mode::Instant => Some(recording::RecordingMode::Instant),
-            Mode::Studio => Some(recording::RecordingMode::Studio),
-            Mode::Screenshot => None,
-        }
+        recording_mode_for(self.effective_mode(cx))
     }
 
     /// Dev-only end-to-end driver (`CAP_GPUI_AUTO_RECORD=studio:5`): synthetic
@@ -1747,6 +2421,7 @@ impl MainWindow {
         // `CAP_GPUI_AUTO_PAUSE=1`: wiggle pause/resume in the middle third, so
         // ffprobe duration < wall time proves the pause reached the engine.
         let pause_wiggle = std::env::var("CAP_GPUI_AUTO_PAUSE").is_ok_and(|v| v == "1");
+        let delete = std::env::var("CAP_GPUI_AUTO_DELETE").is_ok_and(|v| v == "1");
 
         let skip_mic = std::env::var("CAP_GPUI_AUTO_NO_MIC").is_ok_and(|v| v == "1")
             || mode == Mode::Screenshot;
@@ -1754,13 +2429,22 @@ impl MainWindow {
             self.set_microphone_selection(None, cx);
         }
         let required_window = auto_window_title();
+        // Pause and stop go to the session: on Linux the main window is not
+        // there while a window or Instant recording runs.
+        let session = self.session.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             // Give enumeration and the first paint a moment; the recorder
             // itself does not depend on it, but the screenshots should show
             // real device rows.
+            // `CAP_GPUI_AUTO_RECORD_DELAY=<secs>` starts later, so another
+            // session (meeting notes) can be running first.
+            let delay = std::env::var("CAP_GPUI_AUTO_RECORD_DELAY")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(2);
             cx.background_executor()
-                .timer(std::time::Duration::from_secs(2))
+                .timer(std::time::Duration::from_secs(delay))
                 .await;
             if !skip_mic {
                 // Exercise the microphone path too: record with the system default
@@ -1800,6 +2484,16 @@ impl MainWindow {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(1500))
                     .await;
+            } else if this
+                .update_in(cx, |this, _window, cx| {
+                    // The default input can be picked after enumeration, which
+                    // lands after the clear above; clear it again right before
+                    // the start so a mic-less run stays mic-less.
+                    this.set_microphone_selection(None, cx);
+                })
+                .is_err()
+            {
+                return;
             }
 
             if overlay == Some(TargetType::Window)
@@ -1877,42 +2571,99 @@ impl MainWindow {
                 tracing::error!("auto-record could not start");
                 return;
             }
+            // Delete does nothing until the capture is running, so its
+            // seconds count from there.
+            if delete {
+                let mut waited = 0;
+                while !cx
+                    .update(|_, cx| matches!(session.read(cx).phase, Phase::Recording { .. }))
+                    .unwrap_or(false)
+                {
+                    if waited == 300 {
+                        tracing::error!("auto-record never reached Recording to delete");
+                        return;
+                    }
+                    waited += 1;
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                }
+            }
 
             let third = std::time::Duration::from_secs(record_secs.div_ceil(3));
-            let toggle = |this: &gpui::WeakEntity<Self>, cx: &mut gpui::AsyncWindowContext| {
-                this.update_in(cx, |this, _, cx| {
-                    this.session
-                        .update(cx, |session, cx| session.toggle_pause(cx));
-                })
-                .ok();
+            let toggle = |cx: &gpui::AsyncApp| {
+                cx.update(|cx| session.update(cx, |session, cx| session.toggle_pause(cx)));
             };
             if pause_wiggle {
                 cx.background_executor().timer(third).await;
-                toggle(&this, cx);
+                toggle(cx);
                 cx.background_executor().timer(third).await;
-                toggle(&this, cx);
+                toggle(cx);
                 cx.background_executor().timer(third).await;
             } else {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(record_secs))
                     .await;
             }
-            tracing::info!("auto-record stop requested");
-            this.update_in(cx, |this, _, cx| {
-                this.session.update(cx, |session, cx| session.stop(cx));
-            })
-            .ok();
+            // Where the start put the main window, and where the end of the
+            // recording leaves it (`mainWindowRecordingStartBehaviour`).
+            let log_main_window = |when: &str, cx: &mut gpui::AsyncWindowContext| {
+                if let Ok((visible, minimized)) = cx.update(|window, _| {
+                    (
+                        crate::platform::window_is_visible(window),
+                        crate::platform::window_is_minimized(window),
+                    )
+                }) {
+                    tracing::info!(visible, minimized, "auto-record main window {when}");
+                }
+            };
+            log_main_window("while recording", cx);
+            let app: &gpui::AsyncApp = cx;
+            if delete {
+                tracing::info!("auto-record delete requested");
+                app.update(|cx| session.update(cx, |session, cx| session.delete(cx)));
+            } else {
+                tracing::info!("auto-record stop requested");
+                app.update(|cx| session.update(cx, |session, cx| session.stop(cx)));
+            }
+            for _ in 0..300 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                let app: &gpui::AsyncApp = cx;
+                if app.update(|cx| session.read(cx).phase == Phase::Idle) {
+                    break;
+                }
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            log_main_window("after the recording", cx);
         })
         .detach();
     }
 
     /// Arm a target mode the way clicking its tile does, picking a concrete
     /// window for the window variant since the harness cannot hover one.
-    ///
-    /// Also the tray's Record Display/Window/Area path: those items are
-    /// `crate::open_target_picker(&app, RecordingTargetMode::*)` over there,
-    /// which is the same "set the target mode, open the overlays" pair.
     pub fn arm_overlay(&mut self, kind: TargetType, cx: &mut Context<Self>) {
+        self.arm_overlay_in(kind, None, cx);
+    }
+
+    /// [`Self::arm_overlay`] for one capture in `mode`, leaving the saved mode
+    /// alone: the "Record …" and "Screenshot …" shortcuts and tray items.
+    /// The tray's are `crate::open_target_picker(&app, RecordingTargetMode::*)`
+    /// over there, the same "set the target mode, open the overlays" pair.
+    pub fn arm_overlay_for(&mut self, kind: TargetType, mode: Mode, cx: &mut Context<Self>) {
+        self.arm_overlay_in(kind, Some(mode), cx);
+    }
+
+    fn arm_overlay_in(
+        &mut self,
+        kind: TargetType,
+        capture_mode: Option<Mode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.capture_mode = capture_mode;
         if kind == TargetType::Window {
             self.selected_window = match auto_window_title() {
                 Some(title) => self
@@ -1994,6 +2745,26 @@ impl MainWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_recording_as(target, excluded_windows, None, cx);
+    }
+
+    pub fn start_recording_in_mode(
+        &mut self,
+        target: ScreenCaptureTarget,
+        mode: Mode,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_recording_as(target, Vec::new(), Some(mode), cx);
+    }
+
+    fn start_recording_as(
+        &mut self,
+        target: ScreenCaptureTarget,
+        excluded_windows: Vec<scap_targets::WindowId>,
+        requested: Option<Mode>,
+        cx: &mut Context<Self>,
+    ) {
         if self.session.read(cx).phase != Phase::Idle || self.checking_storage {
             return;
         }
@@ -2003,17 +2774,41 @@ impl MainWindow {
         // needed here because a Screenshot-mode pill maps to no recording
         // mode at all and would otherwise bail out of an editor-flow start.
         let editor_flow = self.session.read(cx).editor_recording_target().is_some();
-        let mode = if editor_flow {
+        // An audio-only recording is always a Studio project: Instant uploads
+        // a video and Screenshot captures one.
+        let mode = if editor_flow || target.is_audio_only() {
             recording::RecordingMode::Studio
         } else {
-            match self.recording_mode(cx) {
+            match requested.map_or_else(|| self.recording_mode(cx), recording_mode_for) {
                 Some(mode) => mode,
                 None => return,
             }
         };
+        if mode == recording::RecordingMode::Instant && !crate::store::auth_snapshot().signed_in() {
+            let kind = match &target {
+                ScreenCaptureTarget::Display { .. } => TargetType::Display,
+                ScreenCaptureTarget::Window { .. } => TargetType::Window,
+                ScreenCaptureTarget::Area { .. } => TargetType::Area,
+                ScreenCaptureTarget::CameraOnly => TargetType::CameraOnly,
+                ScreenCaptureTarget::AudioOnly => TargetType::AudioOnly,
+            };
+            self.show_sign_in_prompt_for(kind, requested, cx);
+            cx.defer(app_windows::show_main_window);
+            return;
+        }
+        if target.is_audio_only() && self.microphone.is_none() && !self.system_audio {
+            self.session.update(cx, |session, cx| {
+                session.error = Some(tr::main::error::audio_only_needs_audio().into());
+                cx.notify();
+            });
+            if editor_flow {
+                cx.defer(app_windows::abort_editor_recording_flow);
+            }
+            return;
+        }
         if matches!(target, ScreenCaptureTarget::CameraOnly) && self.camera.is_none() {
             self.session.update(cx, |session, cx| {
-                session.error = Some("Camera-only recording requires a selected camera.".into());
+                session.error = Some(tr::main::error::camera_only_needs_camera().into());
                 cx.notify();
             });
             if editor_flow {
@@ -2024,15 +2819,20 @@ impl MainWindow {
             return;
         }
 
-        let (camera_feed, mic_feed, input_readiness, device_settings) = {
+        let (camera_feed, mic_feed, mic_meter, input_readiness, device_settings, camera_picture) = {
             let feeds = Feeds::global(cx);
             feeds.update(cx, |feeds, cx| feeds.resume_camera_preview(cx));
             let feeds = feeds.read(cx);
             (
                 feeds.camera_actor(),
                 feeds.mic_actor(),
+                feeds.mic_meter(),
                 feeds.input_readiness(),
                 feeds.requested_device_settings(),
+                feeds
+                    .camera_picture
+                    .as_ref()
+                    .map(|picture| picture.path.clone()),
             )
         };
         let config = recording::StartConfig {
@@ -2042,14 +2842,26 @@ impl MainWindow {
             input_readiness,
             microphone: self.microphone.as_ref().map(|mic| mic.name.clone()),
             camera: self.camera_id.clone(),
+            camera_picture,
             system_audio: self.system_audio,
             excluded_windows,
             camera_feed,
             mic_feed,
+            mic_meter,
             #[cfg(target_os = "linux")]
             linux_instant_camera: None,
+            #[cfg(target_os = "linux")]
+            linux_instant_picture: None,
             start_gate: None,
         };
+
+        // `RecordingSettingsStore.target`: what the Start shortcuts fall back
+        // to when nothing is selected here.
+        if let Ok(value) = serde_json::to_value(&config.target)
+            && !crate::store::set_store_setting(crate::store::RECORDING_SETTINGS, "target", value)
+        {
+            tracing::warn!("saving the last recording target failed");
+        }
 
         self.start_recording_config(config, cx);
     }
@@ -2065,9 +2877,7 @@ impl MainWindow {
             || self.pending_device_restore.microphone_name.is_some()
         {
             self.session.update(cx, |session, cx| {
-                session.error = Some(
-                    "Recording devices are not ready. Open the recorder and try again.".into(),
-                );
+                session.error = Some(tr::main::error::devices_not_ready().into());
                 cx.notify();
             });
             return;
@@ -2075,6 +2885,15 @@ impl MainWindow {
         let Ok(permit) = self.prepare_deep_link_start(cx) else {
             return;
         };
+        self.start_after_microphone_check(config, permit, cx);
+    }
+
+    fn start_after_microphone_check(
+        &mut self,
+        config: recording::StartConfig,
+        permit: RecordingStartPermit,
+        cx: &mut Context<Self>,
+    ) {
         let microphone_available = config.microphone.as_ref().is_some_and(|name| {
             self.devices
                 .microphones
@@ -2116,6 +2935,7 @@ impl MainWindow {
 
     pub(crate) fn cancel_deep_link_start(&mut self) {
         self.microphone_warning = None;
+        self.queued_link_start.clear();
         if RecordingStartPermit::cancel_current(&mut self.deep_link_start) {
             self.checking_storage = false;
         }
@@ -2127,7 +2947,7 @@ impl MainWindow {
             || self.device_format_pending.is_some()
     }
 
-    fn device_changes_allowed(&self, cx: &gpui::App) -> bool {
+    pub(crate) fn device_changes_allowed(&self, cx: &gpui::App) -> bool {
         self.session.read(cx).phase == Phase::Idle
             && !self.is_preparing_recording()
             && !self.device_restore_suspended
@@ -2150,7 +2970,57 @@ impl MainWindow {
         permit: RecordingStartPermit,
         cx: &mut Context<Self>,
     ) {
-        self.check_storage_before_start(config, false, permit, cx);
+        if !self.recording_start_is_current(&permit, cx) {
+            self.finish_recording_start(&permit);
+            return;
+        }
+        match link_start_devices(self.enumerating, self.device_format_pending.is_some()) {
+            LinkStartDevices::Ready => self.start_after_microphone_check(config, permit, cx),
+            LinkStartDevices::Wait => self.queue_link_start(config, permit, cx),
+            LinkStartDevices::NotReady => self.refuse_link_start(&permit, cx),
+        }
+    }
+
+    fn queue_link_start(
+        &mut self,
+        config: recording::StartConfig,
+        permit: RecordingStartPermit,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, previous)) = self.queued_link_start.take() {
+            self.finish_recording_start(&previous);
+        }
+        let waiting = permit.clone();
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LINK_START_DEVICE_WAIT).await;
+            this.update(cx, |this, cx| {
+                if this.queued_link_start.expire(&waiting) {
+                    if this.recording_start_is_current(&waiting, cx) {
+                        this.refuse_link_start(&waiting, cx);
+                    } else {
+                        this.finish_recording_start(&waiting);
+                    }
+                }
+            })
+            .ok();
+        });
+        self.queued_link_start.queue(config, permit, timeout);
+    }
+
+    fn resume_queued_link_start(&mut self, cx: &mut Context<Self>) {
+        if let Some((config, permit)) = self.queued_link_start.take() {
+            self.start_recording_config_with_permit(config, permit, cx);
+        }
+    }
+
+    fn refuse_link_start(&mut self, permit: &RecordingStartPermit, cx: &mut Context<Self>) {
+        self.finish_recording_start(permit);
+        self.session.update(cx, |session, cx| {
+            session.error = Some(tr::main::error::devices_not_ready().into());
+            cx.notify();
+        });
+        cx.defer(app_windows::show_main_window);
+        cx.notify();
     }
 
     fn recording_start_is_current(&self, permit: &RecordingStartPermit, cx: &gpui::App) -> bool {
@@ -2182,9 +3052,7 @@ impl MainWindow {
                 serde_json::Value::Bool(false),
             )
         {
-            warning.error = Some(
-                "Could not save your preference. Try again or leave the box unchecked.".into(),
-            );
+            warning.error = Some(tr::main::mic_warning::save_failed().into());
             self.microphone_warning = Some(warning);
             cx.notify();
             return;
@@ -2197,6 +3065,7 @@ impl MainWindow {
 
     fn dismiss_microphone_warning(&mut self, cx: &mut Context<Self>) {
         self.cancel_deep_link_start();
+        cx.defer(app_windows::restore_arranged_windows_if_idle);
         cx.notify();
     }
 
@@ -2217,16 +3086,20 @@ impl MainWindow {
         self.checking_storage = true;
         let main = cx.global::<app_windows::AppWindows>().main;
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async {
-                recording::available_recording_storage()
-            }).await;
-            if !this.update(cx, |this, cx| {
-                if !this.recording_start_is_current(&permit, cx) {
-                    this.finish_recording_start(&permit);
-                    return false;
-                }
-                true
-            }).unwrap_or(false) {
+            let result = cx
+                .background_executor()
+                .spawn(async { recording::available_recording_storage() })
+                .await;
+            if !this
+                .update(cx, |this, cx| {
+                    if !this.recording_start_is_current(&permit, cx) {
+                        this.finish_recording_start(&permit);
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false)
+            {
                 return;
             }
             let storage = match result {
@@ -2238,60 +3111,81 @@ impl MainWindow {
                             return;
                         }
                         this.finish_recording_start(&permit);
+                        cx.defer(app_windows::restore_arranged_windows_if_idle);
                         this.session.update(cx, |session, cx| {
-                            session.error = Some(format!("Could not check recording storage: {error}"));
+                            session.error = Some(tr::main::storage::check_failed(&error));
                             cx.notify();
                         });
                         cx.defer(app_windows::show_main_window);
                         if this.session.read(cx).editor_recording_target().is_some() {
                             cx.defer(app_windows::abort_editor_recording_flow);
                         }
-                    }).ok();
+                    })
+                    .ok();
                     return;
                 }
             };
             let can_start = storage.status() != cap_utils::disk_space::DiskSpaceStatus::Exhausted;
-            if storage.status() == cap_utils::disk_space::DiskSpaceStatus::Ok || acknowledged && can_start {
+            if storage.status() == cap_utils::disk_space::DiskSpaceStatus::Ok
+                || acknowledged && can_start
+            {
                 this.update(cx, |this, cx| {
                     if !this.recording_start_is_current(&permit, cx) {
                         this.finish_recording_start(&permit);
                         return;
                     }
                     cx.defer(move |cx| {
-                        let allowed = main.update(cx, |this, _, cx| {
-                            let allowed = this.recording_start_is_current(&permit, cx);
-                            this.finish_deep_link_start(&permit);
-                            allowed
-                        }).unwrap_or(false);
+                        let allowed = main
+                            .update(cx, |this, _, cx| {
+                                let allowed = this.recording_start_is_current(&permit, cx);
+                                this.finish_deep_link_start(&permit);
+                                allowed
+                            })
+                            .unwrap_or(false);
                         if !allowed {
                             return;
                         }
                         app_windows::begin_recording(config, cx);
                     });
-                }).ok();
+                })
+                .ok();
                 return;
             }
-            let available = storage.available_bytes as f64 / 1_073_741_824.0;
+            let available = crate::i18n::decimal(format!(
+                "{:.2}",
+                storage.available_bytes as f64 / 1_073_741_824.0
+            ));
             let detail = if can_start {
-                format!("Only {available:.2} GB is available on your recording drive. Cap will stop automatically if storage gets too low, preserving your recording.")
+                tr::main::storage::can_start(&available)
             } else {
-                format!("Only {available:.2} GB is available on your recording drive. Free up space so at least 512 MB is available before recording.")
+                tr::main::storage::blocked(&available)
             };
             let buttons = if can_start {
-                vec![gpui::PromptButton::ok("Record anyway"), gpui::PromptButton::cancel("Go back")]
+                vec![
+                    gpui::PromptButton::ok(tr::main::storage::record_anyway()),
+                    gpui::PromptButton::cancel(tr::common::go_back()),
+                ]
             } else {
-                vec![gpui::PromptButton::cancel("OK")]
+                vec![gpui::PromptButton::cancel(tr::common::ok())]
             };
             let receiver = cx.update(|cx| {
                 if RecordingSession::global(cx).read(cx).phase != Phase::Idle
                     || !permit.is_current(cx)
                 {
-                    return Err(anyhow::anyhow!("Recording preparation is no longer current."));
+                    return Err(anyhow::anyhow!(
+                        "Recording preparation is no longer current."
+                    ));
                 }
                 app_windows::show_main_window(cx);
                 cx.activate(true);
                 main.update(cx, |_, window, cx| {
-                    window.prompt(gpui::PromptLevel::Warning, "Low storage", Some(&detail), &buttons, cx)
+                    window.prompt(
+                        gpui::PromptLevel::Warning,
+                        tr::main::storage::title(),
+                        Some(&detail),
+                        &buttons,
+                        cx,
+                    )
                 })
             });
             let confirmed = match receiver {
@@ -2307,13 +3201,16 @@ impl MainWindow {
                     this.check_storage_before_start(config, true, permit, cx);
                 } else {
                     this.finish_recording_start(&permit);
+                    cx.defer(app_windows::restore_arranged_windows_if_idle);
                     if this.session.read(cx).editor_recording_target().is_some() {
                         cx.defer(app_windows::abort_editor_recording_flow);
                     }
                 }
                 cx.notify();
-            }).ok();
-        }).detach();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// `await commands.focusWindow(target.id)` at the end of
@@ -2354,6 +3251,10 @@ impl MainWindow {
     }
 
     /// The microphone the next recording will use.
+    pub fn system_audio(&self) -> bool {
+        self.system_audio
+    }
+
     pub fn microphone_selection(&self) -> Option<&MicrophoneOption> {
         self.microphone.as_ref()
     }
@@ -2382,6 +3283,7 @@ impl MainWindow {
     }
 
     fn restore_recording_inputs(&mut self, cx: &mut Context<Self>) {
+        self.restore_camera_picture(cx);
         let Some(settings) = take_pending_recording_inputs(
             &mut self.pending_device_restore,
             self.enumerating,
@@ -2402,6 +3304,32 @@ impl MainWindow {
     /// Select (or clear) the camera -- the same wiring as the camera panel's
     /// rows: this window's state plus the app-scoped feed, which opens or
     /// closes the preview bubble.
+    pub(crate) fn access_pill(
+        &self,
+        permission: OSPermission,
+        cx: &gpui::App,
+    ) -> Option<PillState> {
+        let access = MediaAccess::global(cx);
+        let access = access.read(cx);
+        if access.allowed(permission) {
+            return None;
+        }
+        Some(PillState::Access(if access.requesting(permission) {
+            tr::main::device::pill::asking()
+        } else if access.status(permission) == crate::permissions::OSPermissionStatus::Denied {
+            tr::main::device::pill::allow_in_settings()
+        } else {
+            tr::main::device::pill::allow()
+        }))
+    }
+
+    pub(crate) fn ensure_media_access(&mut self, permission: OSPermission, cx: &mut Context<Self>) {
+        let access = MediaAccess::global(cx);
+        if !access.read(cx).allowed(permission) {
+            access.update(cx, |access, cx| access.request(permission, cx));
+        }
+    }
+
     pub fn set_camera_selection(&mut self, camera: Option<CameraOption>, cx: &mut Context<Self>) {
         let id = camera.as_ref().map(|camera| {
             camera
@@ -2414,7 +3342,39 @@ impl MainWindow {
         if !crate::store::set_recording_camera_id(id.as_ref()) {
             tracing::warn!("Could not save the selected camera");
         }
+        if camera.is_none() {
+            Feeds::global(cx).update(cx, |feeds, cx| feeds.set_camera_picture(None, cx));
+        }
         self.apply_camera_selection(camera, id, cx);
+    }
+
+    /// Picks the saved picture again at launch, once devices are known and
+    /// only when no camera was saved in its place.
+    fn restore_camera_picture(&mut self, cx: &mut Context<Self>) {
+        if self.camera_picture_restored || self.enumerating || self.device_restore_suspended {
+            return;
+        }
+        self.camera_picture_restored = true;
+        if self.pending_device_restore.camera_id.is_some() || self.camera.is_some() {
+            return;
+        }
+        if let Some(choice) = crate::store::load().camera_picture
+            && choice.selected
+            && !self.camera_picture_selected(cx)
+        {
+            crate::camera_picture::select(choice.path, cx);
+        }
+    }
+
+    pub(crate) fn camera_picture_selected(&self, cx: &gpui::App) -> bool {
+        Feeds::global(cx).read(cx).camera_picture.is_some()
+    }
+
+    pub(crate) fn has_remembered_camera_picture(&self, cx: &gpui::App) -> bool {
+        Feeds::global(cx)
+            .read(cx)
+            .remembered_camera_picture
+            .is_some()
     }
 
     fn apply_camera_selection(
@@ -2472,10 +3432,14 @@ impl MainWindow {
         cx.notify();
     }
 
-    /// Toggle system audio capture -- the system-audio row is a plain flag.
+    /// Toggle system audio capture -- the system-audio row is a plain flag,
+    /// persisted as `recording_settings.systemAudio` like the Tauri app did.
     pub fn set_system_audio(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.system_audio != enabled {
             self.system_audio = enabled;
+            if !crate::store::set_recording_system_audio(enabled) {
+                tracing::warn!("Could not save the system audio setting");
+            }
             cx.notify();
         }
     }
@@ -2484,12 +3448,44 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_appearance(window, cx);
+        if self.keyboard_nav_blocked(cx) {
+            ui::keyboard_nav::leave(window, cx);
+        }
+        self.keyboard_nav = ui::keyboard_nav::active(window, cx);
+        let mode_info_focused = [Mode::Instant, Mode::Studio, Mode::Screenshot]
+            .into_iter()
+            .zip(&self.mode_info_focus)
+            .find(|(_, focus)| self.keyboard_nav && focus.is_focused(window))
+            .map(|(mode, _)| mode);
+        if mode_info_focused.is_some() && mode_info_focused != self.mode_info_focused {
+            self.mode_info_preview = None;
+        }
+        self.mode_info_focused = mode_info_focused;
         let theme = self.theme;
         let meter_active = self.panel.is_none()
             && self.microphone.is_some()
             && self.session.read(cx).phase == Phase::Idle;
         self.microphone_level.update(cx, |meter, cx| {
-            meter.configure(meter_active, theme.blue_9.into(), cx);
+            meter.configure(
+                meter_active,
+                theme.blue_9.into(),
+                gpui::transparent_black(),
+                cx,
+            );
+        });
+        let device_meter_active = self.microphone.is_some()
+            && matches!(self.panel, Some(Panel::Device(DeviceMenu::Microphone)));
+        self.device_microphone_level.update(cx, |meter, cx| {
+            meter.configure(
+                device_meter_active,
+                theme.blue_500.into(),
+                if theme.is_dark() {
+                    gpui::hsla(0., 0., 1., 0.1)
+                } else {
+                    gpui::hsla(0., 0., 0., 0.07)
+                },
+                cx,
+            );
         });
 
         div()
@@ -2508,9 +3504,9 @@ impl Render for MainWindow {
             .when_some(theme.shell_border(), |this, color| {
                 this.border_1().border_color(color)
             })
-            .font_family("Geist")
-            // `body { font-family: "Geist Sans"; font-weight: 500 }`
-            // (`ui-solid/src/main.css:189-192`). The shipping app renders
+            .font_family(crate::theme::UI_FONT)
+            .locale_font()
+            // `body { font-weight: 500 }` (`ui-solid/src/main.css:189-192`). The shipping app renders
             // *everything* Medium unless a `font-*` class says otherwise, so
             // Medium -- not Regular -- is the inherited default at every root.
             .font_weight(FontWeight::MEDIUM)
@@ -2539,11 +3535,20 @@ impl Render for MainWindow {
             .when(self.microphone_warning.is_some(), |this| {
                 this.child(self.render_microphone_warning(cx))
             })
+            .when(self.sign_in_prompt.is_some(), |this| {
+                this.child(self.render_sign_in_prompt(cx))
+            })
+            // A failed start has nowhere else to surface: the overlays are
+            // gone by then and the bar closed itself.
+            .when_some(self.idle_error(cx), |this, error| {
+                this.child(self.render_idle_error(error, cx))
+            })
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && this.dismiss_main(cx) {
                     cx.stop_propagation();
                 }
             }))
+            .child(ui::keyboard_nav::pointer_watcher())
     }
 }
 
@@ -2585,13 +3590,18 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
-                    .child(div().text_size(px(15.)).text_color(theme.gray_12).child("No microphone detected"))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .text_color(theme.gray_12)
+                            .child(tr::main::mic_warning::title()),
+                    )
                     .child(
                         div()
                             .text_size(px(12.))
                             .line_height(px(18.))
                             .text_color(theme.gray_11)
-                            .child("This recording will not include your voice. Select a microphone, or continue without one."),
+                            .child(tr::main::mic_warning::body()),
                     )
                     .child(
                         div()
@@ -2608,9 +3618,21 @@ impl MainWindow {
                                     .border_1()
                                     .border_color(if checked { theme.blue_9 } else { theme.gray_7 })
                                     .bg(if checked { theme.blue_9 } else { theme.gray_2 })
-                                    .when(checked, |this| this.child(svg().path("icons/check.svg").size(px(14.)).text_color(rgb(0xffffff)))),
+                                    .when(checked, |this| {
+                                        this.child(
+                                            svg()
+                                                .path("icons/check.svg")
+                                                .size(px(14.))
+                                                .text_color(rgb(0xffffff)),
+                                        )
+                                    }),
                             )
-                            .child(div().text_size(px(12.)).text_color(theme.gray_11).child("Don't show again"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme.gray_11)
+                                    .child(tr::main::mic_warning::dont_show_again()),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(warning) = &mut this.microphone_warning {
                                     warning.dont_show_again = !warning.dont_show_again;
@@ -2619,24 +3641,348 @@ impl MainWindow {
                                 cx.notify();
                             })),
                     )
-                    .when_some(error, |this, error| this.child(div().text_size(px(11.)).text_color(theme.red_9).child(error)))
+                    .when_some(error, |this, error| {
+                        this.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(theme.red_9)
+                                .child(error),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(8.))
                             .child(
-                                ui::Button::plain(&theme, "confirm-without-microphone", ui::ButtonVariant::Blue, ui::ButtonSize::Lg)
-                                    .label("Record without microphone")
-                                    .on_click(cx.listener(|this, _, _, cx| this.confirm_microphone_warning(cx))),
+                                ui::Button::plain(
+                                    &theme,
+                                    "confirm-without-microphone",
+                                    ui::ButtonVariant::Blue,
+                                    ui::ButtonSize::Lg,
+                                )
+                                .label(tr::main::mic_warning::record_without())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.confirm_microphone_warning(cx)
+                                    }),
+                                ),
                             )
                             .child(
-                                ui::Button::plain(&theme, "cancel-without-microphone", ui::ButtonVariant::Gray, ui::ButtonSize::Lg)
-                                    .label("Go back")
-                                    .on_click(cx.listener(|this, _, _, cx| this.dismiss_microphone_warning(cx))),
+                                ui::Button::plain(
+                                    &theme,
+                                    "cancel-without-microphone",
+                                    ui::ButtonVariant::Gray,
+                                    ui::ButtonSize::Lg,
+                                )
+                                .label(tr::common::go_back())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.dismiss_microphone_warning(cx)
+                                    }),
+                                ),
                             ),
                     ),
             )
+    }
+
+    pub fn show_sign_in_prompt(&mut self, kind: TargetType, cx: &mut Context<Self>) {
+        self.show_sign_in_prompt_for(kind, None, cx);
+    }
+
+    fn show_sign_in_prompt_for(
+        &mut self,
+        kind: TargetType,
+        mode: Option<Mode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_mode_hover();
+        self.sign_in_prompt = Some(SignInPrompt {
+            kind,
+            mode,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn dismiss_sign_in_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_prompt.take().is_none() {
+            return;
+        }
+        // Only the attempt this prompt started; one from Settings or an
+        // editor keeps running.
+        let sign_in = SignIn::global(cx);
+        if matches!(
+            sign_in.read(cx).pending_origin(),
+            Some(SignInOrigin::Overlay(_))
+        ) {
+            sign_in.update(cx, |sign_in, cx| sign_in.cancel(cx));
+        }
+        cx.notify();
+    }
+
+    /// The dialog frame the sign-in prompt and the error card share: a dimmed
+    /// backdrop over the home view (clicking it dismisses), and a raised card
+    /// with an icon badge, a title and a close button.
+    fn render_modal(
+        &self,
+        id: &'static str,
+        badge: (&'static str, gpui::Rgba, gpui::Rgba),
+        title: &'static str,
+        on_dismiss: fn(&mut Self, &mut Context<Self>),
+        body: gpui::AnyElement,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let (icon, badge_bg, badge_fg) = badge;
+        div()
+            .id(id)
+            .absolute()
+            .inset_0()
+            .when(cfg!(target_os = "windows"), |overlay| {
+                overlay.top(px(HEADER_HEIGHT))
+            })
+            .when(!cfg!(target_os = "windows"), |overlay| {
+                overlay.rounded(px(16.))
+            })
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(14.))
+            .bg(gpui::hsla(
+                0.,
+                0.,
+                0.,
+                if theme.is_dark() { 0.55 } else { 0.32 },
+            ))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| on_dismiss(this, cx)))
+            .child(
+                div()
+                    .id("modal-card")
+                    .role(gpui::Role::Dialog)
+                    .aria_label(title)
+                    .relative()
+                    .w_full()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(theme.body_border(6))
+                    .bg(theme.gray_1)
+                    .shadow_lg()
+                    .p(px(16.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .pr(px(24.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(36.))
+                                    .rounded_full()
+                                    .bg(badge_bg)
+                                    .child(svg().path(icon).size(px(18.)).text_color(badge_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .line_height(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.gray_12)
+                                    .child(title),
+                            ),
+                    )
+                    .child(body)
+                    .child(
+                        div()
+                            .id("modal-close")
+                            .role(gpui::Role::Button)
+                            .aria_label(tr::common::close())
+                            .absolute()
+                            .top(px(10.))
+                            .right(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.gray_3))
+                            .tooltip(move |_, cx| {
+                                ui::Tooltip::new(&theme, tr::common::close()).view(cx)
+                            })
+                            .child(
+                                svg()
+                                    .path("icons/x.svg")
+                                    .size(px(12.))
+                                    .text_color(theme.gray_10),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                on_dismiss(this, cx);
+                            })),
+                    ),
+            )
+    }
+
+    fn render_sign_in_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let pending = SignIn::global(cx).read(cx).is_pending();
+        let error = self
+            .sign_in_prompt
+            .as_ref()
+            .and_then(|prompt| prompt.error.clone())
+            .filter(|_| !pending);
+
+        let message = if pending {
+            tr::main::sign_in::pending_message()
+        } else {
+            tr::main::sign_in::message()
+        };
+        let primary = if pending {
+            ui::Button::plain(
+                &theme,
+                "sign-in-prompt-reopen",
+                ui::ButtonVariant::Blue,
+                ui::ButtonSize::Lg,
+            )
+            .label(tr::main::sign_in::open_browser_again())
+            .full_width()
+            .exposed()
+            .on_click(cx.listener(|_, _, _, cx| {
+                SignIn::global(cx).update(cx, |sign_in, cx| sign_in.reopen(cx));
+            }))
+        } else {
+            ui::Button::plain(
+                &theme,
+                "sign-in-prompt-sign-in",
+                ui::ButtonVariant::Blue,
+                ui::ButtonSize::Lg,
+            )
+            .icon("icons/user-round.svg")
+            .label(tr::main::sign_in::sign_in())
+            .full_width()
+            .exposed()
+            .on_click(cx.listener(|this, _, _, cx| {
+                let Some(prompt) = this.sign_in_prompt.as_mut() else {
+                    return;
+                };
+                prompt.error = None;
+                let origin = SignInOrigin::Overlay(prompt.kind);
+                SignIn::global(cx).update(cx, |sign_in, cx| sign_in.start(origin, cx));
+                cx.notify();
+            }))
+        };
+        let secondary = if pending {
+            div().child(
+                ui::Button::plain(
+                    &theme,
+                    "sign-in-prompt-cancel",
+                    ui::ButtonVariant::Gray,
+                    ui::ButtonSize::Lg,
+                )
+                .label(tr::common::cancel())
+                .full_width()
+                .exposed()
+                .on_click(cx.listener(|_, _, _, cx| {
+                    SignIn::global(cx).update(cx, |sign_in, cx| sign_in.cancel(cx));
+                })),
+            )
+        } else {
+            div()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    div().flex_1().child(
+                        ui::Button::plain(
+                            &theme,
+                            "sign-in-prompt-studio",
+                            ui::ButtonVariant::Gray,
+                            ui::ButtonSize::Lg,
+                        )
+                        .label(tr::main::sign_in::use_studio())
+                        .full_width()
+                        .exposed()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let Some(prompt) = this.sign_in_prompt.take() else {
+                                return;
+                            };
+                            this.set_mode(Mode::Studio, cx);
+                            this.arm_overlay(prompt.kind, cx);
+                        })),
+                    ),
+                )
+                .child(
+                    div().flex_1().child(
+                        ui::Button::plain(
+                            &theme,
+                            "sign-in-prompt-dismiss",
+                            ui::ButtonVariant::Gray,
+                            ui::ButtonSize::Lg,
+                        )
+                        .label(tr::main::sign_in::not_now())
+                        .full_width()
+                        .exposed()
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_sign_in_prompt(cx))),
+                    ),
+                )
+        };
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(19.))
+                    .text_color(theme.gray_11)
+                    .child(gpui::Text::new("sign-in-prompt-message".into(), message.into())),
+            )
+            .when_some(error, |this, error| {
+                this.child(
+                    div()
+                        .rounded(px(8.))
+                        .bg(theme.red_3)
+                        .px(px(10.))
+                        .py(px(7.))
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(theme.red_11)
+                        .child(gpui::Text::new("sign-in-prompt-error".into(), error.into())),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(primary)
+                    .child(secondary),
+            )
+            .into_any_element();
+
+        self.render_modal(
+            "sign-in-prompt",
+            ("icons/instant.svg", theme.blue_3, theme.blue_9),
+            if pending {
+                tr::main::sign_in::waiting()
+            } else {
+                tr::main::sign_in::title()
+            },
+            Self::dismiss_sign_in_prompt,
+            body,
+            cx,
+        )
     }
 
     fn render_clean_capture_preflight(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2650,7 +3996,11 @@ impl MainWindow {
             .justify_center()
             .gap(px(16.))
             .p(px(24.))
-            .child(div().text_size(px(18.)).child("Keep your capture clean"))
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .child(tr::main::clean_capture::title()),
+            )
             .child(
                 div()
                     .text_size(px(14.))
@@ -2668,7 +4018,7 @@ impl MainWindow {
                     .p(px(12.))
                     .bg(theme.gray_3)
                     .cursor_pointer()
-                    .child("Cancel")
+                    .child(tr::common::cancel())
                     .on_click(
                         cx.listener(|_, _, _, cx| cx.defer(app_windows::cancel_clean_capture)),
                     ),
@@ -2683,25 +4033,7 @@ impl MainWindow {
         let theme = self.theme;
         let pending = self.recovery_pending;
         let duration = recording.estimated_duration_secs.round() as u64;
-        let duration_label = if duration == 0 {
-            String::new()
-        } else if duration < 60 {
-            format!(" · ~{duration}s")
-        } else if duration.is_multiple_of(60) {
-            format!(" · ~{}m", duration / 60)
-        } else {
-            format!(" · ~{}m {}s", duration / 60, duration % 60)
-        };
-        let segments = format!(
-            "{} segment{}{}",
-            recording.segment_count,
-            if recording.segment_count == 1 {
-                ""
-            } else {
-                "s"
-            },
-            duration_label
-        );
+        let segments = recovery_segments_label(recording.segment_count as usize, duration);
 
         div()
             .absolute()
@@ -2731,7 +4063,7 @@ impl MainWindow {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.red_11)
-                                    .child("Incomplete Recording"),
+                                    .child(tr::main::recovery::title()),
                             )
                             .child(
                                 div()
@@ -2770,7 +4102,11 @@ impl MainWindow {
                                     ui::ButtonVariant::Primary,
                                     ui::ButtonSize::Xs,
                                 )
-                                .label(if pending { "..." } else { "Recover" })
+                                .label(if pending {
+                                    "..."
+                                } else {
+                                    tr::main::recovery::recover()
+                                })
                                 .disabled(pending)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -2785,7 +4121,7 @@ impl MainWindow {
                                     ui::ButtonVariant::Gray,
                                     ui::ButtonSize::Xs,
                                 )
-                                .label("Discard")
+                                .label(tr::main::recovery::discard())
                                 .disabled(pending)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -2890,8 +4226,11 @@ impl MainWindow {
                     .on_click(|_, window, _| window.minimize_window()),
             )
             .child(
-                button("caption-close", "icons/caption-close-windows.svg", 10.)
-                    .on_click(|_, window, _| window.minimize_window()),
+                button("caption-close", "icons/caption-close-windows.svg", 10.).on_click(
+                    cx.listener(|_, _, _, cx| {
+                        cx.defer(app_windows::request_close_main);
+                    }),
+                ),
             )
     }
 
@@ -2960,17 +4299,14 @@ impl MainWindow {
     /// 8px from the window edges (`mx-2`).
     fn render_header_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let keyboard_nav = self.keyboard_nav;
 
         // `IconButton::header`: a 20px hit box with no fill, `text-gray-11`
         // going to `text-gray-12` on hover.
         let icon_button = |id: &'static str, path: &'static str, size: f32| {
             let label = match id {
-                "help" => "Help & Tour",
-                "settings" => "Settings",
-                "screenshots" => "Screenshots",
-                "recordings" => "Recordings",
-                "teleprompter" => "Teleprompter",
-                "changelog" => "Changelog",
+                "help" => tr::main::header::help(),
+                "settings" => tr::main::header::settings(),
                 _ => unreachable!(),
             };
             div()
@@ -2978,6 +4314,9 @@ impl MainWindow {
                 .group(id)
                 .when(cfg!(target_os = "windows"), |this| this.occlude())
                 .tab_index(0)
+                .when(keyboard_nav, ui::keyboard_nav::ring)
+                .role(gpui::Role::Button)
+                .aria_label(label)
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3011,6 +4350,10 @@ impl MainWindow {
                     },
                 )),
             )
+            .when(
+                self.session.read(cx).editor_recording_target().is_none(),
+                |this| this.child(self.render_plan_badge()),
+            )
             // Keep drag handlers off the header root: starting native dragging
             // on a button's mouse-down consumes its later click.
             .child(div().id("drag-region").flex_1().min_w_0().h_full().when(
@@ -3028,14 +4371,10 @@ impl MainWindow {
                     .items_center()
                     .gap(px(4.))
                     .flex_shrink_0()
+                    .child(self.render_notes_button(cx))
+                    .child(self.render_library_button(cx))
                     .child(icon_button("settings", "icons/settings.svg", 16.).on_click(
                         cx.listener(|_, _, _window, cx| {
-                            // `await commands.showWindow({ Settings: {
-                            //  page: "general" } }); getCurrentWindow()
-                            //  .hide()` -- both halves live in
-                            // `open_settings`. Deferred because opening a
-                            // window inside this update would double-lease
-                            // the view (the `sync_overlays` rule).
                             cx.defer(|cx: &mut gpui::App| {
                                 app_windows::open_settings(
                                     crate::settings_window::Page::General,
@@ -3043,42 +4382,7 @@ impl MainWindow {
                                 )
                             });
                         }),
-                    ))
-                    .child(icon_button("screenshots", "icons/image.svg", 16.).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.open_panel(Panel::Library(LibraryKind::Screenshots), window, cx);
-                        }),
-                    ))
-                    .child(
-                        icon_button("recordings", "icons/play-circle.svg", 16.).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_panel(
-                                    Panel::Library(LibraryKind::Recordings),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon_button("teleprompter", "icons/scan-text.svg", 16.).on_click(
-                            cx.listener(|_, _, _window, cx| {
-                                // `onClick={() => void openTeleprompter()}` on
-                                // the header's `IconLucideScanText` button.
-                                // Deferred for the same reason the gear is.
-                                cx.defer(app_windows::open_teleprompter);
-                            }),
-                        ),
-                    )
-                    .child(
-                        icon_button("changelog", "icons/bell.svg", 16.).on_click(cx.listener(
-                            |_, _, _window, cx| {
-                                cx.defer(|cx: &mut gpui::App| {
-                                    app_windows::open_settings(Page::Changelog, cx)
-                                });
-                            },
-                        )),
-                    ),
+                    )),
             );
 
         #[cfg(target_os = "windows")]
@@ -3087,61 +4391,357 @@ impl MainWindow {
         actions
     }
 
-    fn render_idle_error(&self, error: String, cx: &mut Context<Self>) -> impl IntoElement {
-        let copy_error = error.clone();
-        let shown_error = error.clone();
-
+    /// Notes, labelled like Library beside it. Opens the note being
+    /// recorded when there is one, else the notes home.
+    fn render_notes_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let label = tr::main::header::notes();
         div()
-            .id("recording-error-panel")
+            .id("notes")
+            .group("notes")
+            .when(cfg!(target_os = "windows"), |this| this.occlude())
+            .tab_index(0)
+            .when(self.keyboard_nav, ui::keyboard_nav::ring)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .h(px(20.))
+            .px(px(6.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(theme.gray_11)
+            .hover(move |style| style.bg(theme.body_hover_fill(3)).text_color(theme.gray_12))
+            .child(
+                svg()
+                    .path("icons/notebook.svg")
+                    .size(px(13.))
+                    .text_color(theme.gray_11)
+                    .group_hover("notes", |style| style.text_color(theme.gray_12)),
+            )
+            .child(label)
+            .on_click(cx.listener(|_, _, _, cx| {
+                cx.defer(|cx| crate::meetings_ui::documents::open(None, cx));
+            }))
+    }
+
+    /// Recordings, screenshots and notes behind one labelled button, so the
+    /// header reads as words rather than a row of glyphs.
+    fn render_library_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let label = tr::main::header::library();
+        let open = matches!(self.panel, Some(Panel::Library(_)));
+        div()
+            .id("library")
+            .group("library")
+            .when(cfg!(target_os = "windows"), |this| this.occlude())
+            .tab_index(0)
+            .when(self.keyboard_nav, ui::keyboard_nav::ring)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.))
+            .h(px(20.))
+            .px(px(6.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .text_size(px(11.))
+            .line_height(px(14.))
+            .text_color(if open { theme.gray_12 } else { theme.gray_11 })
+            .when(open, |this| this.bg(theme.body_hover_fill(3)))
+            .hover(move |style| style.bg(theme.body_hover_fill(3)).text_color(theme.gray_12))
+            .child(
+                svg()
+                    .path(if open {
+                        "icons/folder-open.svg"
+                    } else {
+                        "icons/folder.svg"
+                    })
+                    .size(px(13.))
+                    .text_color(theme.gray_11)
+                    .group_hover("library", |style| style.text_color(theme.gray_12)),
+            )
+            .child(label)
+            .on_click(cx.listener(|this, _, window, cx| {
+                if crate::library_window::enabled() {
+                    cx.defer(crate::library_window::open);
+                    return;
+                }
+                let kind = this.library_kind;
+                this.open_panel(Panel::Library(kind), window, cx);
+            }))
+    }
+
+    /// The library's three shelves, drawn in the mode pill's grammar: a glass
+    /// track with the chosen segment lifted.
+    fn render_library_tabs(
+        &self,
+        current: LibraryKind,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = self.theme;
+        let tab = |kind: LibraryKind| {
+            let selected = kind == current;
+            div()
+                .id(SharedString::from(format!("library-tab-{}", kind.id())))
+                .tab_index(0)
+                .when(self.keyboard_nav, ui::keyboard_nav::ring)
+                .role(gpui::Role::Tab)
+                .aria_label(kind.tab_label())
+                .aria_selected(selected)
+                .flex()
+                .flex_auto()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded_full()
+                .text_size(px(11.5))
+                .text_color(if selected {
+                    theme.gray_12
+                } else {
+                    theme.gray_11
+                })
+                .when(selected, |this| {
+                    this.font_weight(FontWeight::MEDIUM)
+                        .bg(if theme.is_dark() {
+                            gpui::hsla(0., 0., 1., 0.24)
+                        } else {
+                            gpui::white()
+                        })
+                        .shadow(vec![
+                            shadow(gpui::hsla(0., 0., 0., 0.12), 1., 3., 0., false),
+                            shadow(gpui::hsla(0., 0., 0., 0.06), 0., 0., 0.5, false),
+                        ])
+                })
+                .when(!selected, |this| {
+                    this.hover(move |style| {
+                        style
+                            .bg(glass_tint(theme, 0.05, 0.07))
+                            .text_color(theme.gray_12)
+                    })
+                })
+                .child(div().truncate().child(kind.tab_label()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if this.panel != Some(Panel::Library(kind)) {
+                        this.open_panel(Panel::Library(kind), window, cx);
+                    }
+                }))
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(3.))
+            .mx(px(8.))
+            .mb(px(12.))
+            .rounded_full()
+            .bg(glass_tint(theme, 0.06, 0.09))
+            .children(LibraryKind::ALL.map(tab))
+    }
+
+    fn render_notes_list(&self, notes: &[NoteRow], cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let today = chrono::Local::now().date_naive();
+        let mut list = div().flex().flex_col().gap(px(6.)).w_full();
+        for note in notes {
+            let title = note.display_title();
+            if !self.matches_search(&title) {
+                continue;
+            }
+            let local = crate::meetings_ui::documents::format::local(note.at);
+            let when = format!(
+                "{} · {}",
+                crate::meetings_ui::documents::format::short_date(local.date(), today),
+                crate::meetings_ui::documents::format::clock(local)
+            );
+            let id = note.id.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("library-note-{}", note.id)))
+                    .when(self.keyboard_nav, ui::keyboard_nav::stop)
+                    .role(gpui::Role::Button)
+                    .aria_label(title.clone())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .w_full()
+                    .h(px(DEVICE_ROW_HEIGHT))
+                    .rounded(px(10.))
+                    .map(|this| glass_button(this, theme, false))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(library_tile_hover(theme)))
+                    .active(move |style| style.bg(glass_press(theme)))
+                    .child(
+                        svg()
+                            .path("icons/notebook.svg")
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(theme.gray_10),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(theme.gray_12)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(theme.gray_11)
+                            .child(when),
+                    )
+                    .on_click(cx.listener(move |_, _, _window, cx| {
+                        let id = id.clone();
+                        cx.defer(move |cx| crate::meetings_ui::documents::open(Some(id), cx));
+                    })),
+            );
+        }
+        list
+    }
+
+    fn refresh_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let library = crate::meetings::Meetings::try_global(cx)
+            .and_then(|meetings| meetings.update(cx, |meetings, _| meetings.library().cloned()));
+        let Some(library) = library else {
+            self.drop_library_images(window);
+            self.library = Some(LibraryItems::Notes(Vec::new()));
+            self.library_task = None;
+            cx.notify();
+            return;
+        };
+        self.library_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let notes = cx
+                .background_executor()
+                .spawn(async move { recent_notes(&library, LIBRARY_NOTES_LIMIT) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this.panel != Some(Panel::Library(LibraryKind::Notes)) {
+                    return;
+                }
+                this.drop_library_images(window);
+                this.library = Some(LibraryItems::Notes(notes));
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn idle_error(&self, cx: &gpui::App) -> Option<String> {
+        let session = self.session.read(cx);
+        session
+            .error
+            .clone()
+            .filter(|_| session.phase == Phase::Idle)
+    }
+
+    fn dismiss_idle_error(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.idle_error(cx) else {
+            return;
+        };
+        self.copied_error = None;
+        self.session.update(cx, |session, cx| {
+            if clear_shown_idle_error(session.phase, &mut session.error, &shown) {
+                cx.notify();
+            }
+        });
+    }
+
+    fn render_idle_error(&self, error: String, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let copied = self.copied_error.as_deref() == Some(error.as_str());
+        let shown = crate::i18n::messages::localize(&error);
+        let copy_text = shown.clone();
+
+        let body = div()
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .min_w_0()
-            .max_h(px(72.))
-            .gap(px(4.))
-            .overflow_hidden()
-            .child(recording_error_text(error).text_color(self.theme.red_9))
+            .gap(px(14.))
+            .child(
+                recording_error_text(shown)
+                    .rounded(px(8.))
+                    .bg(theme.gray_3)
+                    .px(px(10.))
+                    .py(px(8.))
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(theme.gray_12),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
-                        ui::Button::body(
-                            &self.theme,
-                            "copy-recording-error",
-                            ui::ButtonVariant::Gray,
-                            ui::ButtonSize::Xs,
-                        )
-                        .label("Copy error")
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                copy_error.clone(),
-                            ));
-                        })),
+                        div().flex_1().child(
+                            ui::Button::plain(
+                                &theme,
+                                "copy-recording-error",
+                                ui::ButtonVariant::Gray,
+                                ui::ButtonSize::Lg,
+                            )
+                            .icon(if copied {
+                                "icons/check.svg"
+                            } else {
+                                "icons/copy.svg"
+                            })
+                            .label(if copied {
+                                tr::common::copied()
+                            } else {
+                                tr::main::error::copy()
+                            })
+                            .full_width()
+                            .exposed()
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    this.copied_error = Some(error.clone());
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                     )
                     .child(
-                        ui::Button::body(
-                            &self.theme,
-                            "dismiss-recording-error",
-                            ui::ButtonVariant::Gray,
-                            ui::ButtonSize::Xs,
-                        )
-                        .label("Dismiss")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.session.update(cx, |session, cx| {
-                                if clear_shown_idle_error(
-                                    session.phase,
-                                    &mut session.error,
-                                    &shown_error,
-                                ) {
-                                    cx.notify();
-                                }
-                            });
-                        })),
+                        div().flex_1().child(
+                            ui::Button::plain(
+                                &theme,
+                                "dismiss-recording-error",
+                                ui::ButtonVariant::Blue,
+                                ui::ButtonSize::Lg,
+                            )
+                            .label(tr::common::dismiss())
+                            .full_width()
+                            .exposed()
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_idle_error(cx))),
+                        ),
                     ),
             )
+            .into_any_element();
+
+        self.render_modal(
+            "recording-error-panel",
+            ("icons/triangle-alert.svg", theme.red_3, theme.red_9),
+            tr::main::error::title(),
+            Self::dismiss_idle_error,
+            body,
+            cx,
+        )
     }
 
     /// Page root: `px-[13px] gap-2 pb-[8px]`.
@@ -3162,32 +4762,23 @@ impl MainWindow {
         // the full body, exactly as `!activeMenu() && ...` does in index.tsx.
         match self.panel {
             Some(panel) => root.child(self.render_panel(panel, cx)),
-            None => root
-                .child(self.render_logo_row(cx))
-                .child(
-                    div()
-                        .id("home-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .pb(px(4.))
-                        .gap(px(8.))
-                        .overflow_y_scroll()
-                        .child(self.render_targets(cx))
-                        .child(self.render_base_controls(cx)),
-                )
-                // A failed start has nowhere else to surface: the overlays are
-                // gone by then and the bar closed itself.
-                .when_some(
-                    self.session
-                        .read(cx)
-                        .error
-                        .clone()
-                        .filter(|_| self.session.read(cx).phase == Phase::Idle),
-                    |this, error| this.child(self.render_idle_error(error, cx)),
-                ),
+            None => root.child(self.render_logo_row(cx)).child(
+                div()
+                    .id("home-scroll")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pb(px(4.))
+                    .gap(px(8.))
+                    .overflow_y_scroll()
+                    // The meeting row only exists while notes record or a
+                    // meeting is close; it leads so it is never below the fold.
+                    .children(self.render_meeting_row(cx))
+                    .child(self.render_targets(cx))
+                    .child(self.render_base_controls(cx)),
+            ),
         }
     }
 
@@ -3230,9 +4821,9 @@ impl MainWindow {
             .when_some(countdown, |this, remaining| {
                 this.child(div().mb(px(16.)).text_size(px(18.)).text_center().child(
                     if remaining == 0 {
-                        "Starting...".to_string()
+                        tr::main::recording::starting().to_string()
                     } else {
-                        format!("Recording starts in {remaining}")
+                        tr::main::recording::starts_in(remaining)
                     },
                 ))
             })
@@ -3255,7 +4846,7 @@ impl MainWindow {
                         .flex_col()
                         .gap(px(8.))
                         .text_size(px(12.))
-                        .child("Recording paused. Cap will hide before resuming.")
+                        .child(tr::main::recording::paused_notice())
                         .child(
                             div()
                                 .id("resume-clean-recording")
@@ -3268,7 +4859,7 @@ impl MainWindow {
                                 .border_1()
                                 .border_color(theme.gray_5)
                                 .bg(theme.gray_3)
-                                .child("Resume")
+                                .child(tr::main::recording::resume())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     #[cfg(target_os = "linux")]
                                     {
@@ -3321,10 +4912,10 @@ impl MainWindow {
                             .text_color(gpui::white()),
                     )
                     .child(match phase {
-                        Phase::Starting if countdown.is_some() => "Cancel Recording",
-                        Phase::Starting => "Starting...",
-                        Phase::Stopping => "Stopping...",
-                        _ => "Stop Recording",
+                        Phase::Starting if countdown.is_some() => tr::main::recording::cancel(),
+                        Phase::Starting => tr::main::recording::starting(),
+                        Phase::Stopping => tr::main::recording::stopping(),
+                        _ => tr::main::recording::stop(),
                     }),
             )
     }
@@ -3344,7 +4935,7 @@ impl MainWindow {
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.gray_11)
-                .child("Recording Modes")
+                .child(tr::main::mode::info::title())
                 .into_any_element(),
             Panel::Library(kind) => self.render_library_header(kind, cx).into_any_element(),
             Panel::Device(_) if self.device_format_target.is_some() => div()
@@ -3354,7 +4945,7 @@ impl MainWindow {
                 .text_size(px(12.))
                 .text_color(theme.gray_11)
                 .child(match self.device_format_target.as_ref().unwrap() {
-                    DeviceFormatTarget::Camera(camera) => camera.label.clone(),
+                    DeviceFormatTarget::Camera(camera) => camera_label(&camera.label),
                     DeviceFormatTarget::Microphone(name) => name.clone(),
                 })
                 .into_any_element(),
@@ -3379,6 +4970,9 @@ impl MainWindow {
                     .child(
                         div()
                             .id("panel-back")
+                            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+                            .role(gpui::Role::Button)
+                            .aria_label(tr::common::back())
                             .flex()
                             .flex_row()
                             .items_center()
@@ -3399,9 +4993,10 @@ impl MainWindow {
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.gray_12)
-                                    .child("Back"),
+                                    .child(tr::common::back()),
                             )
-                            .hover(|style| style.bg(theme.body_hover_fill(4)))
+                            .hover(move |style| style.bg(glass_hover(theme)))
+                            .active(move |style| style.bg(glass_press(theme)))
                             .on_click(cx.listener(|this, _, _window, cx| this.back_panel(cx))),
                     )
                     .child(header_trailing),
@@ -3414,6 +5009,13 @@ impl MainWindow {
                     .min_h_0()
                     .pt(px(16.))
                     .overflow_hidden()
+                    .when_some(
+                        match panel {
+                            Panel::Library(kind) => Some(kind),
+                            _ => None,
+                        },
+                        |this, kind| this.child(self.render_library_tabs(kind, cx)),
+                    )
                     .child(
                         div()
                             .id("panel-body")
@@ -3440,7 +5042,7 @@ impl MainWindow {
             )
     }
 
-    fn close_panel(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_panel(&mut self, cx: &mut Context<Self>) {
         self.input_poll_task = None;
         self.input_poll_generation = self.input_poll_generation.wrapping_add(1);
         self.device_format_target = None;
@@ -3479,6 +5081,10 @@ impl MainWindow {
     fn dismiss_main(&mut self, cx: &mut Context<Self>) -> bool {
         if self.microphone_warning.is_some() {
             self.dismiss_microphone_warning(cx);
+        } else if self.sign_in_prompt.is_some() {
+            self.dismiss_sign_in_prompt(cx);
+        } else if self.idle_error(cx).is_some() {
+            self.dismiss_idle_error(cx);
         } else if self.mode_hover.visible.is_some() {
             self.clear_mode_hover();
             cx.notify();
@@ -3530,6 +5136,17 @@ impl MainWindow {
         if let Panel::Device(menu) = panel {
             self.start_input_poll(menu, window, cx);
         }
+        if panel == Panel::ModeInfo {
+            self.mode_info_opened_at = std::time::Instant::now();
+            self.mode_info_preview = None;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(MODE_INFO_DRAW_DURATION)
+                    .await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -3541,7 +5158,7 @@ impl MainWindow {
     /// know, which is that Escape clears the filter before it closes the panel.
     fn render_search_field(&self, cx: &mut Context<Self>) -> gpui::Div {
         self.search_input
-            .update(cx, |input, _| input.set_placeholder("Search"));
+            .update(cx, |input, _| input.set_placeholder(tr::common::search()));
 
         div().flex().flex_1().min_w_0().child(ui::TextInput::search(
             &self.theme,
@@ -3569,6 +5186,9 @@ impl MainWindow {
                 .label(kind.import_label())
                 .icon("icons/import.svg")
                 .height(px(36.))
+                .when(kind == LibraryKind::Notes, |button| {
+                    button.icon("icons/notebook.svg")
+                })
                 .on_click(cx.listener(move |_, _, _window, cx| {
                     // `importVideoFromPicker` / `importImageFromPicker`
                     // (`utils/importMedia.ts:58-86`). Deferred out of the
@@ -3577,6 +5197,7 @@ impl MainWindow {
                     cx.defer(move |cx| match kind {
                         LibraryKind::Recordings => crate::import::pick_and_import_video(cx),
                         LibraryKind::Screenshots => crate::import::pick_and_import_image(cx),
+                        LibraryKind::Notes => crate::meetings_ui::documents::open(None, cx),
                     });
                 })),
             )
@@ -3593,19 +5214,30 @@ impl MainWindow {
     }
 
     fn refresh_library(&mut self, kind: LibraryKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.library_kind != kind {
+            let id = kind.id().to_string();
+            cx.background_executor()
+                .spawn(async move { crate::store::update(|state| state.library_tab = Some(id)) })
+                .detach();
+        }
+        self.library_kind = kind;
+        if kind == LibraryKind::Notes {
+            self.refresh_notes(window, cx);
+            return;
+        }
         self.library_task = Some(cx.spawn_in(window, async move |this, cx| {
             let (recordings, screenshots) = cx
                 .background_executor()
                 .spawn(async move {
                     match kind {
                         LibraryKind::Recordings => {
-                            let mut items = library::list_recordings();
-                            items.truncate(library::LIBRARY_PANEL_LIMIT);
+                            let items =
+                                library::list_recordings_limited(library::LIBRARY_PANEL_LIMIT);
                             (Some(items), None)
                         }
-                        LibraryKind::Screenshots => {
-                            let mut items = library::list_screenshots();
-                            items.truncate(library::LIBRARY_PANEL_LIMIT);
+                        LibraryKind::Screenshots | LibraryKind::Notes => {
+                            let items =
+                                library::list_screenshots_limited(library::LIBRARY_PANEL_LIMIT);
                             (None, Some(items))
                         }
                     }
@@ -3622,15 +5254,19 @@ impl MainWindow {
             let (_decodes, results) = library::spawn_decode_pool(
                 cx.background_executor(),
                 thumbnails,
-                |(index, path)| library::decode_thumbnail(&path).map(|image| (index, path, image)),
+                |(index, path, version)| {
+                    library::decode_thumbnail(&path).map(|image| (index, path, version, image))
+                },
             );
             while let Ok(first) = results.recv_async().await {
                 let mut batch = vec![first];
                 batch.extend(results.try_iter());
                 if this
                     .update_in(cx, |this, window, cx| {
-                        for (index, path, image) in batch {
-                            this.set_library_thumbnail(kind, index, path, image, window, cx);
+                        for (index, path, version, image) in batch {
+                            this.set_library_thumbnail(
+                                kind, index, path, version, image, window, cx,
+                            );
                         }
                     })
                     .is_err()
@@ -3648,21 +5284,32 @@ impl MainWindow {
         screenshots: Option<Vec<ScreenshotItem>>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Vec<(usize, std::path::PathBuf)> {
+    ) -> Vec<(usize, std::path::PathBuf, Option<u128>)> {
         let mut cached_recordings: std::collections::HashMap<_, _> =
-            match (kind, self.library.take()) {
-                (LibraryKind::Recordings, Some(LibraryItems::Recordings(rows))) => rows
+            std::collections::HashMap::new();
+        let mut cached_screenshots: std::collections::HashMap<_, _> =
+            std::collections::HashMap::new();
+        match (kind, self.library.take()) {
+            (LibraryKind::Recordings, Some(LibraryItems::Recordings(rows))) => {
+                cached_recordings = rows
                     .into_iter()
                     .map(|row| (row.item.path.clone(), row))
-                    .collect(),
-                (_, previous) => {
-                    self.library = previous;
-                    self.drop_library_images(window);
-                    std::collections::HashMap::new()
-                }
-            };
+                    .collect();
+            }
+            (LibraryKind::Screenshots, Some(LibraryItems::Screenshots(rows))) => {
+                cached_screenshots = rows
+                    .into_iter()
+                    .map(|row| (row.item.path.clone(), row))
+                    .collect();
+            }
+            (_, previous) => {
+                self.library = previous;
+                self.drop_library_images(window);
+            }
+        }
         let mut pending = Vec::new();
         self.library = Some(match kind {
+            LibraryKind::Notes => LibraryItems::Notes(Vec::new()),
             LibraryKind::Recordings => LibraryItems::Recordings(
                 recordings
                     .unwrap_or_default()
@@ -3677,7 +5324,7 @@ impl MainWindow {
                                 || row.thumbnail.is_none()
                         });
                         if changed && let Some(path) = item.thumbnail.clone() {
-                            pending.push((index, path));
+                            pending.push((index, path, item.thumbnail_version));
                         }
                         LibraryRow {
                             item,
@@ -3693,19 +5340,35 @@ impl MainWindow {
                     .into_iter()
                     .enumerate()
                     .map(|(index, item)| {
-                        if let Some(path) = item.thumbnail.clone() {
-                            pending.push((index, path));
+                        let previous = cached_screenshots.remove(&item.path);
+                        let has_thumbnail =
+                            previous.as_ref().is_some_and(|row| row.thumbnail.is_some());
+                        let previous_stale =
+                            previous.as_ref().is_some_and(|row| row.thumbnail_stale);
+                        let changed = !library::screenshot_thumbnail_is_current(
+                            &item,
+                            previous.as_ref().map(|row| &row.item),
+                            has_thumbnail,
+                            previous_stale,
+                        );
+                        if changed && let Some(path) = item.thumbnail.clone() {
+                            pending.push((index, path, item.thumbnail_version));
                         }
                         LibraryRow {
                             item,
-                            thumbnail: None,
-                            thumbnail_stale: false,
+                            thumbnail: previous.and_then(|row| row.thumbnail),
+                            thumbnail_stale: changed,
                         }
                     })
                     .collect(),
             ),
         });
         for (_, row) in cached_recordings {
+            if let Some(image) = row.thumbnail {
+                let _ = window.drop_image(image);
+            }
+        }
+        for (_, row) in cached_screenshots {
             if let Some(image) = row.thumbnail {
                 let _ = window.drop_image(image);
             }
@@ -3720,6 +5383,7 @@ impl MainWindow {
         kind: LibraryKind,
         index: usize,
         path: std::path::PathBuf,
+        version: Option<u128>,
         image: std::sync::Arc<gpui::RenderImage>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3734,8 +5398,14 @@ impl MainWindow {
                 }),
             (Some(LibraryItems::Screenshots(rows)), LibraryKind::Screenshots) => rows
                 .get_mut(index)
-                .filter(|row| row.item.thumbnail.as_deref() == Some(path.as_path()))
-                .and_then(|row| row.thumbnail.replace(image)),
+                .filter(|row| {
+                    row.item.thumbnail.as_deref() == Some(path.as_path())
+                        && row.item.thumbnail_version == version
+                })
+                .and_then(|row| {
+                    row.thumbnail_stale = false;
+                    row.thumbnail.replace(image)
+                }),
             _ => None,
         };
         if let Some(old) = replaced {
@@ -3761,7 +5431,7 @@ impl MainWindow {
                     }
                 }
             }
-            None => {}
+            Some(LibraryItems::Notes(_)) | None => {}
         }
     }
 
@@ -3794,6 +5464,17 @@ impl MainWindow {
             }));
         }
 
+        if let (LibraryKind::Notes, Some(LibraryItems::Notes(notes))) = (kind, &self.library) {
+            let list = self.render_notes_list(notes, cx);
+            let shown = notes
+                .iter()
+                .any(|note| self.matches_search(&note.display_title()));
+            if notes.is_empty() || (!shown && !self.search.is_empty()) {
+                return grid.child(self.render_library_empty(kind, cx));
+            }
+            return grid.child(list);
+        }
+
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
         // Running imports lead the grid they will land in, the way an
         // in-progress recording leads the Tauri recordings list.
@@ -3801,6 +5482,7 @@ impl MainWindow {
             let wanted = match kind {
                 LibraryKind::Recordings => entry.kind == crate::import::ImportKind::Video,
                 LibraryKind::Screenshots => entry.kind == crate::import::ImportKind::Image,
+                LibraryKind::Notes => false,
             };
             if wanted {
                 cards.push(self.render_import_card(index, entry).into_any_element());
@@ -3808,25 +5490,19 @@ impl MainWindow {
         }
         match (kind, &self.library) {
             (LibraryKind::Recordings, Some(LibraryItems::Recordings(rows))) => {
-                for (index, row) in rows.iter().enumerate() {
+                for row in rows {
                     if !self.matches_search(&row.item.pretty_name) {
                         continue;
                     }
-                    cards.push(
-                        self.render_recording_card(index, row, cx)
-                            .into_any_element(),
-                    );
+                    cards.push(self.render_recording_card(row, cx).into_any_element());
                 }
             }
             (LibraryKind::Screenshots, Some(LibraryItems::Screenshots(rows))) => {
-                for (index, row) in rows.iter().enumerate() {
+                for row in rows {
                     if !self.matches_search(&row.item.pretty_name) {
                         continue;
                     }
-                    cards.push(
-                        self.render_screenshot_card(index, row, cx)
-                            .into_any_element(),
-                    );
+                    cards.push(self.render_screenshot_card(row, cx).into_any_element());
                 }
             }
             _ => {}
@@ -3842,23 +5518,42 @@ impl MainWindow {
             div()
                 .id("library-view-all")
                 .flex()
+                .flex_col()
                 .flex_1()
                 .min_w_0()
-                .h(px(76.))
+                .min_h(px(LIBRARY_THUMB_HEIGHT))
                 .items_center()
                 .justify_center()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.body_border(5))
-                .bg(theme.body_fill(3))
+                .gap(px(8.))
+                .rounded(px(LIBRARY_TILE_RADIUS))
+                .map(|this| glass_button(this, theme, false))
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(theme.gray_12)
                 .cursor_pointer()
-                .hover(|style| style.bg(theme.body_hover_fill(4)))
+                .hover(move |style| style.bg(library_tile_hover(theme)))
+                .active(move |style| style.bg(glass_press(theme)))
+                .child(
+                    div()
+                        .size(px(30.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(glass_tint(theme, 0.05, 0.1))
+                        .child(
+                            svg()
+                                .path("icons/chevron-right.svg")
+                                .size(px(14.))
+                                .text_color(theme.gray_11),
+                        ),
+                )
                 .child(view_all)
                 .on_click(cx.listener(move |_, _, _window, cx| {
-                    cx.defer(move |cx| app_windows::open_settings(page, cx));
+                    cx.defer(move |cx| match page {
+                        Some(page) => app_windows::open_settings(page, cx),
+                        None => crate::meetings_ui::documents::open(None, cx),
+                    });
                 }))
                 .into_any_element(),
         );
@@ -3921,7 +5616,10 @@ impl MainWindow {
                     )
                     .label(kind.view_all_label())
                     .on_click(cx.listener(move |_, _, _window, cx| {
-                        cx.defer(move |cx| app_windows::open_settings(page, cx));
+                        cx.defer(move |cx| match page {
+                            Some(page) => app_windows::open_settings(page, cx),
+                            None => crate::meetings_ui::documents::open(None, cx),
+                        });
                     })),
                 )
             })
@@ -3948,73 +5646,26 @@ impl MainWindow {
             }
         };
 
-        div()
-            .id(("library-importing", index))
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .bg(theme.body_fill(3))
+        library_tile(div().id(("library-importing", index)), theme)
             .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .h(px(76.))
-                    .rounded_t(px(8.))
-                    .overflow_hidden()
-                    .bg(theme.body_fill(4))
+                library_thumb_frame(theme)
                     .flex()
                     .items_center()
                     .justify_center()
+                    .bg(glass_tint(theme, 0.03, 0.06))
                     .child(ring)
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(4.))
-                            .top(px(4.))
-                            .rounded_full()
-                            .bg(black_alpha(0.55))
-                            .px(px(6.))
-                            .py(px(2.))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(gpui::white())
-                            .child("Importing"),
-                    ),
+                    .child(library_thumb_rim(theme))
+                    .child(library_badge(tr::main::library::importing())),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .pb(px(10.))
-                    .text_size(px(11.))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.gray_12)
-                            .child(entry.pretty_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_color(theme.gray_11)
-                            .child(entry.message.clone()),
-                    ),
-            )
+            .child(library_caption(
+                theme,
+                entry.pretty_name.clone(),
+                Some(entry.message.clone()),
+            ))
     }
 
     fn render_recording_card(
         &self,
-        index: usize,
         row: &LibraryRow<RecordingItem>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -4024,22 +5675,31 @@ impl MainWindow {
         let studio = item.mode == library::RecordingMode::Studio;
         let sharing = item.sharing.clone();
         let mode = item.mode;
-        let opens_editor = item.opens_editor();
+        let active = self
+            .session
+            .read(cx)
+            .active_project_dir()
+            .map(std::path::Path::to_path_buf);
+        let opens_editor = item.opens_editor(active.as_deref());
         let subtitle = item.upload.as_ref().map_or_else(
             || item.mode.label().to_string(),
             |upload| {
-                upload
-                    .last_error
-                    .clone()
-                    .unwrap_or_else(|| upload.label().to_string())
+                upload.last_error.as_deref().map_or_else(
+                    || upload.label().to_string(),
+                    crate::i18n::messages::localize,
+                )
             },
         );
-        let actions = self.render_recording_card_actions(index, item, cx);
+        let actions = self.render_recording_card_actions(item, cx);
 
         self.library_card(
-            ("library-recording", index),
+            gpui::ElementId::Path(item.path.as_path().into()),
             row.thumbnail.clone(),
-            "icons/square-play.svg",
+            if item.audio_only {
+                "icons/microphone.svg"
+            } else {
+                "icons/square-play.svg"
+            },
             item.pretty_name.clone(),
             Some(subtitle),
             item.clip_count,
@@ -4050,7 +5710,7 @@ impl MainWindow {
                 } else if !studio && let Some(url) = &sharing {
                     cx.open_url(url);
                 } else if !studio {
-                    library::open_recording_folder(&path, mode);
+                    library::open_recording_folder(&path, mode, cx);
                 }
             }),
             actions,
@@ -4060,7 +5720,6 @@ impl MainWindow {
 
     fn render_recording_card_actions(
         &self,
-        index: usize,
         item: &RecordingItem,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -4072,14 +5731,18 @@ impl MainWindow {
             .flex_row()
             .items_center()
             .justify_between()
-            .px(px(8.))
-            .pb(px(6.))
-            .gap(px(4.));
-        if item.opens_editor() {
+            .gap(px(2.));
+        let active = self
+            .session
+            .read(cx)
+            .active_project_dir()
+            .map(std::path::Path::to_path_buf);
+        if item.opens_editor(active.as_deref()) {
             let editor = path.clone();
             row = row.child(self.library_action(
-                ("lib-rec-edit", index),
+                "lib-rec-edit",
                 "icons/edit.svg",
+                tr::settings::recordings::edit(),
                 cx.listener(move |_, _, _window, cx| {
                     let editor = editor.clone();
                     cx.defer(move |cx| app_windows::open_editor(editor, cx));
@@ -4088,8 +5751,9 @@ impl MainWindow {
         }
         if let Some(url) = sharing {
             row = row.child(self.library_action(
-                ("lib-rec-link", index),
+                "lib-rec-link",
                 "icons/link.svg",
+                tr::settings::recordings::open_link(),
                 move |_, _, cx| cx.open_url(&url),
             ));
         }
@@ -4100,8 +5764,9 @@ impl MainWindow {
         {
             let retry_path = path.clone();
             row = row.child(self.library_action(
-                ("lib-rec-retry", index),
+                "lib-rec-retry",
                 "icons/rotate-ccw.svg",
+                tr::settings::recordings::retry_upload(),
                 cx.listener(move |_, _, window, cx| {
                     let path = retry_path.clone();
                     cx.spawn_in(window, async move |this, cx| {
@@ -4123,15 +5788,33 @@ impl MainWindow {
                 }),
             ));
         }
+        if item.audio_only {
+            let audio = path.clone();
+            row = row.child(self.library_action(
+                "lib-rec-save-audio",
+                "icons/download.svg",
+                tr::settings::recordings::save_audio(),
+                move |_, window, cx| {
+                    crate::audio_project::save_audio_as(audio.clone(), window, cx);
+                },
+            ));
+        }
         let folder = path.clone();
         row = row.child(self.library_action(
-            ("lib-rec-folder", index),
+            "lib-rec-folder",
             "icons/folder.svg",
-            move |_, _, _| library::open_recording_folder(&folder, mode),
+            tr::settings::screenshots::open_folder(),
+            move |_, _, cx| library::open_recording_folder(&folder, mode, cx),
         ));
+        // The recording being captured or finalized owns its folder; the
+        // delete itself refuses it too.
+        if library::is_recording_in_progress(&path) {
+            return row;
+        }
         row.child(self.library_action(
-            ("lib-rec-delete", index),
+            "lib-rec-delete",
             "icons/trash.svg",
+            tr::settings::recordings::delete(),
             cx.listener(move |this, _, window, cx| {
                 this.delete_library_recording(path.clone(), window, cx);
             }),
@@ -4140,16 +5823,15 @@ impl MainWindow {
 
     fn render_screenshot_card(
         &self,
-        index: usize,
         row: &LibraryRow<ScreenshotItem>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
         let item = &row.item;
         let png = item.path.clone();
-        let actions = self.render_screenshot_card_actions(index, item, cx);
+        let actions = self.render_screenshot_card_actions(item, cx);
         self.library_card(
-            ("library-screenshot", index),
+            gpui::ElementId::Path(item.path.as_path().into()),
             row.thumbnail.clone(),
             "icons/image.svg",
             item.pretty_name.clone(),
@@ -4166,7 +5848,6 @@ impl MainWindow {
 
     fn render_screenshot_card_actions(
         &self,
-        index: usize,
         item: &ScreenshotItem,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
@@ -4178,39 +5859,49 @@ impl MainWindow {
             .flex_row()
             .items_center()
             .justify_between()
-            .px(px(8.))
-            .pb(px(6.))
-            .gap(px(4.))
-            .child(
-                self.library_action(("lib-ss-copy", index), "icons/copy.svg", {
+            .gap(px(2.))
+            .child(self.library_action(
+                "lib-ss-copy",
+                "icons/copy.svg",
+                tr::settings::screenshots::copy(),
+                {
                     let png = png.clone();
                     move |_, _, cx| {
-                        if let Err(error) = crate::platform::copy_image_to_clipboard(&png, cx) {
-                            tracing::warn!("copying screenshot failed: {error}");
-                            cx.spawn(async move |_| {
-                                crate::platform::alert_dialog("Could not copy screenshot", &error);
-                            })
-                            .detach();
-                        }
+                        let copied = crate::platform::copy_image_to_clipboard(png.clone(), cx);
+                        cx.spawn(async move |_| {
+                            if let Err(error) = copied.await {
+                                tracing::warn!("copying screenshot failed: {error}");
+                                crate::platform::alert_dialog(
+                                    tr::main::library::copy_screenshot_failed(),
+                                    &error,
+                                );
+                            }
+                        })
+                        .detach();
                     }
-                }),
-            )
+                },
+            ))
             .child(self.library_action(
-                ("lib-ss-save", index),
+                "lib-ss-save",
                 "icons/download.svg",
+                tr::settings::screenshots::save_as(),
                 cx.listener(move |this, _, window, cx| {
                     this.save_screenshot(png.clone(), name.clone(), window, cx);
                 }),
             ))
-            .child(
-                self.library_action(("lib-ss-open", index), "icons/folder.svg", {
-                    let bundle = bundle.clone();
-                    move |_, _, _| library::reveal_in_folder(&bundle)
-                }),
-            )
             .child(self.library_action(
-                ("lib-ss-delete", index),
+                "lib-ss-open",
+                "icons/folder.svg",
+                tr::settings::screenshots::open_folder(),
+                {
+                    let bundle = bundle.clone();
+                    move |_, _, cx| library::reveal_path(&bundle, cx)
+                },
+            ))
+            .child(self.library_action(
+                "lib-ss-delete",
                 "icons/trash.svg",
+                tr::settings::screenshots::delete(),
                 cx.listener(move |this, _, window, cx| {
                     this.delete_library_screenshot(bundle.clone(), window, cx);
                 }),
@@ -4221,20 +5912,25 @@ impl MainWindow {
         &self,
         id: impl Into<gpui::ElementId>,
         icon: &'static str,
+        label: &'static str,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         let theme = self.theme;
         div()
             .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .tooltip(move |_, cx| ui::Tooltip::new(&theme, label).view(cx))
+            .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
             .flex_1()
+            .h(px(26.))
             .flex()
             .items_center()
             .justify_center()
-            .p(px(4.))
-            .rounded(px(4.))
-            .text_color(theme.gray_11)
+            .rounded(px(8.))
             .cursor_pointer()
-            .hover(|style| style.bg(theme.body_hover_fill(5)).text_color(theme.gray_12))
+            .hover(move |style| style.bg(glass_hover(theme)))
+            .active(move |style| style.bg(glass_press(theme)))
             .child(svg().path(icon).size(px(14.)).text_color(theme.gray_11))
             .on_click(on_click)
     }
@@ -4257,86 +5953,31 @@ impl MainWindow {
                 use gpui::StyledImage as _;
                 img(image)
                     .size_full()
-                    .rounded_t(px(8.))
+                    .rounded(px(LIBRARY_THUMB_RADIUS))
                     .object_fit(gpui::ObjectFit::Cover)
                     .into_any_element()
             }
-            None => div()
-                .rounded_t(px(8.))
-                .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .bg(theme.body_fill(4))
-                .child(svg().path(fallback).size(px(24.)).text_color(theme.gray_9))
-                .into_any_element(),
+            None => library_placeholder(theme, fallback).into_any_element(),
         };
 
-        div()
-            .id(id)
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .bg(theme.body_fill(3))
-            .hover(|style| style.bg(theme.body_hover_fill(4)))
+        library_tile(div().id(id), theme)
             .child(
                 div()
                     .id("library-card-open")
                     .cursor_pointer()
+                    .flex()
+                    .flex_col()
                     .child(
-                        div()
-                            .relative()
-                            .w_full()
-                            .h(px(76.))
-                            .rounded_t(px(8.))
-                            .overflow_hidden()
-                            .bg(theme.body_fill(4))
+                        library_thumb_frame(theme)
                             .child(thumb)
+                            .child(library_thumb_rim(theme))
                             .when(clip_count > 1, |this| {
-                                this.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(4.))
-                                        .top(px(4.))
-                                        .rounded_full()
-                                        .bg(black_alpha(0.55))
-                                        .px(px(6.))
-                                        .py(px(2.))
-                                        .text_size(px(10.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(gpui::white())
-                                        .child(format!("{clip_count} clips")),
-                                )
+                                this.child(library_badge(tr::main::library::clips(
+                                    clip_count as usize,
+                                )))
                             }),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .w_full()
-                            .min_w_0()
-                            .px(px(8.))
-                            .py(px(6.))
-                            .text_size(px(11.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.gray_12)
-                                    .child(label),
-                            )
-                            .children(subtitle.map(|subtitle| {
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_color(theme.gray_11)
-                                    .child(subtitle)
-                            })),
-                    )
+                    .child(library_caption(theme, label, subtitle))
                     .on_click(on_click),
             )
             .child(actions)
@@ -4348,14 +5989,22 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn_in(window, async move |_, cx| {
             if !crate::platform::confirm_dialog(
                 "Cap",
-                "Are you sure you want to delete this recording?",
-                "Yes",
-                "No",
+                tr::main::delete_recording_confirm(),
+                tr::common::yes(),
+                tr::common::no(),
                 false,
             ) {
+                return;
+            }
+            let Ok(editor_closing) =
+                cx.update(|_, cx| crate::app_windows::delete_closing_open_editor(&path, cx))
+            else {
+                return;
+            };
+            if editor_closing {
                 return;
             }
             let Ok(task) = cx.update(|_, cx| {
@@ -4366,12 +6015,11 @@ impl MainWindow {
             let deleted = task.await.unwrap_or_else(|error| Err(error.to_string()));
             if let Err(error) = deleted {
                 tracing::error!(path = %path.display(), "deleting the recording failed: {error}");
+                crate::platform::alert_dialog(tr::dialog::delete_recording::failed_title(), &error);
                 return;
             }
-            this.update_in(cx, |this, window, cx| {
-                this.refresh_library(LibraryKind::Recordings, window, cx);
-            })
-            .ok();
+            cx.update(|_, cx| cx.defer(app_windows::refresh_library_after_delete))
+                .ok();
         })
         .detach();
     }
@@ -4382,12 +6030,13 @@ impl MainWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn_in(window, async move |this, cx| {
+        let key = app_windows::screenshot_editor_key(&bundle);
+        cx.spawn_in(window, async move |_this, cx| {
             if !crate::platform::confirm_dialog(
                 "Cap",
-                "Are you sure you want to delete this screenshot?",
-                "Yes",
-                "No",
+                tr::main::delete_screenshot_confirm(),
+                tr::common::yes(),
+                tr::common::no(),
                 false,
             ) {
                 return;
@@ -4403,10 +6052,7 @@ impl MainWindow {
                 tracing::error!(path = %bundle.display(), "deleting the screenshot failed: {error}");
                 return;
             }
-            this.update_in(cx, |this, window, cx| {
-                this.refresh_library(LibraryKind::Screenshots, window, cx);
-            })
-            .ok();
+            app_windows::finish_library_screenshot_delete(key, cx);
         })
         .detach();
     }
@@ -4436,7 +6082,15 @@ impl MainWindow {
 
     /// Case-insensitive substring match, the same test the Tauri panels filter
     /// on before they highlight the matched run.
-    fn matches_search(&self, haystack: &str) -> bool {
+    /// The Library perf bench types into the panel's search field.
+    pub(crate) fn bench_set_search(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_text(text.to_string(), cx));
+        self.search = text.to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn matches_search(&self, haystack: &str) -> bool {
         if self.search.is_empty() {
             return true;
         }
@@ -4487,20 +6141,24 @@ impl MainWindow {
                     .w_full()
                     .text_size(px(14.))
                     .text_color(theme.gray_11)
-                    .child("Loading..."),
+                    .child(tr::common::loading()),
             );
         }
+
+        let list = list.children(self.render_access_banner(menu, cx));
 
         // The "none" row is always offered and is never filtered out -- it is
         // how you turn the device off, not a search result.
         let mut rows = vec![
             self.render_device_list_row(
-                SharedString::from(format!("{}-none", menu.title())),
+                SharedString::from(format!("{}-none", menu.id_name())),
                 "icons/circle-x.svg",
                 menu.none_label().to_string(),
                 None,
                 match menu {
-                    DeviceMenu::Camera => self.camera.is_none(),
+                    DeviceMenu::Camera => {
+                        self.camera.is_none() && !self.camera_picture_selected(cx)
+                    }
                     DeviceMenu::Microphone => self.microphone.is_none(),
                 },
                 None,
@@ -4549,23 +6207,35 @@ impl MainWindow {
                                     SharedString::from(format!("camera-{}", camera.device_id)),
                                     menu.icon(),
                                     camera.label.clone(),
-                                    if selected {
-                                        Feeds::global(cx)
-                                            .read(cx)
-                                            .applied_device_settings()
-                                            .camera
-                                            .map(|settings| DeviceFormat::Camera(settings).label())
-                                    } else {
-                                        camera.best_format.map(|format| {
-                                            format!("Available: {}", format.describe())
+                                    // The applied format lands a moment after
+                                    // the camera opens; until then the row
+                                    // keeps its available line, so it never
+                                    // changes height.
+                                    selected
+                                        .then(|| {
+                                            Feeds::global(cx)
+                                                .read(cx)
+                                                .applied_device_settings()
+                                                .camera
+                                                .map(|settings| {
+                                                    DeviceFormat::Camera(settings).label()
+                                                })
                                         })
-                                    },
+                                        .flatten()
+                                        .or_else(|| {
+                                            camera.best_format.map(|format| {
+                                                tr::main::device::format::available(
+                                                    format.describe(),
+                                                )
+                                            })
+                                        }),
                                     selected,
                                     None,
                                     cx.listener(move |this, _, _window, cx| {
                                         if !this.device_changes_allowed(cx) {
                                             return;
                                         }
+                                        this.ensure_media_access(OSPermission::Camera, cx);
                                         this.set_camera_selection(Some(chosen.clone()), cx);
                                         this.close_panel(cx);
                                     }),
@@ -4579,6 +6249,9 @@ impl MainWindow {
                             ))
                             .into_any_element(),
                     );
+                }
+                if self.matches_search(tr::main::device::picture::label()) {
+                    rows.push(self.render_camera_picture_row(cx).into_any_element());
                 }
             }
             DeviceMenu::Microphone => {
@@ -4606,26 +6279,27 @@ impl MainWindow {
                                     SharedString::from(format!("mic-{}", mic.name)),
                                     menu.icon(),
                                     mic.name.clone(),
-                                    if selected {
-                                        Feeds::global(cx)
-                                            .read(cx)
-                                            .applied_device_settings()
-                                            .microphone
-                                            .map(|settings| {
-                                                DeviceFormat::Microphone(settings).label()
-                                            })
-                                    } else {
-                                        mic.describe()
-                                            .map(|description| format!("Available: {description}"))
-                                    },
+                                    selected
+                                        .then(|| {
+                                            Feeds::global(cx)
+                                                .read(cx)
+                                                .applied_device_settings()
+                                                .microphone
+                                                .map(|settings| {
+                                                    DeviceFormat::Microphone(settings).label()
+                                                })
+                                        })
+                                        .flatten()
+                                        .or_else(|| {
+                                            mic.describe().map(tr::main::device::format::available)
+                                        }),
                                     selected,
-                                    selected.then(|| {
-                                        feeds::picker_level(Feeds::global(cx).read(cx).mic_level_db)
-                                    }),
+                                    selected.then(|| self.device_microphone_level.clone()),
                                     cx.listener(move |this, _, _window, cx| {
                                         if !this.device_changes_allowed(cx) {
                                             return;
                                         }
+                                        this.ensure_media_access(OSPermission::Microphone, cx);
                                         this.set_microphone_selection(Some(chosen.clone()), cx);
                                         this.close_panel(cx);
                                     }),
@@ -4643,11 +6317,12 @@ impl MainWindow {
             }
         }
 
+        let list = list.child(grouped_list(theme, rows, 34.));
         if matched == 0 {
-            rows.push(self.render_empty_state(menu.empty_message(!self.search.is_empty())));
+            list.child(self.render_empty_state(menu.empty_message(!self.search.is_empty())))
+        } else {
+            list
         }
-
-        list.children(rows)
     }
 
     fn open_device_formats(&mut self, target: DeviceFormatTarget, cx: &mut Context<Self>) {
@@ -4720,9 +6395,8 @@ impl MainWindow {
                         && let Some(DeviceFormatTarget::Camera(camera)) = &this.device_format_target
                         && !this.devices.update_camera_formats(camera, formats)
                     {
-                        this.device_formats = Some(Err(
-                            "Camera changed or disconnected. Reopen its format settings.".into(),
-                        ));
+                        this.device_formats =
+                            Some(Err(tr::main::device::format::camera_changed().into()));
                         cx.notify();
                         return;
                     }
@@ -4819,7 +6493,7 @@ impl MainWindow {
             Err(error) => {
                 self.device_format_notice = Some(error.clone());
                 self.session.update(cx, |session, cx| {
-                    session.error = Some(format!("Could not apply device format: {error}"));
+                    session.error = Some(tr::main::device::format::apply_failed(&error));
                     cx.notify();
                 });
             }
@@ -4837,7 +6511,7 @@ impl MainWindow {
             self.device_format_value = Some(format);
             self.device_format_notice = None;
         } else {
-            let error = "Could not save the device format preference. Try again.".to_string();
+            let error = tr::main::device::format::save_failed().to_string();
             self.device_format_notice = Some(error.clone());
             self.session.update(cx, |session, cx| {
                 session.error = Some(error);
@@ -4862,51 +6536,278 @@ impl MainWindow {
                     }
                 }
             });
-        let list = div()
+        let device = self
+            .device_format_target
+            .as_ref()
+            .map(|target| match target {
+                DeviceFormatTarget::Camera(camera) => camera_label(&camera.label),
+                DeviceFormatTarget::Microphone(name) => name.clone(),
+            });
+        let caption = |text: SharedString, color: Hsla| {
+            div()
+                .px(px(4.))
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .text_color(color)
+                .child(text)
+        };
+
+        let rows: Vec<gpui::AnyElement> = match &self.device_formats {
+            // Placeholders the height of real rows, so the list does not jump
+            // when the formats arrive.
+            None => (0..3usize)
+                .map(|index| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(8.))
+                        .min_h(px(36.))
+                        .child(
+                            div()
+                                .w(px(88. - index as f32 * 12.))
+                                .h(px(10.))
+                                .rounded_full()
+                                .bg(glass_tint(theme, 0.08, 0.12)),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(10.))
+                                .rounded_full()
+                                .bg(glass_tint(theme, 0.05, 0.08)),
+                        )
+                        .into_any_element()
+                })
+                .collect(),
+            Some(Err(_)) => Vec::new(),
+            Some(Ok(formats)) => formats
+                .iter()
+                .enumerate()
+                .map(|(index, format)| {
+                    let format = *format;
+                    self.render_device_format_row(
+                        index,
+                        format,
+                        self.device_format_value == Some(format),
+                        applied == Some(format),
+                        cx,
+                    )
+                    .into_any_element()
+                })
+                .collect(),
+        };
+
+        div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(8.))
             .w_full()
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(theme.gray_11)
-                    .pb(px(8.))
-                    .child("Preferred format"),
-            )
-            .when_some(applied, |list, format| {
-                list.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme.gray_11)
-                        .pb(px(8.))
-                        .child(format!("Current: {}", format.label())),
-                )
-            });
-        let list = match &self.device_formats {
-            None => list.child(self.render_empty_state("Loading formats...")),
-            Some(Err(error)) => list.child(self.render_empty_state(error.clone())),
-            Some(Ok(formats)) => {
-                list.children(formats.iter().enumerate().map(|(index, format)| {
-                    let format = *format;
-                    self.render_device_list_row(
-                        SharedString::from(format!("device-format-{index}")),
-                        menu.icon(),
-                        format.label(),
-                        None,
-                        self.device_format_value == Some(format),
-                        None,
-                        cx.listener(move |this, _, _, cx| this.choose_device_format(format, cx)),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(4.))
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .map(|this| glass_button(this, theme, false))
+                            .child(
+                                svg()
+                                    .path(menu.icon())
+                                    .size(px(16.))
+                                    .text_color(theme.gray_11),
+                            ),
                     )
-                }))
-            }
-        };
-        list.when(self.device_format_pending.is_some(), |list| {
-            list.child(self.render_empty_state("Applying format..."))
-        })
-        .when_some(self.device_format_notice.as_ref(), |list, notice| {
-            list.child(self.render_empty_state(notice.clone()))
-        })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .children(device.map(|device| {
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.gray_12)
+                                    .child(device)
+                            }))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.gray_10)
+                                    .child(match (applied, &self.device_formats) {
+                                        (Some(format), _) => {
+                                            tr::main::device::format::current(format.label())
+                                        }
+                                        (None, None) => {
+                                            tr::main::device::format::loading().to_string()
+                                        }
+                                        (None, Some(_)) => {
+                                            tr::main::device::format::preferred().to_string()
+                                        }
+                                    }),
+                            ),
+                    ),
+            )
+            .when(!rows.is_empty(), |this| {
+                this.child(grouped_list(theme, rows, 8.))
+            })
+            .when_some(
+                self.device_formats
+                    .as_ref()
+                    .and_then(|formats| formats.as_ref().err()),
+                |this, error| this.child(caption(error.clone().into(), theme.amber_11.into())),
+            )
+            .when(self.device_format_pending.is_some(), |this| {
+                this.child(caption(
+                    tr::main::device::format::applying().into(),
+                    theme.gray_10.into(),
+                ))
+            })
+            .when_some(self.device_format_notice.as_ref(), |this, notice| {
+                this.child(caption(notice.clone().into(), theme.amber_11.into()))
+            })
+    }
+
+    fn render_device_format_row(
+        &self,
+        index: usize,
+        format: DeviceFormat,
+        chosen: bool,
+        applied: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let theme = self.theme;
+        let (primary, secondary) = format.parts();
+        div()
+            .id(("device-format", index))
+            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+            .role(gpui::Role::Button)
+            .aria_label(format.label())
+            .aria_selected(chosen)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .min_h(px(36.))
+            .w_full()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(glass_hover(theme)))
+            .active(move |style| style.bg(glass_press(theme)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(theme.gray_12)
+                    .when(applied, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(primary),
+            )
+            .children(secondary.map(|secondary| {
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(theme.gray_10)
+                    .child(secondary)
+            }))
+            .child(div().size(px(14.)).flex_shrink_0().when(chosen, |this| {
+                this.child(
+                    svg()
+                        .path("icons/check.svg")
+                        .size(px(14.))
+                        .text_color(theme.blue_500),
+                )
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_device_format(format, cx)))
+    }
+
+    fn render_camera_picture_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let selected = self.camera_picture_selected(cx);
+        let remembered = self.has_remembered_camera_picture(cx);
+        let enabled = self.device_changes_allowed(cx);
+        let row = self
+            .render_device_list_row(
+                SharedString::from("camera-picture"),
+                "icons/image.svg",
+                if remembered {
+                    tr::main::device::picture::label()
+                } else {
+                    tr::main::device::picture::choose()
+                }
+                .to_string(),
+                Some(tr::main::device::picture::detail().to_string()),
+                selected,
+                None,
+                cx.listener(move |this, _, window, cx| {
+                    if !this.device_changes_allowed(cx) {
+                        return;
+                    }
+                    if !this.camera_picture_selected(cx) {
+                        crate::camera_picture::select_or_choose(window, cx);
+                    }
+                    this.close_panel(cx);
+                }),
+            )
+            .flex_1()
+            .min_w_0();
+        div()
+            .flex()
+            .flex_row()
+            .gap(px(4.))
+            .w_full()
+            .child(row)
+            .when(remembered, |this| {
+                this.child(
+                    div()
+                        .id("camera-picture-change")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(32.))
+                        .flex_shrink_0()
+                        .rounded(px(9.))
+                        .role(gpui::Role::Button)
+                        .aria_label(tr::main::device::picture::change())
+                        .tooltip(move |_, cx| {
+                            ui::Tooltip::new(&theme, tr::main::device::picture::change()).view(cx)
+                        })
+                        .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
+                        .when(enabled, |button| {
+                            button
+                                .cursor_pointer()
+                                .hover(move |style| style.bg(glass_hover(theme)))
+                                .active(move |style| style.bg(glass_press(theme)))
+                        })
+                        .when(!enabled, |button| button.opacity(0.45))
+                        .child(
+                            svg()
+                                .path("icons/pencil.svg")
+                                .size(px(14.))
+                                .text_color(theme.gray_10),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.device_changes_allowed(cx) {
+                                crate::camera_picture::choose(window, cx);
+                            }
+                            this.close_panel(cx);
+                        })),
+                )
+            })
     }
 
     fn render_device_format_button(
@@ -4914,6 +6815,7 @@ impl MainWindow {
         target: DeviceFormatTarget,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let theme = self.theme;
         let enabled = self.device_changes_allowed(cx);
         let name = match &target {
             DeviceFormatTarget::Camera(camera) => format!("camera-format-{}", camera.device_id),
@@ -4926,18 +6828,19 @@ impl MainWindow {
             .justify_center()
             .w(px(32.))
             .flex_shrink_0()
-            .rounded(px(6.))
+            .rounded(px(9.))
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
-                    .hover(|style| style.bg(self.theme.body_hover_fill(4)))
+                    .hover(move |style| style.bg(glass_hover(theme)))
+                    .active(move |style| style.bg(glass_press(theme)))
             })
             .when(!enabled, |button| button.opacity(0.45))
             .child(
                 svg()
                     .path("icons/settings-2.svg")
-                    .size(px(16.))
-                    .text_color(self.theme.gray_11),
+                    .size(px(15.))
+                    .text_color(theme.gray_10),
             )
             .on_click(
                 cx.listener(move |this, _, _, cx| this.open_device_formats(target.clone(), cx)),
@@ -4973,7 +6876,7 @@ impl MainWindow {
                     .w_full()
                     .text_size(px(14.))
                     .text_color(theme.gray_11)
-                    .child("Loading..."),
+                    .child(tr::common::loading()),
             );
         }
 
@@ -5005,6 +6908,7 @@ impl MainWindow {
                             cx.listener(move |this, _, _window, cx| {
                                 this.selected_display = Some(chosen.clone());
                                 this.target = Some(TargetType::Display);
+                                this.end_capture_mode(cx);
                                 this.close_panel(cx);
                                 this.sync_overlays(cx);
                             }),
@@ -5038,6 +6942,7 @@ impl MainWindow {
                             cx.listener(move |this, _, _window, cx| {
                                 this.selected_window = Some(chosen.clone());
                                 this.target = Some(TargetType::Window);
+                                this.end_capture_mode(cx);
                                 this.close_panel(cx);
                                 this.sync_overlays(cx);
                                 this.focus_selected_window(cx);
@@ -5047,17 +6952,17 @@ impl MainWindow {
                     );
                 }
             }
-            // Area and Camera Only have nothing to pick between.
-            TargetType::Area | TargetType::CameraOnly => {}
+            // Area, Camera Only and Audio Only have nothing to pick between.
+            TargetType::Area | TargetType::CameraOnly | TargetType::AudioOnly => {}
         }
 
         if cards.is_empty() {
             return grid.child(
                 self.render_empty_state(match (target, self.search.is_empty()) {
-                    (TargetType::Display, true) => "No displays found",
-                    (TargetType::Display, false) => "No matching displays",
-                    (_, true) => "No windows found",
-                    (_, false) => "No matching windows",
+                    (TargetType::Display, true) => tr::main::target::no_displays(),
+                    (TargetType::Display, false) => tr::main::target::no_matching_displays(),
+                    (_, true) => tr::main::target::no_windows(),
+                    (_, false) => tr::main::target::no_matching_windows(),
                 }),
             );
         }
@@ -5098,140 +7003,285 @@ impl MainWindow {
 
         div()
             .id(id)
+            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_selected(selected)
             .flex()
             .flex_col()
             .w(px(self.target_card_width()))
             .flex_none()
             .min_w_0()
-            .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected {
-                Hsla::from(theme.blue_8)
-            } else {
-                gpui::transparent_black()
+            .gap(px(2.))
+            .p(px(4.))
+            .cursor_pointer()
+            .rounded(px(LIBRARY_TILE_RADIUS))
+            .map(|this| glass_button(this, theme, selected))
+            .when(selected, |this| this.border_color(theme.blue_8))
+            .hover(move |style| {
+                style.bg(if selected {
+                    Theme::with_alpha(theme.blue_9, 0.2)
+                } else {
+                    library_tile_hover(theme)
+                })
             })
-            .bg(theme.body_fill(3))
+            .active(move |style| style.bg(capture_press_fill(theme, selected)))
             .child(target_thumbnails::render_thumbnail_slot(thumb, icon, theme))
+            .child(
+                library_caption(theme, label, subtitle).children(metadata.map(|metadata| {
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(theme.gray_10)
+                        .child(metadata)
+                })),
+            )
+            .on_click(on_click)
+    }
+
+    fn render_mode_info(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = self.theme;
+        let paper = crate::onboarding_window::Paper::new(&theme);
+        let effective_mode = self.effective_mode(cx);
+        let locked = self.session.read(cx).editor_recording_target().is_some();
+        let opened_at = self.mode_info_opened_at;
+        let still = cx.reduce_motion() || opened_at.elapsed() >= MODE_INFO_DRAW_DURATION;
+        let shown = self
+            .mode_info_preview
+            .or(self.mode_info_focused)
+            .unwrap_or(effective_mode);
+        let detail = crate::onboarding_window::mode_detail(shown);
+
+        let cards = div().flex().flex_row().gap(px(6.)).w_full().children(
+            [Mode::Instant, Mode::Studio, Mode::Screenshot]
+                .into_iter()
+                .enumerate()
+                .map(|(index, mode)| {
+                    let selected = mode == effective_mode;
+                    let hover_border: Hsla = if theme.is_dark() {
+                        theme.gray_8
+                    } else {
+                        theme.gray_7
+                    }
+                    .into();
+
+                    div()
+                        .id(SharedString::from(mode.panel_title()))
+                        .when(self.keyboard_nav, |this| {
+                            ui::keyboard_nav::stop(this.track_focus(&self.mode_info_focus[index]))
+                        })
+                        .role(gpui::Role::Button)
+                        .aria_label(mode.display_name())
+                        .aria_selected(selected)
+                        .when(locked && !selected, |this| this.opacity(0.5))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .flex_auto()
+                        .gap(px(2.))
+                        .pt(px(10.))
+                        .pb(px(12.))
+                        .px(px(4.))
+                        .rounded(px(16.))
+                        .border(px(1.5))
+                        .border_color(if selected { paper.accent } else { paper.track })
+                        .bg(paper.card)
+                        .when(!selected, |this| {
+                            this.hover(move |style| style.border_color(hover_border))
+                        })
+                        .child(crate::doodle::doodle(
+                            crate::onboarding_window::mode_doodle(mode),
+                            paper.palette(),
+                            opened_at + std::time::Duration::from_millis(index as u64 * 150),
+                            still,
+                            64.,
+                            56.,
+                        ))
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(paper.ink)
+                                .child(mode.display_name()),
+                        )
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            let preview = if *hovered {
+                                Some(mode)
+                            } else if this.mode_info_preview == Some(mode) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if this.mode_info_preview != preview {
+                                this.mode_info_preview = preview;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.set_mode(mode, cx);
+                            this.close_panel(cx);
+                        }))
+                }),
+        );
+
+        let features =
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(9.))
+                .children(detail.features.iter().enumerate().map(|(index, feature)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(crate::doodle::doodle(
+                            &crate::onboarding_doodles::TICK,
+                            paper.palette(),
+                            opened_at + std::time::Duration::from_millis(500 + index as u64 * 120),
+                            still,
+                            16.,
+                            16.,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(paper.ink)
+                                .child(feature()),
+                        )
+                }));
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .w_full()
+            .child(cards)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .text_size(px(11.))
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.gray_12)
-                            .child(label),
-                    )
-                    .children(subtitle.map(|subtitle| {
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_color(theme.gray_11)
-                            .child(subtitle)
-                    }))
-                    .children(metadata.map(|metadata| {
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_color(theme.gray_10)
-                            .child(metadata)
-                    })),
-            )
-            .hover(|style| style.bg(theme.body_hover_fill(4)))
-            .on_click(on_click)
-    }
-
-    /// `ModeInfoPanel`. Its copy is deliberately not the copy in `MODE_BUTTONS`
-    /// -- the hover cards and this panel describe the modes differently, so
-    /// both sets of strings are carried.
-    fn render_mode_info(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let theme = self.theme;
-        let effective_mode = self.effective_mode(cx);
-        let locked = self.session.read(cx).editor_recording_target().is_some();
-
-        div().flex().flex_col().gap(px(8.)).w_full().children(
-            [Mode::Instant, Mode::Studio, Mode::Screenshot].map(|mode| {
-                let selected = mode == effective_mode;
-
-                div()
-                    .id(SharedString::from(mode.panel_title()))
-                    .when(locked && !selected, |this| this.opacity(0.5))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .p(px(12.))
-                    .w_full()
-                    .rounded(px(12.))
-                    .border_2()
-                    .border_color(if selected {
-                        Hsla::from(theme.blue_9)
-                    } else if theme.is_dark() {
-                        theme.body_border(5)
-                    } else {
-                        theme.body_border(4)
-                    })
-                    .bg(if selected {
-                        theme.tile_selected_bg()
-                    } else if theme.is_dark() {
-                        theme.body_fill(3)
-                    } else {
-                        theme.body_fill(2)
-                    })
-                    .child(
-                        svg()
-                            .path(mode.icon())
-                            .size(px(20.))
-                            .flex_shrink_0()
-                            .text_color(if selected {
-                                theme.blue_11
-                            } else {
-                                theme.gray_12
-                            }),
-                    )
+                    .gap(px(14.))
+                    .px(px(6.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
-                            .flex_1()
-                            .min_w_0()
+                            .gap(px(3.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    // `text-sm font-semibold`
-                                    // (`ModeInfoPanel.tsx:106`). `font-semibold`
-                                    // renders 700: no 600 face is loaded over
-                                    // there (`ui-solid/vite.js:31-33`).
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(if selected {
-                                        theme.blue_11
-                                    } else {
-                                        theme.gray_12
-                                    })
-                                    .child(mode.panel_title()),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(paper.ink)
+                                            .child((detail.title)()),
+                                    )
+                                    .when(shown == effective_mode, |this| {
+                                        this.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(Hsla {
+                                                    a: 0.12,
+                                                    ..paper.accent
+                                                })
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(paper.accent)
+                                                .child(tr::main::mode::info::current()),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(theme.gray_11)
-                                    .child(mode.panel_description()),
+                                    .text_color(paper.soft)
+                                    .child((detail.tagline)()),
                             ),
                     )
-                    .hover(|style| style.bg(theme.body_hover_fill(4)))
-                    .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.set_mode(mode, cx);
-                        this.close_panel(cx);
-                    }))
-            }),
+                    .child(features),
+            )
+    }
+
+    fn render_access_banner(
+        &self,
+        menu: DeviceMenu,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let permission = menu.permission();
+        let access = MediaAccess::global(cx);
+        let access = access.read(cx);
+        if access.allowed(permission) {
+            return None;
+        }
+        let theme = self.theme;
+        let denied = access.status(permission) == crate::permissions::OSPermissionStatus::Denied;
+        let requesting = access.requesting(permission);
+        let noun = match menu {
+            DeviceMenu::Camera => "camera",
+            DeviceMenu::Microphone => "microphone",
+        };
+        let message = match (menu, denied, requesting) {
+            (DeviceMenu::Camera, true, _) => tr::main::device::access::camera_denied(),
+            (DeviceMenu::Microphone, true, _) => tr::main::device::access::microphone_denied(),
+            (_, false, true) => tr::common::choose_allow_prompt(),
+            (DeviceMenu::Camera, false, false) => tr::main::device::access::camera_needed(),
+            (DeviceMenu::Microphone, false, false) => tr::main::device::access::microphone_needed(),
+        };
+        let label = if denied {
+            tr::main::device::access::open_system_settings()
+        } else if requesting {
+            tr::main::device::pill::asking()
+        } else {
+            crate::media_access::action_label(access.status(permission))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.))
+                .w_full()
+                .px(px(10.))
+                .py(px(8.))
+                .mb(px(4.))
+                .rounded(px(10.))
+                .bg(theme.amber_3)
+                .border_1()
+                .border_color(theme.amber_6)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(theme.amber_11)
+                        .child(message),
+                )
+                .child(
+                    ui::Button::body(
+                        &theme,
+                        SharedString::from(format!("{noun}-access")),
+                        ui::ButtonVariant::Primary,
+                        ui::ButtonSize::Xs,
+                    )
+                    .label(label)
+                    .disabled(requesting)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.ensure_media_access(permission, cx);
+                    })),
+                )
+                .into_any_element(),
         )
     }
 
@@ -5253,97 +7303,81 @@ impl MainWindow {
     /// colours.
     // Mirrors the web list-item's prop list; a struct would rename, not reduce.
     #[allow(clippy::too_many_arguments)]
-    fn render_device_list_row(
+    pub(crate) fn render_device_list_row(
         &self,
         id: SharedString,
         icon: &'static str,
         label: String,
         detail: Option<String>,
         selected: bool,
-        // `MicrophoneListItem`'s live level wash: a white 25% overlay whose
-        // right edge sits at `level * 100%` (1 = silence, the web app's
-        // orientation). Only the selected microphone row gets one.
-        audio_level: Option<f64>,
+        // `MicrophoneListItem`'s live level bar. Only the selected
+        // microphone row gets one.
+        audio_level: Option<Entity<ui::MicrophoneLevel>>,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = self.theme;
-
-        let foreground = if selected {
-            gpui::white()
-        } else {
-            Hsla::from(theme.gray_12)
-        };
-        let detail_color = if selected {
-            let mut color = gpui::white();
-            color.a = 0.7;
-            color
-        } else {
-            Hsla::from(theme.gray_10)
-        };
+        let accent = Hsla::from(theme.blue_500);
 
         div()
             .id(id)
+            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
+            .aria_selected(selected)
             .relative()
-            .overflow_hidden()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .px(px(12.))
-            .py(px(10.))
+            .flex_row()
+            .items_center()
+            .gap(px(10.))
+            .px(px(8.))
+            .py(px(6.))
+            .min_h(px(36.))
             .w_full()
-            .rounded(px(8.))
-            .text_size(px(14.))
-            .text_color(foreground)
-            .when(selected, |this| this.bg(theme.blue_500))
-            .when(!selected, |this| {
-                this.hover(|style| style.bg(theme.body_hover_fill(4)))
-            })
-            .when_some(audio_level.filter(|_| selected), |this, level| {
-                this.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right(gpui::relative(level.clamp(0., 1.) as f32))
-                        .rounded(px(8.))
-                        .bg(gpui::hsla(0., 0., 1., 0.25)),
-                )
-            })
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(glass_hover(theme)))
+            .active(move |style| style.bg(glass_press(theme)))
+            .child(
+                svg()
+                    .path(icon)
+                    .size(px(16.))
+                    .flex_shrink_0()
+                    .text_color(theme.gray_11),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.))
-                    .w_full()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(1.))
                     .child(
-                        svg()
-                            .path(icon)
-                            .size(px(16.))
-                            .flex_shrink_0()
-                            .text_color(foreground),
+                        div()
+                            .truncate()
+                            .text_size(px(13.))
+                            .text_color(theme.gray_12)
+                            .child(label),
                     )
-                    .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(selected, |this| {
-                        this.child(
-                            svg()
-                                .path("icons/check.svg")
-                                .size(px(16.))
-                                .flex_shrink_0()
-                                .text_color(foreground),
-                        )
+                    .children(detail.map(|detail| {
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(theme.gray_10)
+                            .child(detail)
+                    }))
+                    .when_some(audio_level.filter(|_| selected), |this, level| {
+                        this.child(level)
                     }),
             )
-            .children(detail.map(|detail| {
-                div()
-                    // `pl-7` = 16px icon + 12px gap.
-                    .pl(px(28.))
-                    .text_size(px(11.))
-                    .text_color(detail_color)
-                    .truncate()
-                    .child(detail)
-            }))
+            .when(selected, |this| {
+                this.child(
+                    svg()
+                        .path("icons/check.svg")
+                        .size(px(14.))
+                        .flex_shrink_0()
+                        .text_color(accent),
+                )
+            })
             .on_click(on_click)
     }
 
@@ -5352,33 +7386,31 @@ impl MainWindow {
         div()
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .justify_between()
             .mt(px(4.))
             .flex_shrink_0()
             .child(
-                // `flex items-center space-x-1` around the logo and its badge.
+                // As tall as the mode pill, so the logo centres on the row of
+                // mode icons rather than on the pill plus its label.
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(4.))
-                    .when(!recording_clip, |this| {
-                        this.child(self.render_logo())
-                            .child(self.render_plan_badge())
-                    })
+                    .h(px(MODE_PILL_HEIGHT))
+                    .when(!recording_clip, |this| this.child(self.render_logo()))
                     .when(recording_clip, |this| {
                         this.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
-                                .child(div().text_size(px(13.)).child("Record a new clip"))
+                                .child(div().text_size(px(13.)).child(tr::main::clip::record_new()))
                                 .child(
                                     div()
                                         .text_size(px(10.))
                                         .text_color(self.theme.gray_11)
-                                        .child("Add to your current project"),
+                                        .child(tr::main::clip::add_to_project()),
                                 ),
                         )
                     }),
@@ -5395,7 +7427,12 @@ impl MainWindow {
                             .text_size(px(9.))
                             .line_height(px(11.))
                             .text_color(self.theme.gray_11)
-                            .child(format!("{} Mode", self.effective_mode(cx).panel_title())),
+                            .child(match self.mode_hover.target() {
+                                Some(mode) if self.mode_caption_follows_hover(cx) => {
+                                    mode.header_title()
+                                }
+                                _ => self.effective_mode(cx).header_title(),
+                            }),
                     ),
             )
     }
@@ -5409,22 +7446,28 @@ impl MainWindow {
 
         let badge = div()
             .id("plan-badge")
+            .when(cfg!(target_os = "windows"), |this| this.occlude())
             .flex()
             .items_center()
             .flex_shrink_0()
-            .ml(px(8.))
-            .px(px(4.))
-            .py(px(2.))
-            .rounded(px(8.))
-            .text_size(px(9.6));
+            .ml(px(4.))
+            .h(px(18.))
+            .px(px(6.))
+            .rounded(px(6.))
+            .text_size(px(10.5))
+            .line_height(px(14.));
 
         match self.plan {
             PlanBadge::Personal => badge
+                .tab_index(0)
+                .when(self.keyboard_nav, ui::keyboard_nav::ring)
+                .role(gpui::Role::Button)
+                .aria_label(tr::main::plan::personal())
                 .border_1()
                 .border_color(theme.body_border(5))
                 .bg(theme.body_fill(3))
                 .text_color(theme.gray_12)
-                .child("Personal")
+                .child(tr::main::plan::personal())
                 .hover(|style| style.bg(theme.body_hover_fill(5)))
                 .on_click(|_, _, cx| {
                     cx.open_url(crate::auth::PRICING_URL);
@@ -5433,7 +7476,7 @@ impl MainWindow {
                 .bg(theme.blue_9)
                 .text_color(gpui::white())
                 .child(if self.plan == PlanBadge::Commercial {
-                    "Commercial"
+                    tr::main::plan::commercial()
                 } else {
                     "Pro"
                 }),
@@ -5446,7 +7489,9 @@ impl MainWindow {
     /// single silhouette, whereas `img()` rasterises through resvg and keeps
     /// the colour. `img()` also renders at `SMOOTH_SVG_SCALE_FACTOR` (2x), so
     /// the 103px-wide source becomes a 206px raster -- more than the 168 device
-    /// pixels an 84px lockup needs on a 2x display.
+    /// pixels an 84px lockup needs on a 2x display. Keep the SVG's declared
+    /// size at 1x: the sprite sampler has no mipmaps, so a 4x source shrinks
+    /// about 5x on screen and its edges alias.
     ///
     /// The app ships two files rather than recolouring one, so this picks the
     /// same way it does.
@@ -5461,12 +7506,46 @@ impl MainWindow {
         .flex_shrink_0()
     }
 
-    fn clear_mode_hover(&mut self) {
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_show_hover(&mut self, button: Mode, cx: &mut Context<Self>) {
+        self.mode_hover = ModeHoverState::default();
+        self.mode_hover.trigger = Some(button);
+        self.mode_hover.visible = Some(button);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn debug_clear_hover(&mut self) {
+        self.clear_mode_hover();
+    }
+
+    /// The caption under the mode pill names whichever mode the pointer is
+    /// on, so the hover card below it never has to cover that name.
+    fn mode_caption_follows_hover(&self, cx: &gpui::App) -> bool {
+        self.panel.is_none()
+            && self.session.read(cx).phase == Phase::Idle
+            && self.session.read(cx).editor_recording_target().is_none()
+    }
+
+    pub(crate) fn clear_mode_hover(&mut self) {
         self.mode_hover_task = None;
         self.mode_hover = ModeHoverState::default();
     }
 
-    fn update_mode_hover(&mut self, mode: Mode, card: bool, hovered: bool, cx: &mut Context<Self>) {
+    fn update_mode_hover(
+        &mut self,
+        mode: Mode,
+        card: bool,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
         let previous = self.mode_hover.target();
         self.mode_hover.update(mode, card, hovered);
         let target = self.mode_hover.target();
@@ -5507,7 +7586,10 @@ impl MainWindow {
         Some(
             gpui::anchored()
                 .anchor(gpui::Anchor::TopRight)
-                .position(gpui::point(bounds.right(), bounds.bottom() + px(12.)))
+                .position(gpui::point(
+                    bounds.right(),
+                    bounds.bottom() + px(MODE_HOVER_CARD_OFFSET),
+                ))
                 .snap_to_window_with_margin(px(12.))
                 .child(
                     div()
@@ -5542,6 +7624,10 @@ impl MainWindow {
             div()
                 .id(SharedString::from(id))
                 .tab_index(0)
+                .when(self.keyboard_nav, ui::keyboard_nav::ring)
+                .role(gpui::Role::Button)
+                .aria_label(mode.panel_title())
+                .aria_selected(selected)
                 .relative()
                 .on_hover(cx.listener(move |this, hovered, _, cx| {
                     this.update_mode_hover(mode, false, *hovered, cx);
@@ -5550,24 +7636,21 @@ impl MainWindow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(px(28.))
+                .w(px(34.))
+                .h(px(28.))
                 .rounded_full()
-                .bg(if selected {
-                    Hsla::from(theme.gray_7)
-                } else {
-                    theme.body_fill(3)
-                })
+                // A segmented control's selected segment, as macOS raises
+                // it: a lifted capsule over the track.
                 .when(selected, |this| {
-                    // `ring-2 ring-blue-500 ring-offset-1 ring-offset-gray-1`.
-                    this.border_2()
-                        .border_color(theme.blue_500)
-                        .shadow(vec![gpui::BoxShadow {
-                            color: theme.ring_offset(),
-                            offset: gpui::point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: px(1.),
-                            inset: false,
-                        }])
+                    this.bg(if theme.is_dark() {
+                        gpui::hsla(0., 0., 1., 0.24)
+                    } else {
+                        gpui::white()
+                    })
+                    .shadow(vec![
+                        shadow(gpui::hsla(0., 0., 0., 0.12), 1., 3., 0., false),
+                        shadow(gpui::hsla(0., 0., 0., 0.06), 0., 0., 0.5, false),
+                    ])
                 })
                 .child(
                     gpui::canvas(move |value, _, _| bounds.set(Some(value)), |_, _, _, _| {})
@@ -5580,7 +7663,9 @@ impl MainWindow {
                         .size(px(mode.icon_size()))
                         .text_color(theme.gray_12),
                 )
-                .hover(|style| style.bg(theme.body_hover_fill(7)))
+                .when(!selected, |this| {
+                    this.hover(move |style| style.bg(glass_tint(theme, 0.05, 0.07)))
+                })
                 .on_click(cx.listener(move |this, _, _window, cx| {
                     if this.session.read(cx).editor_recording_target().is_some() {
                         return;
@@ -5595,12 +7680,10 @@ impl MainWindow {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.))
-            .p(px(6.))
+            .gap(px(2.))
+            .p(px(3.))
             .rounded_full()
-            .border_1()
-            .border_color(theme.body_border(5))
-            .bg(theme.body_fill(3))
+            .bg(glass_tint(theme, 0.06, 0.09))
             .child(button(Mode::Instant, "mode-instant", 0))
             .child(button(Mode::Studio, "mode-studio", 1))
             .child(button(Mode::Screenshot, "mode-screenshot", 2))
@@ -5610,7 +7693,12 @@ impl MainWindow {
                 div()
                     .id("mode-info")
                     .tab_index(0)
-                    .tooltip(move |_, cx| ui::Tooltip::new(&theme, "Recording mode info").view(cx))
+                    .when(self.keyboard_nav, ui::keyboard_nav::ring)
+                    .role(gpui::Role::Button)
+                    .aria_label(tr::main::mode::info_tooltip())
+                    .tooltip(move |_, cx| {
+                        ui::Tooltip::new(&theme, tr::main::mode::info_tooltip()).view(cx)
+                    })
                     .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
                     .absolute()
                     .left(px(-6.))
@@ -5654,7 +7742,7 @@ impl MainWindow {
                     .text_size(px(10.))
                     .line_height(px(14.))
                     .text_color(self.theme.gray_11)
-                    .child("Choose a capture source"),
+                    .child(tr::main::target::heading()),
             )
             .child(
                 div()
@@ -5674,7 +7762,8 @@ impl MainWindow {
                     .items_stretch()
                     .w_full()
                     .child(self.render_target_tile(TargetType::Area, cx))
-                    .child(self.render_target_tile(TargetType::CameraOnly, cx)),
+                    .child(self.render_target_tile(TargetType::CameraOnly, cx))
+                    .child(self.render_target_tile(TargetType::AudioOnly, cx)),
             )
     }
 
@@ -5683,65 +7772,62 @@ impl MainWindow {
     fn render_split_target(&self, target: TargetType, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let selected = self.target == Some(target);
-        let hover_fill = capture_hover_fill(theme, selected, false);
         let dropdown_id = SharedString::from(format!("{}-dropdown", target.label()));
 
         div()
-            .group(target.label())
             .flex()
             .flex_1()
             .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected {
-                Hsla::from(theme.blue_8)
-            } else {
-                theme.body_border(6)
-            })
-            .bg(if selected {
-                theme.tile_selected_bg()
-            } else {
-                theme.body_fill(2)
-            })
+            .rounded(px(10.))
+            .map(|this| glass_button(this, theme, selected))
             .child(self.target_button_inner(target, true, cx))
             .child(
                 div()
                     .id(dropdown_id.clone())
-                    .group(dropdown_id.clone())
+                    .when(self.keyboard_nav, ui::keyboard_nav::stop)
+                    .role(gpui::Role::Button)
+                    .aria_label(match target {
+                        TargetType::Display => "Choose a display",
+                        _ => "Choose a window",
+                    })
                     .flex()
                     .w(px(28.))
-                    .rounded_r(px(7.))
+                    .rounded_r(px(9.))
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .border_l_1()
-                    .border_color(theme.body_border(6))
-                    .bg(if selected {
-                        theme.tile_selected_bg()
-                    } else {
-                        theme.body_fill(2)
-                    })
-                    .text_color(theme.gray_11)
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(10.))
+                            .bottom(px(10.))
+                            .w(px(1.))
+                            .bg(if selected {
+                                Theme::with_alpha(theme.blue_9, 0.25)
+                            } else {
+                                glass_tint(theme, 0.08, 0.1)
+                            }),
+                    )
+                    .relative()
                     .child(
                         svg()
                             .path("icons/chevron-down.svg")
-                            .size(px(16.))
-                            .text_color(theme.gray_11)
-                            .group_hover(dropdown_id, move |style| style.text_color(theme.blue_11)),
+                            .size(px(14.))
+                            .text_color(if selected {
+                                theme.blue_10
+                            } else {
+                                theme.gray_10
+                            }),
                     )
-                    .group_hover(target.label(), move |style| style.bg(hover_fill))
-                    .hover(move |style| {
-                        style
-                            .bg(capture_hover_fill(theme, selected, true))
-                            .text_color(theme.blue_11)
-                    })
-                    .active(move |style| style.bg(theme.tile_selected_hover_bg()))
+                    .hover(move |style| style.bg(capture_hover_fill(theme, selected)))
+                    .active(move |style| style.bg(capture_press_fill(theme, selected)))
                     .tooltip(move |_, cx| {
                         ui::Tooltip::new(
                             &theme,
                             match target {
-                                TargetType::Display => "Choose a display",
-                                TargetType::Window => "Choose a window",
+                                TargetType::Display => tr::main::target::choose_display(),
+                                TargetType::Window => tr::main::target::choose_window(),
                                 _ => unreachable!(),
                             },
                         )
@@ -5754,7 +7840,7 @@ impl MainWindow {
             )
     }
 
-    /// Area and Camera Only are plain tiles with their own border.
+    /// Area, Camera Only and Audio Only are plain tiles with their own border.
     fn render_target_tile(&self, target: TargetType, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let selected = self.target == Some(target);
@@ -5763,18 +7849,8 @@ impl MainWindow {
             .flex()
             .flex_1()
             .overflow_hidden()
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if selected {
-                Hsla::from(theme.blue_8)
-            } else {
-                theme.body_border(6)
-            })
-            .bg(if selected {
-                theme.tile_selected_bg()
-            } else {
-                theme.body_fill(2)
-            })
+            .rounded(px(10.))
+            .map(|this| glass_button(this, theme, selected))
             .child(self.target_button_inner(target, false, cx))
     }
 
@@ -5786,8 +7862,6 @@ impl MainWindow {
     ) -> impl IntoElement {
         let theme = self.theme;
         let selected = self.target == Some(target);
-        let hover_fill = capture_hover_fill(theme, selected, false);
-
         let icon_color = if selected {
             theme.blue_10
         } else {
@@ -5807,16 +7881,17 @@ impl MainWindow {
 
         let base = div()
             .id(SharedString::from(target.label()))
+            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+            .role(gpui::Role::Button)
+            .aria_label(target.label())
+            .aria_selected(selected)
             .flex()
             .flex_1()
             .py(px(8.))
-            .when(split, |this| this.rounded_l(px(7.)))
-            .when(!split, |this| this.rounded(px(7.)))
-            .when(split, |this| {
-                this.group_hover(target.label(), move |style| style.bg(hover_fill))
-            })
-            .when(!split, |this| this.hover(move |style| style.bg(hover_fill)))
-            .active(move |style| style.bg(theme.tile_selected_hover_bg()))
+            .when(split, |this| this.rounded_l(px(9.)))
+            .when(!split, |this| this.rounded(px(9.)))
+            .hover(move |style| style.bg(capture_hover_fill(theme, selected)))
+            .active(move |style| style.bg(capture_press_fill(theme, selected)))
             .on_click(cx.listener(move |this, _, _window, cx| {
                 // `toggleTargetMode`: clicking the armed tile again is a
                 // cancel, which takes the overlays down with it.
@@ -5825,6 +7900,13 @@ impl MainWindow {
                 } else {
                     Some(target)
                 };
+                // The tile picks by hovering: a window chosen from its
+                // dropdown earlier would otherwise stay locked in, and the
+                // highlight would ignore the window under the pointer.
+                if target == TargetType::Window {
+                    this.selected_window = None;
+                }
+                this.end_capture_mode(cx);
                 this.sync_overlays(cx);
                 cx.notify();
             }));
@@ -5842,8 +7924,46 @@ impl MainWindow {
                     .text_size(px(12.))
                     .line_height(px(16.))
                     .text_color(label_color)
-                    .child(target.label()),
+                    .child(target.display_label()),
             )
+    }
+
+    /// The teleprompter sits with the camera and microphone because that is
+    /// when you reach for it: setting up to talk to camera.
+    fn render_teleprompter_link(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let label = tr::main::header::teleprompter();
+        div()
+            .id("teleprompter")
+            .group("teleprompter")
+            .tab_index(0)
+            .when(self.keyboard_nav, ui::keyboard_nav::ring)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(4.))
+            .mr(px(-4.))
+            .px(px(4.))
+            .h(px(18.))
+            .rounded(px(5.))
+            .text_size(px(10.))
+            .line_height(px(14.))
+            .text_color(theme.gray_11)
+            .hover(move |style| style.bg(glass_hover(theme)).text_color(theme.gray_12))
+            .child(
+                svg()
+                    .path("icons/scan-text.svg")
+                    .size(px(11.))
+                    .text_color(theme.gray_11)
+                    .group_hover("teleprompter", |style| style.text_color(theme.gray_12)),
+            )
+            .child(label)
+            .on_click(cx.listener(|_, _, _window, cx| {
+                cx.defer(app_windows::open_teleprompter);
+            }))
     }
 
     /// `BaseControls`: camera, microphone, system audio.
@@ -5855,22 +7975,43 @@ impl MainWindow {
             .w_full()
             .child(
                 div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
                     .px(px(4.))
-                    .text_size(px(10.))
-                    .line_height(px(14.))
-                    .text_color(self.theme.gray_11)
-                    .child("Choose your camera and microphone"),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(self.theme.gray_11)
+                            .child(tr::main::device::heading()),
+                    )
+                    .child(self.render_teleprompter_link(cx)),
             )
             .child(
                 div().flex().flex_col().child(
                     self.render_device_row(
                         "camera-row",
                         "icons/camera.svg",
-                        self.camera
-                            .as_ref()
-                            .map(|camera| camera.label.clone())
-                            .unwrap_or_else(|| "No Camera".into()),
-                        if self.camera.is_some() {
+                        if self.camera_picture_selected(cx) {
+                            tr::main::device::picture::label().into()
+                        } else {
+                            self.camera
+                                .as_ref()
+                                .map(|camera| camera_label(&camera.label))
+                                .unwrap_or_else(|| tr::main::device::no_camera().into())
+                        },
+                        if self.camera_picture_selected(cx) {
+                            PillState::On
+                        } else if self.camera.is_some()
+                            && let Some(pill) = self.access_pill(OSPermission::Camera, cx)
+                        {
+                            pill
+                        } else if self.camera.is_some() {
                             if self.devices.cameras.iter().any(|camera| {
                                 Some(&camera.device_id)
                                     == self.camera.as_ref().map(|selected| &selected.device_id)
@@ -5904,8 +8045,12 @@ impl MainWindow {
                         self.microphone
                             .as_ref()
                             .map(|mic| mic.name.clone())
-                            .unwrap_or_else(|| "No Microphone".into()),
-                        if self.microphone.is_some() {
+                            .unwrap_or_else(|| tr::main::device::no_microphone().into()),
+                        if self.microphone.is_some()
+                            && let Some(pill) = self.access_pill(OSPermission::Microphone, cx)
+                        {
+                            pill
+                        } else if self.microphone.is_some() {
                             if self.devices.microphones.iter().any(|microphone| {
                                 Some(&microphone.name)
                                     == self.microphone.as_ref().map(|selected| &selected.name)
@@ -5937,9 +8082,9 @@ impl MainWindow {
                         "system-audio-row",
                         "icons/screen.svg",
                         if self.system_audio {
-                            "Record System Audio".into()
+                            tr::main::device::system_audio_on().into()
                         } else {
-                            "No System Audio".into()
+                            tr::main::device::system_audio_off().into()
                         },
                         if self.system_audio {
                             PillState::On
@@ -5962,7 +8107,7 @@ impl MainWindow {
 
     /// `DEVICE_ROW_CLASS`: 42px tall, `rounded-lg`, `border-gray-6`, `bg-gray-2`,
     /// `pl-3 pr-1.5 gap-2.5`.
-    fn render_device_row(
+    pub(crate) fn render_device_row(
         &self,
         id: &'static str,
         icon: &'static str,
@@ -5975,6 +8120,9 @@ impl MainWindow {
 
         div()
             .id(SharedString::from(id))
+            .when(self.keyboard_nav, ui::keyboard_nav::stop)
+            .role(gpui::Role::Button)
+            .aria_label(label.clone())
             .relative()
             .flex()
             .flex_row()
@@ -5984,12 +8132,21 @@ impl MainWindow {
             .pr(px(6.))
             .w_full()
             .h(px(DEVICE_ROW_HEIGHT))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme.body_border(6))
-            .bg(theme.body_fill(2))
+            .rounded(px(10.))
+            .map(|this| glass_button(this, theme, false))
             .cursor_default()
             .overflow_hidden()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id}-hover")))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded(px(9.))
+                    .group_hover(id, move |style| style.bg(capture_hover_fill(theme, false)))
+                    .group_active(id, move |style| style.bg(capture_press_fill(theme, false))),
+            )
             .when(menu == Some(DeviceMenu::Microphone), |this| {
                 this.child(
                     self.microphone_level.clone().cached(
@@ -6030,8 +8187,20 @@ impl MainWindow {
                             cx.stop_propagation();
                             return;
                         }
+                        let permission = menu.permission();
+                        let selected = match menu {
+                            DeviceMenu::Camera => this.camera.is_some(),
+                            DeviceMenu::Microphone => this.microphone.is_some(),
+                        };
+                        if selected && !MediaAccess::global(cx).read(cx).allowed(permission) {
+                            cx.stop_propagation();
+                            this.ensure_media_access(permission, cx);
+                            return;
+                        }
                         match menu {
-                            DeviceMenu::Camera if this.camera.is_some() => {
+                            DeviceMenu::Camera
+                                if this.camera.is_some() || this.camera_picture_selected(cx) =>
+                            {
                                 cx.stop_propagation();
                                 this.set_camera_selection(None, cx);
                             }
@@ -6043,13 +8212,7 @@ impl MainWindow {
                         }
                     })),
             )
-            // `hover:border-gray-8` is not one of the classes theme.css remaps, so
-            // the border keeps its Radix step under the material.
-            .hover(|style| {
-                style
-                    .bg(theme.body_hover_fill(4))
-                    .border_color(theme.gray_8)
-            })
+            .group(id)
     }
 }
 
@@ -6069,6 +8232,7 @@ pub fn auto_overlay_kind() -> Option<TargetType> {
         "window" => Some(TargetType::Window),
         "area" => Some(TargetType::Area),
         "camera" => Some(TargetType::CameraOnly),
+        "audio" => Some(TargetType::AudioOnly),
         _ => None,
     }
 }
@@ -6093,22 +8257,39 @@ fn auto_area_rect() -> Option<crate::target_overlay::AreaRect> {
 /// `InfoPill` + `TargetSelectInfoPill`: 24px tall, min 40px wide, `px-2.5`,
 /// `rounded-full`, 11px medium text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PillState {
+pub(crate) enum PillState {
     On,
     Off,
     Disconnected,
+    /// The device is picked but macOS has not given Cap access: the pill is
+    /// the button that asks (or opens System Settings).
+    Access(&'static str),
+    Label(&'static str),
+    /// A call to action in the accent colour, such as Record.
+    Accent(&'static str),
 }
 
 impl PillState {
-    fn render(self, theme: Theme) -> impl IntoElement {
+    pub(crate) fn render(self, theme: Theme) -> impl IntoElement {
         let (bg, fg, text) = match self {
-            Self::On => (Hsla::from(theme.blue_9), gpui::white(), "On"),
-            Self::Off => (theme.body_fill(5), Hsla::from(theme.gray_11), "Off"),
+            Self::On => (
+                Hsla::from(theme.blue_9),
+                gpui::white(),
+                tr::main::device::pill::on(),
+            ),
+            Self::Off => (
+                theme.body_fill(5),
+                Hsla::from(theme.gray_11),
+                tr::main::device::pill::off(),
+            ),
             Self::Disconnected => (
                 theme.body_fill(5),
                 Hsla::from(theme.gray_11),
-                "Not connected",
+                tr::main::device::pill::not_connected(),
             ),
+            Self::Access(label) => (Hsla::from(theme.amber_3), Hsla::from(theme.amber_11), label),
+            Self::Label(label) => (theme.body_fill(5), Hsla::from(theme.gray_11), label),
+            Self::Accent(label) => (Hsla::from(theme.blue_9), gpui::white(), label),
         };
 
         div()
@@ -6128,18 +8309,38 @@ impl PillState {
     }
 }
 
+/// The recovery toast's `3 segments · ~2m 5s` line, one message per shape so
+/// each language can order and pluralize it.
+fn recovery_segments_label(count: usize, duration: u64) -> String {
+    let duration = if duration == 0 {
+        return tr::main::recovery::segments(count);
+    } else if duration < 60 {
+        tr::main::recovery::duration_seconds(duration)
+    } else if duration.is_multiple_of(60) {
+        tr::main::recovery::duration_minutes(duration / 60)
+    } else {
+        tr::main::recovery::duration_minutes_seconds(duration / 60, duration % 60)
+    };
+    tr::main::recovery::segments_with_duration(count, duration)
+}
+
+const ERROR_TEXT_MAX_HEIGHT: f32 = 132.;
+
 fn recording_error_text(error: String) -> impl IntoElement + Styled {
     div()
         .id("recording-error-text")
         .w_full()
         .min_w_0()
         .min_h_0()
-        .max_h(px(48.))
+        .max_h(px(ERROR_TEXT_MAX_HEIGHT))
         .text_size(px(12.))
         .line_height(px(16.))
         .whitespace_normal()
         .overflow_scroll()
-        .child(error)
+        .child(gpui::Text::new(
+            "recording-error-message".into(),
+            error.into(),
+        ))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -6194,6 +8395,12 @@ mod remembered_device_tests {
         let restored = remembered_camera(&missing, &cameras);
         assert_eq!(restored.device_id, "remembered");
         assert_ne!(restored, cameras[0]);
+        assert_eq!(restored.label, "");
+        assert_eq!(
+            camera_label(&restored.label),
+            tr::main::device::fallback_camera()
+        );
+        assert_eq!(camera_label(&cameras[0].label), cameras[0].label);
 
         let microphones = [MicrophoneOption {
             name: "Unrequested microphone".into(),
@@ -6327,6 +8534,49 @@ mod device_format_tests {
 mod recording_start_permit_tests {
     use super::*;
 
+    fn link_permit() -> RecordingStartPermit {
+        RecordingStartPermit::prepare(Phase::Idle, false, false).unwrap()
+    }
+
+    #[test]
+    fn link_start_waits_only_for_first_enumeration() {
+        assert_eq!(link_start_devices(false, false), LinkStartDevices::Ready);
+        assert_eq!(link_start_devices(true, false), LinkStartDevices::Wait);
+        assert_eq!(link_start_devices(true, true), LinkStartDevices::NotReady);
+        assert_eq!(link_start_devices(false, true), LinkStartDevices::NotReady);
+    }
+
+    #[test]
+    fn queued_link_start_resumes_once_with_its_permit() {
+        let permit = link_permit();
+        let mut slot = LinkStartSlot::default();
+        slot.queue(7, permit.clone(), Task::ready(()));
+        let (config, resumed) = slot.take().unwrap();
+        assert_eq!(config, 7);
+        assert!(resumed.same(&permit));
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn cancelled_link_start_is_not_resumed_when_devices_arrive() {
+        let mut slot = LinkStartSlot::default();
+        slot.queue(7, link_permit(), Task::ready(()));
+        slot.clear();
+        assert!(slot.take().is_none());
+    }
+
+    #[test]
+    fn expired_link_start_is_not_resumed_and_others_are_kept() {
+        let permit = link_permit();
+        let other = link_permit();
+        let mut slot = LinkStartSlot::default();
+        slot.queue(7, permit.clone(), Task::ready(()));
+        assert!(!slot.expire(&other));
+        assert!(slot.expire(&permit));
+        assert!(!slot.expire(&permit));
+        assert!(slot.take().is_none());
+    }
+
     #[test]
     fn start_dispatch_rejects_owned_inputs_before_any_side_effect() {
         for phase in [
@@ -6433,9 +8683,62 @@ mod recording_start_permit_tests {
     #[test]
     fn editor_recording_mode_does_not_change_the_normal_preference() {
         for preferred in [Mode::Instant, Mode::Studio, Mode::Screenshot] {
-            assert_eq!(effective_recording_mode(preferred, true), Mode::Studio);
-            assert_eq!(effective_recording_mode(preferred, false), preferred);
+            assert_eq!(
+                effective_recording_mode(preferred, None, true),
+                Mode::Studio
+            );
+            assert_eq!(effective_recording_mode(preferred, None, false), preferred);
         }
+    }
+
+    #[test]
+    fn a_capture_command_mode_wins_without_changing_the_preference() {
+        let modes = [Mode::Instant, Mode::Studio, Mode::Screenshot];
+        for preferred in modes {
+            for capture in modes {
+                assert_eq!(
+                    effective_recording_mode(preferred, Some(capture), false),
+                    capture
+                );
+                assert_eq!(
+                    effective_recording_mode(preferred, Some(capture), true),
+                    Mode::Studio
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn record_commands_record_whatever_the_saved_mode() {
+        assert_eq!(Mode::Studio.for_recording(), Mode::Studio);
+        assert_eq!(Mode::Instant.for_recording(), Mode::Instant);
+        assert_eq!(Mode::Screenshot.for_recording(), Mode::Studio);
+    }
+
+    #[test]
+    fn the_library_opens_on_the_tab_last_used() {
+        let saved = |tab: Option<&str>| crate::store::PersistedState {
+            library_tab: tab.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            LibraryKind::remembered(&saved(None)),
+            LibraryKind::Recordings
+        );
+        for kind in LibraryKind::ALL {
+            let state = saved(Some(kind.id()));
+            let json = serde_json::to_string(&state).unwrap();
+            let read: crate::store::PersistedState = serde_json::from_str(&json).unwrap();
+            assert_eq!(LibraryKind::remembered(&read), kind);
+        }
+        assert_eq!(
+            LibraryKind::remembered(&saved(Some("albums"))),
+            LibraryKind::Recordings
+        );
+        // A state file written before the tab was remembered (0.6.x).
+        let old: crate::store::PersistedState =
+            serde_json::from_str(r#"{"camera_window":null,"editor_window":null}"#).unwrap();
+        assert_eq!(LibraryKind::remembered(&old), LibraryKind::Recordings);
     }
 }
 
@@ -6515,7 +8818,10 @@ mod recording_error_panel_tests {
     fn long_error_keeps_bounded_scrollable_text() {
         let mut element = recording_error_text("Requested microphone unavailable. ".repeat(200));
         let style = element.style();
-        assert_eq!(style.max_size.height, Some(px(48.).into()));
+        assert_eq!(
+            style.max_size.height,
+            Some(px(ERROR_TEXT_MAX_HEIGHT).into())
+        );
         assert_eq!(style.min_size.height, Some(px(0.).into()));
         assert_eq!(style.overflow.x, Some(gpui::Overflow::Scroll));
         assert_eq!(style.overflow.y, Some(gpui::Overflow::Scroll));
@@ -6525,7 +8831,10 @@ mod recording_error_panel_tests {
     fn unbroken_error_keeps_both_scroll_axes() {
         let mut element = recording_error_text("x".repeat(8192));
         let style = element.style();
-        assert_eq!(style.max_size.height, Some(px(48.).into()));
+        assert_eq!(
+            style.max_size.height,
+            Some(px(ERROR_TEXT_MAX_HEIGHT).into())
+        );
         assert_eq!(style.overflow.x, Some(gpui::Overflow::Scroll));
         assert_eq!(style.overflow.y, Some(gpui::Overflow::Scroll));
     }
@@ -6566,5 +8875,88 @@ mod recording_error_panel_tests {
             ));
             assert_eq!(current.as_deref(), Some("Capture cleanup is unconfirmed"));
         }
+    }
+}
+
+#[cfg(test)]
+mod recovery_label_tests {
+    use super::recovery_segments_label;
+
+    fn replaced(segment_count: usize, duration: u64) -> String {
+        let duration_label = if duration == 0 {
+            String::new()
+        } else if duration < 60 {
+            format!(" · ~{duration}s")
+        } else if duration.is_multiple_of(60) {
+            format!(" · ~{}m", duration / 60)
+        } else {
+            format!(" · ~{}m {}s", duration / 60, duration % 60)
+        };
+        format!(
+            "{} segment{}{}",
+            segment_count,
+            if segment_count == 1 { "" } else { "s" },
+            duration_label
+        )
+    }
+
+    #[test]
+    fn english_matches_the_assembled_label() {
+        for count in [0, 1, 2, 7] {
+            for duration in [0, 1, 45, 59, 60, 61, 125, 180, 3_599, 3_600] {
+                assert_eq!(
+                    recovery_segments_label(count, duration),
+                    replaced(count, duration),
+                    "{count} segments, {duration}s"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod library_notes_tests {
+    use super::{LibraryKind, newest_notes};
+    use cap_meetings::library::{DocKind, DocMeta};
+    use chrono::{Duration, TimeZone, Utc};
+
+    fn doc(id: &str, minutes: i64, trashed: bool) -> DocMeta {
+        let at = Utc.with_ymd_and_hms(2026, 11, 13, 9, 0, 0).unwrap() + Duration::minutes(minutes);
+        let mut meta = DocMeta::new(id.to_string(), DocKind::Meeting, at);
+        meta.title = id.to_uppercase();
+        if trashed {
+            meta.trashed_at = Some(at);
+        }
+        meta
+    }
+
+    #[test]
+    fn notes_are_newest_first_without_trash_and_capped() {
+        let docs = vec![
+            doc("a", 0, false),
+            doc("c", 20, false),
+            doc("gone", 30, true),
+            doc("b", 10, false),
+        ];
+        let ids: Vec<_> = newest_notes(docs.clone(), 10)
+            .into_iter()
+            .map(|note| note.id)
+            .collect();
+        assert_eq!(ids, ["c", "b", "a"]);
+        assert_eq!(newest_notes(docs, 2).len(), 2);
+    }
+
+    #[test]
+    fn library_has_three_tabs_and_notes_open_the_notes_window() {
+        assert_eq!(
+            LibraryKind::ALL,
+            [
+                LibraryKind::Recordings,
+                LibraryKind::Screenshots,
+                LibraryKind::Notes
+            ]
+        );
+        assert!(LibraryKind::Notes.settings_page().is_none());
+        assert!(LibraryKind::Recordings.settings_page().is_some());
     }
 }

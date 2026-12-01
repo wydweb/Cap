@@ -1,19 +1,17 @@
 "use client";
 
 import { Button } from "@cap/ui";
-import {
-	faCheck,
-	faExclamation,
-	faInfo,
-	faMinus,
-	faPlus,
-	faTimes,
-} from "@fortawesome/free-solid-svg-icons";
-import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { faCheck } from "@fortawesome/free-solid-svg-icons/faCheck";
+import { faExclamation } from "@fortawesome/free-solid-svg-icons/faExclamation";
+import { faInfo } from "@fortawesome/free-solid-svg-icons/faInfo";
+import { faMinus } from "@fortawesome/free-solid-svg-icons/faMinus";
+import { faPlus } from "@fortawesome/free-solid-svg-icons/faPlus";
+import { faTimes } from "@fortawesome/free-solid-svg-icons/faTimes";
 import clsx from "clsx";
 import { AnimatePresence, motion } from "motion/react";
 import Image from "next/image";
 import { useState } from "react";
+import { FontAwesomeIcon } from "@/components/FontAwesomeIcon";
 import { renderRichText } from "@/components/RichText";
 import { ComparisonSlider } from "@/components/seo/ComparisonSlider";
 import type { ComparisonCell, SeoPageContent } from "@/components/seo/types";
@@ -245,7 +243,7 @@ export const SeoPageTemplate = ({
 					</div>
 				</div>
 
-				{showVideo && (
+				{showVideo && (content.video.iframe?.src || content.video.url) && (
 					<div>
 						<div className="text-center max-w-[800px] mx-auto mb-10">
 							<h2 className="inline-block relative mb-2 text-3xl font-medium text-gray-800 md:text-4xl">
@@ -270,6 +268,7 @@ export const SeoPageTemplate = ({
 										src={content.video.iframe.src}
 										title={content.video.iframe.title || "Cap Demo"}
 										frameBorder="0"
+										allow="fullscreen; picture-in-picture"
 										allowFullScreen
 										style={{
 											position: "absolute",

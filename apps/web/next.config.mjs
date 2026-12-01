@@ -3,6 +3,7 @@ import("dotenv").then(({ config }) => config({ path: "../../.env" }));
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { withSentryConfig } from "@sentry/nextjs/config";
 import ffmpegStaticPath from "ffmpeg-static";
 import workflowNext from "workflow/next";
 
@@ -30,10 +31,18 @@ const nextConfig = {
 	outputFileTracingIncludes: {
 		"/.well-known/workflow/v1/step": ffmpegTracingIncludes,
 		"/api/tools/loom-download": ffmpegTracingIncludes,
-		"/api/og": ["./lib/og/fonts/*.ttf"],
-		"/api/video/og": ["./lib/og/fonts/*.ttf", ...ffmpegTracingIncludes],
+		"/api/og": ["./lib/og/fonts/*.ttf", "./lib/og/assets/*.jpg"],
+		"/api/video/og": [
+			"./lib/og/fonts/*.ttf",
+			"./lib/og/assets/*.jpg",
+			...ffmpegTracingIncludes,
+		],
 		"/dashboard/settings/organization/billing": ["./lib/baa/*.pdf"],
 		"/api/settings/billing/baa/download": ["./lib/baa/*.pdf"],
+		"/docs-markdown/**": ["./content/docs/**/*.mdx"],
+		"/api/developer/mcp": ["./content/docs/api/*.mdx"],
+		"/infra/llms.txt": ["./content/docs/api/*.mdx"],
+		"/infra/llms-full.txt": ["./content/docs/api/*.mdx"],
 	},
 	transpilePackages: [
 		"@cap/ui",
@@ -41,6 +50,7 @@ const nextConfig = {
 		"@cap/web-api-contract",
 		"@cap/web-domain",
 		"@cap/env",
+		"@cap/infra-mcp",
 		"@cap/database",
 		"@cap/recorder-core",
 		"next-mdx-remote",
@@ -73,12 +83,6 @@ const nextConfig = {
 		remotePatterns: [
 			{
 				protocol: "https",
-				hostname: "**",
-				port: "",
-				pathname: "**",
-			},
-			{
-				protocol: "https",
 				hostname: "l.cap.so",
 				port: "",
 				pathname: "**",
@@ -90,6 +94,23 @@ const nextConfig = {
 				pathname: "**",
 			},
 		].filter(Boolean),
+	},
+	async headers() {
+		return [
+			{
+				source: "/(.*)",
+				headers: [
+					{ key: "X-Content-Type-Options", value: "nosniff" },
+					{ key: "X-DNS-Prefetch-Control", value: "off" },
+				],
+			},
+			{
+				source: "/((?!api/auth/).*)",
+				headers: [
+					{ key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+				],
+			},
+		];
 	},
 	async rewrites() {
 		return [
@@ -132,6 +153,11 @@ const nextConfig = {
 				permanent: true,
 			},
 			{
+				source: "/obs-alternative",
+				destination: "/",
+				permanent: true,
+			},
+			{
 				source: "/updates",
 				destination: "/blog",
 				permanent: true,
@@ -142,17 +168,38 @@ const nextConfig = {
 				permanent: true,
 			},
 			{
-				source: "/docs/s3-config",
-				destination: "/docs",
-				permanent: true,
+				source: "/docs/api",
+				destination: "/docs/api/get-started",
+				permanent: false,
+			},
+			{
+				source: "/docs/api.md",
+				destination: "/docs/api/get-started.md",
+				permanent: false,
 			},
 		];
 	},
 	env: {
 		appVersion: version,
 	},
+	compiler: {
+		// Sentry is used for errors only (every tracesSampleRate is 0). These
+		// are the SDK's build flags for that: with them the bundler can drop
+		// the tracing and debug-logging code instead of shipping it unused.
+		define: {
+			__SENTRY_DEBUG__: false,
+			__SENTRY_TRACING__: false,
+		},
+	},
 	output:
 		process.env.NEXT_PUBLIC_DOCKER_BUILD === "true" ? "standalone" : undefined,
 };
 
-export default withWorkflow(nextConfig);
+export default withSentryConfig(withWorkflow(nextConfig), {
+	org: "cap-s2",
+	project: "cap-web",
+	authToken: process.env.SENTRY_AUTH_TOKEN,
+	telemetry: false,
+	silent: !process.env.CI,
+	sourcemaps: { disable: !process.env.SENTRY_AUTH_TOKEN },
+});

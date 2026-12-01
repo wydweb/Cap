@@ -2,17 +2,25 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     fmt,
+    io::Write,
     ops::{Add, Div, Mul, Sub, SubAssign},
     path::Path,
-    sync::LazyLock,
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
 
 use cap_cursor_info::CursorFamily;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use specta::Type;
 
-use crate::DisplayNotch;
+use crate::{AudioVisualsConfiguration, DisplayNotch};
+
+#[cfg(test)]
+mod clip_transition_tests;
+mod markers;
+#[cfg(test)]
+mod style_resolution_tests;
+
+pub use markers::{PlacedMarker, TimelineMarker};
 
 #[derive(Type, Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
@@ -208,6 +216,26 @@ pub enum CornerStyle {
     Rounded,
 }
 
+/// How `BackgroundConfiguration::padding` turns into margins in auto aspect.
+///
+/// `Proportional` grows each side by the same fraction of its own length, so a
+/// 16:9 screen gets wider side margins than top and bottom ones. `Even` puts
+/// the same margin on every side, a fraction of the shorter side. Projects
+/// saved without the field keep `Proportional`.
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PaddingMode {
+    #[default]
+    Proportional,
+    Even,
+}
+
+impl PaddingMode {
+    pub fn is_proportional(&self) -> bool {
+        *self == Self::Proportional
+    }
+}
+
 #[derive(Type, Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Crop {
@@ -351,6 +379,11 @@ pub struct BackgroundConfiguration {
     pub source: BackgroundSource,
     pub blur: f64,
     pub padding: f64,
+    /// Absent in every project saved before the setting existed, which keeps
+    /// their framing. Skipped when proportional so those files round-trip
+    /// unchanged.
+    #[serde(skip_serializing_if = "PaddingMode::is_proportional")]
+    pub padding_mode: PaddingMode,
     pub rounding: f64,
     pub rounding_type: CornerStyle,
     pub inset: u32,
@@ -388,6 +421,7 @@ impl Default for BackgroundConfiguration {
             source: BackgroundSource::default(),
             blur: 0.0,
             padding: 0.0,
+            padding_mode: PaddingMode::default(),
             rounding: 0.0,
             rounding_type: CornerStyle::default(),
             inset: 0,
@@ -672,6 +706,220 @@ impl Default for AudioConfiguration {
     }
 }
 
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceEqPreset {
+    #[default]
+    Natural,
+    Clear,
+    Warm,
+    Bright,
+    Broadcast,
+    Custom,
+}
+
+impl VoiceEqPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Natural,
+        Self::Clear,
+        Self::Warm,
+        Self::Bright,
+        Self::Broadcast,
+    ];
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum VoiceDeclick {
+    #[default]
+    Off,
+    Light,
+    Strong,
+}
+
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceEqBand {
+    pub hz: f32,
+    pub gain_db: f32,
+    #[serde(default = "VoiceEqBand::default_q")]
+    pub q: f32,
+}
+
+impl VoiceEqBand {
+    const fn new(hz: f32, gain_db: f32, q: f32) -> Self {
+        Self { hz, gain_db, q }
+    }
+
+    fn default_q() -> f32 {
+        1.0
+    }
+
+    fn sanitized(self, kind: VoiceEqBandKind, fallback: Self) -> Self {
+        Self {
+            hz: clamp_finite(self.hz, kind.hz_range(), fallback.hz),
+            gain_db: clamp_finite(self.gain_db, VoiceEq::GAIN_RANGE, fallback.gain_db),
+            q: clamp_finite(self.q, VoiceEq::Q_RANGE, fallback.q),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VoiceEqBandKind {
+    Low,
+    LowMid,
+    HighMid,
+    High,
+}
+
+impl VoiceEqBandKind {
+    pub const ALL: [Self; 4] = [Self::Low, Self::LowMid, Self::HighMid, Self::High];
+
+    pub fn hz_range(self) -> (f32, f32) {
+        match self {
+            Self::Low => (40.0, 600.0),
+            Self::LowMid => (100.0, 2_000.0),
+            Self::HighMid => (600.0, 10_000.0),
+            Self::High => (2_000.0, 16_000.0),
+        }
+    }
+
+    pub fn is_shelf(self) -> bool {
+        matches!(self, Self::Low | Self::High)
+    }
+}
+
+/// `enabled` bypasses the EQ without losing it; de-click runs on its own
+/// switch.
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct VoiceEq {
+    pub enabled: bool,
+    pub preset: VoiceEqPreset,
+    pub high_pass: bool,
+    pub high_pass_hz: f32,
+    pub low: VoiceEqBand,
+    pub low_mid: VoiceEqBand,
+    pub high_mid: VoiceEqBand,
+    pub high: VoiceEqBand,
+    pub declick: VoiceDeclick,
+}
+
+impl Default for VoiceEq {
+    fn default() -> Self {
+        Self::from_preset(VoiceEqPreset::Natural)
+    }
+}
+
+impl VoiceEq {
+    pub const GAIN_RANGE: (f32, f32) = (-12.0, 12.0);
+    pub const Q_RANGE: (f32, f32) = (0.3, 4.0);
+    pub const HIGH_PASS_RANGE: (f32, f32) = (20.0, 300.0);
+
+    pub fn from_preset(preset: VoiceEqPreset) -> Self {
+        let (high_pass_hz, low, low_mid, high_mid, high) = match preset {
+            VoiceEqPreset::Natural | VoiceEqPreset::Custom => (
+                80.0,
+                VoiceEqBand::new(150.0, 0.0, 0.7),
+                VoiceEqBand::new(300.0, -2.0, 1.0),
+                VoiceEqBand::new(3_500.0, 1.5, 0.8),
+                VoiceEqBand::new(10_000.0, 0.0, 0.7),
+            ),
+            VoiceEqPreset::Clear => (
+                90.0,
+                VoiceEqBand::new(150.0, -1.5, 0.7),
+                VoiceEqBand::new(320.0, -3.0, 1.2),
+                VoiceEqBand::new(3_500.0, 3.5, 0.9),
+                VoiceEqBand::new(10_000.0, 2.0, 0.7),
+            ),
+            VoiceEqPreset::Warm => (
+                70.0,
+                VoiceEqBand::new(160.0, 3.0, 0.7),
+                VoiceEqBand::new(400.0, -1.0, 1.0),
+                VoiceEqBand::new(3_000.0, 1.0, 0.8),
+                VoiceEqBand::new(9_000.0, -2.0, 0.7),
+            ),
+            VoiceEqPreset::Bright => (
+                100.0,
+                VoiceEqBand::new(180.0, -2.0, 0.7),
+                VoiceEqBand::new(350.0, -2.0, 1.0),
+                VoiceEqBand::new(4_500.0, 3.0, 0.8),
+                VoiceEqBand::new(10_000.0, 4.5, 0.7),
+            ),
+            VoiceEqPreset::Broadcast => (
+                80.0,
+                VoiceEqBand::new(110.0, 3.5, 0.7),
+                VoiceEqBand::new(380.0, -3.5, 1.4),
+                VoiceEqBand::new(2_800.0, 3.0, 1.0),
+                VoiceEqBand::new(9_000.0, 2.5, 0.7),
+            ),
+        };
+        Self {
+            enabled: true,
+            preset,
+            high_pass: true,
+            high_pass_hz,
+            low,
+            low_mid,
+            high_mid,
+            high,
+            declick: VoiceDeclick::Off,
+        }
+    }
+
+    pub fn with_preset(self, preset: VoiceEqPreset) -> Self {
+        Self {
+            enabled: self.enabled,
+            declick: self.declick,
+            ..Self::from_preset(preset)
+        }
+    }
+
+    pub fn band(&self, kind: VoiceEqBandKind) -> VoiceEqBand {
+        match kind {
+            VoiceEqBandKind::Low => self.low,
+            VoiceEqBandKind::LowMid => self.low_mid,
+            VoiceEqBandKind::HighMid => self.high_mid,
+            VoiceEqBandKind::High => self.high,
+        }
+    }
+
+    pub fn band_mut(&mut self, kind: VoiceEqBandKind) -> &mut VoiceEqBand {
+        match kind {
+            VoiceEqBandKind::Low => &mut self.low,
+            VoiceEqBandKind::LowMid => &mut self.low_mid,
+            VoiceEqBandKind::HighMid => &mut self.high_mid,
+            VoiceEqBandKind::High => &mut self.high,
+        }
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let fallback = Self::from_preset(self.preset);
+        let mut clean = *self;
+        clean.high_pass_hz = clamp_finite(
+            self.high_pass_hz,
+            Self::HIGH_PASS_RANGE,
+            fallback.high_pass_hz,
+        );
+        for kind in VoiceEqBandKind::ALL {
+            *clean.band_mut(kind) = self.band(kind).sanitized(kind, fallback.band(kind));
+        }
+        clean
+    }
+
+    pub fn shapes_tone(&self) -> bool {
+        self.enabled
+            && (self.high_pass
+                || VoiceEqBandKind::ALL
+                    .iter()
+                    .any(|kind| self.sanitized().band(*kind).gain_db.abs() >= 0.01))
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.shapes_tone() || self.declick != VoiceDeclick::Off
+    }
+}
+
 #[derive(Type, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum CursorType {
@@ -789,12 +1037,16 @@ impl Default for ClickSpringConfig {
     }
 }
 
-#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug)]
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenMovementSpring {
     pub stiffness: f32,
     pub damping: f32,
     pub mass: f32,
+    /// Starts each zoom-in this far ahead of its segment so the zoom has
+    /// landed when the segment begins. Off unless chosen.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub start_zooms_early: bool,
 }
 
 impl Default for ScreenMovementSpring {
@@ -803,8 +1055,59 @@ impl Default for ScreenMovementSpring {
             stiffness: 200.0,
             damping: 40.0,
             mass: 2.25,
+            start_zooms_early: false,
         }
     }
+}
+
+/// Export and paused-preview enhancement of the screen recording: debanding
+/// and an edge-aware upscale of magnified content.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenEnhancement {
+    pub enabled: bool,
+    pub strength: f32,
+}
+
+impl ScreenEnhancement {
+    pub const DEFAULT_STRENGTH: f32 = 0.5;
+
+    pub const fn on() -> Self {
+        Self {
+            enabled: true,
+            strength: Self::DEFAULT_STRENGTH,
+        }
+    }
+
+    pub fn effective_strength(&self) -> f32 {
+        if self.enabled && self.strength.is_finite() {
+            self.strength.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+impl Default for ScreenEnhancement {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            strength: Self::DEFAULT_STRENGTH,
+        }
+    }
+}
+
+impl ScreenMovementSpring {
+    /// How far ahead of its segment an early zoom starts moving.
+    pub const EARLY_START_SECS: f64 = 0.35;
+
+    /// New projects' zoom motion: reaches 90% of a zoom in 317 ms with no
+    /// overshoot and settles within 1% by 500 ms.
+    pub const NEW_PROJECT: Self = Self {
+        stiffness: 205.0,
+        damping: 33.3,
+        mass: 1.5,
+        start_zooms_early: false,
+    };
 }
 
 impl CursorAnimationStyle {
@@ -860,6 +1163,17 @@ pub struct CursorConfiguration {
     pub stop_movement_in_last_seconds: Option<f32>,
     #[serde(default)]
     pub ripple: CursorRippleConfig,
+    /// The cursor meets the recorded pointer at presses, releases, drags and
+    /// shape changes. New projects turn it on; configs saved without the field
+    /// keep the plain spring they were made with.
+    #[serde(default)]
+    pub interaction_anchors: bool,
+    /// Also meet the pointer where the UI under it visibly reacts, found by
+    /// analysing the screen video in the background while the editor is open
+    /// and idle. New projects turn it on; configs saved without the field
+    /// keep it off.
+    #[serde(default)]
+    pub hover_anchors: bool,
 }
 
 impl Default for CursorConfiguration {
@@ -885,6 +1199,8 @@ impl Default for CursorConfiguration {
             click_spring: None,
             stop_movement_in_last_seconds: None,
             ripple: CursorRippleConfig::default(),
+            interaction_anchors: true,
+            hover_anchors: true,
         };
 
         if let Some(preset) = animation_style.preset() {
@@ -929,6 +1245,7 @@ pub struct HotkeysConfiguration {
 pub struct TimelineSegment {
     #[serde(default, rename = "recordingSegment")]
     pub recording_clip: u32,
+    #[serde(deserialize_with = "deserialize_timescale")]
     pub timescale: f64,
     pub start: f64,
     pub end: f64,
@@ -940,6 +1257,8 @@ pub struct TimelineSegment {
     pub volume: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hide_cursor: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_eq: Option<VoiceEq>,
 }
 
 #[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -951,9 +1270,53 @@ pub enum ClipSpeedAudioMode {
     MatchSpeed,
 }
 
+// Real clips end at or within rounding of their recording's end. One that
+// runs on far past it (a damaged project) would make export render billions
+// of frames and the editor precompute zoom for all of them.
+const MAX_CLIP_OVERRUN_SECS: f64 = 60.0;
+
+/// Pulls back the end of any timeline clip that runs more than a minute past
+/// its recording segment (`recording_durations[i]`, in seconds).
+pub fn clamp_timeline_to_sources(project: &mut ProjectConfiguration, recording_durations: &[f64]) {
+    let Some(timeline) = project.timeline.as_mut() else {
+        return;
+    };
+    for segment in &mut timeline.segments {
+        let Some(&duration) = recording_durations.get(segment.recording_clip as usize) else {
+            continue;
+        };
+        if duration.is_finite() && duration > 0.0 && segment.end > duration + MAX_CLIP_OVERRUN_SECS
+        {
+            segment.end = duration.max(segment.start);
+        }
+    }
+}
+
+// Clip speeds are 0.25x to 8x in the editor. A damaged project's zero,
+// non-finite or vanishingly small speed stretches the clip toward infinite
+// duration and hangs playback and export, so it reads as normal speed.
+const MIN_TIMESCALE: f64 = 0.01;
+
+fn deserialize_timescale<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    let timescale = f64::deserialize(deserializer)?;
+    Ok(if timescale.is_finite() && timescale >= MIN_TIMESCALE {
+        timescale
+    } else {
+        1.0
+    })
+}
+
 impl TimelineSegment {
     pub fn hides_cursor(&self) -> bool {
         self.hide_cursor.unwrap_or(false)
+    }
+
+    pub fn active_voice_eq(&self) -> Option<VoiceEq> {
+        self.voice_eq
+            .filter(VoiceEq::is_active)
+            .map(|voice_eq| voice_eq.sanitized())
     }
 
     pub fn volume(&self) -> f64 {
@@ -988,7 +1351,7 @@ pub enum GlideDirection {
     Down,
 }
 
-#[derive(Type, Serialize, Deserialize, Clone, Debug)]
+#[derive(Type, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ZoomSegment {
     pub start: f64,
@@ -1015,7 +1378,7 @@ impl ZoomSegment {
     }
 }
 
-#[derive(Type, Serialize, Deserialize, Clone, Debug)]
+#[derive(Type, Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub enum ZoomMode {
     Auto,
@@ -1757,21 +2120,139 @@ pub const MIN_CLIP_TRANSITION_DURATION: f64 = 0.05;
 /// (and to fade back in before leaving the hidden run).
 pub const CLIP_CURSOR_FADE_SECS: f64 = 0.3;
 
-#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "kebab-case")]
 pub enum ClipTransitionType {
     #[default]
     CrossFade,
     FadeThroughBlack,
+    FadeThroughWhite,
+    PushLeft,
+    PushRight,
+    PushUp,
+    PushDown,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    Zoom,
 }
 
-#[derive(Type, Serialize, Deserialize, Clone, Copy, Debug)]
-#[serde(rename_all = "camelCase")]
+impl ClipTransitionType {
+    pub const ALL: [Self; 12] = [
+        Self::CrossFade,
+        Self::FadeThroughBlack,
+        Self::FadeThroughWhite,
+        Self::PushLeft,
+        Self::PushRight,
+        Self::PushUp,
+        Self::PushDown,
+        Self::WipeLeft,
+        Self::WipeRight,
+        Self::WipeUp,
+        Self::WipeDown,
+        Self::Zoom,
+    ];
+
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::CrossFade => "cross-fade",
+            Self::FadeThroughBlack => "fade-through-black",
+            Self::FadeThroughWhite => "fade-through-white",
+            Self::PushLeft => "push-left",
+            Self::PushRight => "push-right",
+            Self::PushUp => "push-up",
+            Self::PushDown => "push-down",
+            Self::WipeLeft => "wipe-left",
+            Self::WipeRight => "wipe-right",
+            Self::WipeUp => "wipe-up",
+            Self::WipeDown => "wipe-down",
+            Self::Zoom => "zoom",
+        }
+    }
+
+    pub fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.wire_name() == name)
+    }
+
+    /// The kind written to the `type` field, which 0.6.2 and earlier read
+    /// and reject anything but these two. A dip keeps dipping there so its
+    /// audio matches; every other kind plays as a crossfade.
+    pub fn legacy_fallback(self) -> Self {
+        match self {
+            Self::FadeThroughBlack | Self::FadeThroughWhite => Self::FadeThroughBlack,
+            _ => Self::CrossFade,
+        }
+    }
+
+    /// Dips pass through silence (and a solid colour); every other kind
+    /// blends the two clips' audio with an equal-power crossfade.
+    pub fn dips(self) -> bool {
+        matches!(self, Self::FadeThroughBlack | Self::FadeThroughWhite)
+    }
+}
+
+/// A transition on the boundary between `segments[segment_index - 1]` and
+/// `segments[segment_index]`. The two clips overlap by `duration` output
+/// seconds, so every transition shortens the timeline by its duration.
+///
+/// On disk, `type` only ever holds a kind 0.6.2 understands and `effect`
+/// carries the real kind when it differs, so projects stay loadable there.
+#[derive(Type, Clone, Copy, Debug, PartialEq)]
 pub struct ClipTransition {
     pub segment_index: u32,
-    #[serde(rename = "type")]
     pub kind: ClipTransitionType,
     pub duration: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipTransitionOut {
+    segment_index: u32,
+    #[serde(rename = "type")]
+    legacy_kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effect: Option<&'static str>,
+    duration: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClipTransitionIn {
+    segment_index: u32,
+    #[serde(rename = "type", default)]
+    legacy_kind: Option<String>,
+    #[serde(default)]
+    effect: Option<String>,
+    duration: f64,
+}
+
+impl Serialize for ClipTransition {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let legacy = self.kind.legacy_fallback();
+        ClipTransitionOut {
+            segment_index: self.segment_index,
+            legacy_kind: legacy.wire_name(),
+            effect: (legacy != self.kind).then(|| self.kind.wire_name()),
+            duration: self.duration,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ClipTransition {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ClipTransitionIn::deserialize(deserializer)?;
+        let parse = |name: Option<&str>| name.and_then(ClipTransitionType::from_wire_name);
+        let kind = parse(wire.effect.as_deref())
+            .or_else(|| parse(wire.legacy_kind.as_deref()))
+            .unwrap_or_default();
+        Ok(Self {
+            segment_index: wire.segment_index,
+            kind,
+            duration: wire.duration,
+        })
+    }
 }
 
 fn deserialize_clip_transitions<'de, D>(deserializer: D) -> Result<Vec<ClipTransition>, D::Error>
@@ -1786,6 +2267,15 @@ where
     Ok(by_segment.into_values().collect())
 }
 
+fn deserialize_scene_segments<'de, D>(deserializer: D) -> Result<Vec<SceneSegment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut segments = Vec::<SceneSegment>::deserialize(deserializer)?;
+    segments.sort_by(|left, right| left.start.total_cmp(&right.start));
+    Ok(segments)
+}
+
 #[derive(Type, Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TimelineConfiguration {
@@ -1797,7 +2287,7 @@ pub struct TimelineConfiguration {
     )]
     pub transitions: Vec<ClipTransition>,
     pub zoom_segments: Vec<ZoomSegment>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_scene_segments")]
     pub scene_segments: Vec<SceneSegment>,
     #[serde(default)]
     pub mask_segments: Vec<MaskSegment>,
@@ -1813,6 +2303,8 @@ pub struct TimelineConfiguration {
     pub style_segments: Vec<StyleSegment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_segments: Vec<ImageSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shape_segments: Vec<crate::ShapeSegment>,
     // Explicit rename: the digit boundary makes rename_all's camelCase output
     // easy to second-guess, and the editor TypeScript hardcodes this name.
     #[serde(default, rename = "camera3dSegments")]
@@ -1873,6 +2365,10 @@ pub struct CaptionTrackSegment {
     pub font_size_override: Option<u32>,
 }
 
+/// How far a hold's start may sit from the clips' end, after float rounding,
+/// and still count as a closing title.
+const CLOSING_HOLD_TOLERANCE: f64 = 1e-9;
+
 impl TimelineConfiguration {
     pub fn effective_transition(&self, segment_index: usize) -> Option<ClipTransition> {
         if segment_index == 0 || segment_index >= self.segments.len() {
@@ -1915,7 +2411,11 @@ impl TimelineConfiguration {
     /// Output-time windows where a fullscreen text segment pauses the
     /// recording clock, sorted and merged. Empty for every project without
     /// fullscreen text — the mapping below then short-circuits to the exact
-    /// pre-hold arithmetic.
+    /// pre-hold arithmetic. A hold that starts after the clips have ended
+    /// (a text card left there by a clip trim or delete, which do not ripple
+    /// text) has no frame to hold and is never reached, so it is left out
+    /// and adds nothing to `duration()`; one starting exactly at the end is
+    /// a closing title and stays.
     pub fn hold_windows(&self) -> Vec<(f64, f64)> {
         let mut windows: Vec<(f64, f64)> = self
             .text_segments
@@ -1927,14 +2427,24 @@ impl TimelineConfiguration {
             return windows;
         }
         windows.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut merged: Vec<(f64, f64)> = Vec::with_capacity(windows.len());
-        for window in windows {
-            match merged.last_mut() {
-                Some(last) if window.0 <= last.1 => last.1 = last.1.max(window.1),
-                _ => merged.push(window),
+        windows.dedup_by(|next, previous| {
+            if next.0 <= previous.1 {
+                previous.1 = previous.1.max(next.1);
+                true
+            } else {
+                false
             }
-        }
-        merged
+        });
+        let clips_end = self.clips_duration();
+        let mut held = 0.0;
+        windows.retain(|(start, end)| {
+            if start - held > clips_end + CLOSING_HOLD_TOLERANCE {
+                return false;
+            }
+            held += end - start;
+            true
+        });
+        windows
     }
 
     /// Total output seconds inserted by fullscreen text holds.
@@ -1950,10 +2460,17 @@ impl TimelineConfiguration {
 
         if let Some((hold_start, hold_end)) = active_hold_window(&holds, frame_time) {
             let effective = hold_start - held_time_before(&holds, hold_start);
-            let source = match self.get_frame_mapping_unheld(effective)? {
-                TimelineFrameMapping::Single { source, .. }
-                | TimelineFrameMapping::Hold { source, .. } => source,
-                TimelineFrameMapping::Transition { incoming, .. } => incoming,
+            let source = match self.get_frame_mapping_unheld(effective) {
+                Some(
+                    TimelineFrameMapping::Single { source, .. }
+                    | TimelineFrameMapping::Hold { source, .. },
+                ) => source,
+                Some(TimelineFrameMapping::Transition { incoming, .. }) => incoming,
+                // A closing title starts at the clips' exclusive end, so it holds their last instant.
+                None if (effective - self.clips_duration()).abs() <= CLOSING_HOLD_TOLERANCE => {
+                    self.last_source()?
+                }
+                None => return None,
             };
             return Some(TimelineFrameMapping::Hold {
                 source,
@@ -1998,6 +2515,19 @@ impl TimelineConfiguration {
         })
     }
 
+    fn last_source(&self) -> Option<TimelineSource<'_>> {
+        let (segment_index, segment) = self
+            .segments
+            .iter()
+            .enumerate()
+            .rfind(|(_, segment)| segment.duration() > 0.0)?;
+        Some(TimelineSource {
+            source_time: segment.end.next_down(),
+            segment_index,
+            segment,
+        })
+    }
+
     fn get_frame_mapping_unheld(&self, frame_time: f64) -> Option<TimelineFrameMapping<'_>> {
         if self.transitions.is_empty() {
             return self.get_segment_time_without_transitions(frame_time).map(
@@ -2013,9 +2543,9 @@ impl TimelineConfiguration {
         }
 
         let mut segment_start = 0.0;
+        let mut incoming: Option<ClipTransition> = None;
 
         for (segment_index, segment) in self.segments.iter().enumerate() {
-            let incoming = self.effective_transition(segment_index);
             let incoming_duration = incoming.as_ref().map_or(0.0, |value| value.duration);
 
             if let Some(transition) = incoming {
@@ -2050,7 +2580,7 @@ impl TimelineConfiguration {
             let next_transition = self.effective_transition(segment_index + 1);
             let next_duration = next_transition.as_ref().map_or(0.0, |value| value.duration);
             let single_start = segment_start + incoming_duration;
-            let output_end = segment_start + segment.duration() - next_duration;
+            let output_end = segment_start + (segment.duration() - next_duration);
 
             if frame_time >= single_start && frame_time < output_end {
                 let source_time = segment.interpolate_time(frame_time - segment_start)?;
@@ -2064,7 +2594,8 @@ impl TimelineConfiguration {
                 });
             }
 
-            segment_start += segment.duration() - next_duration;
+            segment_start = output_end;
+            incoming = next_transition;
         }
 
         None
@@ -2109,8 +2640,13 @@ impl TimelineConfiguration {
     }
 
     pub fn duration(&self) -> f64 {
+        self.clips_duration() + self.held_duration()
+    }
+
+    /// Output seconds covered by the clips, without fullscreen text holds.
+    fn clips_duration(&self) -> f64 {
         let segment_duration: f64 = self.segments.iter().map(TimelineSegment::duration).sum();
-        let segment_duration = if self.transitions.is_empty() {
+        if self.transitions.is_empty() {
             segment_duration
         } else {
             segment_duration
@@ -2118,9 +2654,7 @@ impl TimelineConfiguration {
                     .filter_map(|segment_index| self.effective_transition(segment_index))
                     .map(|transition| transition.duration)
                     .sum::<f64>()
-        };
-
-        segment_duration + self.held_duration()
+        }
     }
 
     /// Gapless-time windows covered by clips that hide the cursor, with
@@ -2231,6 +2765,19 @@ pub struct CaptionSegment {
     pub text: String,
     #[serde(default)]
     pub words: Vec<CaptionWord>,
+    /// The recording clip this caption belongs to, set only when its times
+    /// cannot say: a caption in a clip's held tail (an edited late-audio clip
+    /// trimmed past its media end, see `migrate_late_audio_alignment`) sits
+    /// where the shared source clock starts the next clip, and a part of a
+    /// caption that migration cut where two clips meet may round across the
+    /// boundary. Such a caption is shown only through this clip's timeline
+    /// segments.
+    #[serde(
+        rename = "recordingSegment",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recording_clip: Option<u32>,
 }
 
 #[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
@@ -2282,6 +2829,19 @@ pub struct CaptionSettings {
     #[serde(alias = "highlightStyle")]
     pub highlight_style: String,
     pub uppercase: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub show_filler_words: bool,
+    /// The language whose hesitation fillers these captions hide, set when
+    /// they are generated: only English is supported, and captions from
+    /// before it existed hide nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filler_language: Option<String>,
+}
+
+impl CaptionSettings {
+    pub fn hides_fillers(&self) -> bool {
+        !self.show_filler_words && self.filler_language.as_deref() == Some("en")
+    }
 }
 
 impl CaptionSettings {
@@ -2347,6 +2907,8 @@ impl Default for CaptionSettings {
             animation: Self::default_animation(),
             highlight_style: Self::default_highlight_style(),
             uppercase: false,
+            show_filler_words: false,
+            filler_language: None,
         }
     }
 }
@@ -2564,6 +3126,16 @@ pub enum OverlayTrackKind {
     Mask,
     Image,
     Text,
+    Shape,
+}
+
+impl OverlayTrackKind {
+    /// Kinds every shipped build can parse. 0.6.2 and earlier fail to load a
+    /// project whose `overlayOrder` names any other kind, so newer kinds are
+    /// kept out of that field.
+    pub fn is_legacy(self) -> bool {
+        !matches!(self, Self::Shape)
+    }
 }
 
 #[derive(Type, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2583,8 +3155,17 @@ pub struct ProjectConfiguration {
     pub cursor: CursorConfiguration,
     pub hotkeys: HotkeysConfiguration,
     pub timeline: Option<TimelineConfiguration>,
+    /// The saved stacking order, restricted to [`OverlayTrackKind::is_legacy`]
+    /// kinds so older builds can still open the project. Read and write the
+    /// order through [`ProjectConfiguration::overlay_order`] and
+    /// [`ProjectConfiguration::set_overlay_order`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlay_order: Vec<OverlayTrack>,
+    /// The full saved stacking order whenever it includes a newer track kind.
+    /// Builds that do not know this field drop it, and fall back to
+    /// `overlay_order`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_order_with_shapes: Vec<OverlayTrack>,
     pub captions: Option<CaptionsData>,
     pub keyboard: Option<KeyboardData>,
     pub clips: Vec<ClipConfiguration>,
@@ -2595,11 +3176,24 @@ pub struct ProjectConfiguration {
     pub screen_motion_blur: f32,
     #[serde(default)]
     pub screen_movement_spring: ScreenMovementSpring,
+    /// Set for one render by the export page's option or the editor's preview
+    /// toggle; never read from or written to a project file.
+    #[serde(skip)]
+    pub screen_enhancement: ScreenEnhancement,
     /// Per-layer cinematic color grades. Field-level default keeps old
     /// project files (and old saved presets) deserializing to the identity
     /// grade.
     #[serde(default)]
     pub color_correction: ColorCorrectionConfiguration,
+    /// How clip audio offsets, markers and caption words of a segment with a
+    /// late audio track are timed. 0 (legacy): against the late audio start,
+    /// which also set where the segment's video began. 1: against the screen
+    /// and camera start (`MultipleSegment::latest_start_time`); legacy configs
+    /// are migrated by `migrate_late_audio_alignment` when the recording is
+    /// opened. The field-level default keeps old files at 0 while
+    /// `Default::default()` produces the current version.
+    #[serde(default)]
+    pub clip_alignment_version: u32,
     /// How text segment font sizes are interpreted. 0 (legacy): the renderer
     /// multiplied `font_size` by `size.y / 0.2`, coupling glyph size to the
     /// box. 1: `font_size` alone determines glyph size (1080p-relative);
@@ -2614,20 +3208,63 @@ pub struct ProjectConfiguration {
     /// durations from `fade_duration`.
     #[serde(default)]
     pub text_anim_version: u32,
+    /// Which rules generate auto zoom segments, see
+    /// [`crate::auto_zoom::auto_zoom_segments`]. Absent (0) keeps the
+    /// original rules; new projects start on
+    /// [`crate::auto_zoom::AUTO_ZOOM_VERSION`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub auto_zoom_version: u32,
+    /// Only new projects carry it, and the editor's first open clears it, so
+    /// saved projects can never have zooms generated over them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_zoom_pending: bool,
+    #[serde(
+        default,
+        deserialize_with = "markers::deserialize_markers",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub markers: Vec<TimelineMarker>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_visuals: Option<Box<AudioVisualsConfiguration>>,
+    /// A still picture, relative to the project, shown where the camera would
+    /// be in a recording that has no camera track. It sits outside `camera`
+    /// so presets and style segments, which copy `camera` whole, never carry
+    /// one project's picture into another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_picture: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 pub const TEXT_SIZE_VERSION: u32 = 1;
 pub const TEXT_ANIM_VERSION: u32 = 1;
+pub const CLIP_ALIGNMENT_VERSION: u32 = 1;
 
-fn camera_config_needs_migration(value: &Value) -> bool {
-    value
-        .get("camera")
-        .and_then(|camera| camera.as_object())
-        .is_some_and(|camera| {
-            camera.contains_key("zoom_size")
-                || camera.contains_key("advanced_shadow")
-                || camera.contains_key("rounding_type")
-        })
+/// The keys [`ProjectConfiguration::load`] migrates on presence, read in a pass
+/// that skips every value instead of building a JSON tree of a file that can
+/// hold a whole transcript. A key counts as present even when it is null.
+#[derive(Deserialize)]
+struct MigrationKeys {
+    #[serde(rename = "screenMotionBlur", default, deserialize_with = "key_present")]
+    screen_motion_blur: bool,
+    #[serde(default)]
+    camera: Option<LegacyCameraKeys>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCameraKeys {
+    #[serde(default, deserialize_with = "key_present")]
+    zoom_size: bool,
+    #[serde(default, deserialize_with = "key_present")]
+    advanced_shadow: bool,
+    #[serde(default, deserialize_with = "key_present")]
+    rounding_type: bool,
+}
+
+fn key_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 impl Default for ProjectConfiguration {
@@ -2641,6 +3278,7 @@ impl Default for ProjectConfiguration {
             hotkeys: Default::default(),
             timeline: Default::default(),
             overlay_order: Vec::new(),
+            overlay_order_with_shapes: Vec::new(),
             captions: Default::default(),
             keyboard: Default::default(),
             clips: Default::default(),
@@ -2648,22 +3286,180 @@ impl Default for ProjectConfiguration {
             hidden_text_segments: Default::default(),
             screen_motion_blur: Self::default_screen_motion_blur(),
             screen_movement_spring: Default::default(),
+            screen_enhancement: Default::default(),
             color_correction: Default::default(),
+            clip_alignment_version: CLIP_ALIGNMENT_VERSION,
             text_size_version: TEXT_SIZE_VERSION,
             text_anim_version: TEXT_ANIM_VERSION,
+            auto_zoom_version: 0,
+            auto_zoom_pending: false,
+            markers: Vec::new(),
+            audio_visuals: None,
+            camera_picture: None,
         }
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ProjectStyleCache {
+    cached: Mutex<Option<CachedStyle>>,
+}
+
+#[derive(Debug)]
+struct CachedStyle {
+    source: Weak<ProjectConfiguration>,
+    styles: [Option<usize>; 3],
+    project: Arc<ProjectConfiguration>,
+}
+
+impl CachedStyle {
+    fn matches(&self, source: &Weak<ProjectConfiguration>, styles: [Option<usize>; 3]) -> bool {
+        self.source.ptr_eq(source) && self.styles == styles
+    }
+}
+
+impl ProjectStyleCache {
+    pub fn resolve(
+        &self,
+        project: &Arc<ProjectConfiguration>,
+        time: f64,
+    ) -> Arc<ProjectConfiguration> {
+        let styles = project.style_indices_at(time);
+        if styles == [None; 3] {
+            return Arc::clone(project);
+        }
+
+        // A Weak keeps the allocation identity alive and makes Arc::make_mut
+        // detach before editing, even when the source has only one strong owner.
+        let source = Arc::downgrade(project);
+        {
+            let cached = self.cached.lock().unwrap();
+            if let Some(cached) = cached
+                .as_ref()
+                .filter(|cached| cached.matches(&source, styles))
+            {
+                return Arc::clone(&cached.project);
+            }
+        }
+
+        let resolved = Arc::new(project.style_at(time).into_owned());
+        let previous = {
+            let mut cached = self.cached.lock().unwrap();
+            if let Some(cached) = cached
+                .as_ref()
+                .filter(|cached| cached.matches(&source, styles))
+            {
+                return Arc::clone(&cached.project);
+            }
+            cached.replace(CachedStyle {
+                source,
+                styles,
+                project: Arc::clone(&resolved),
+            })
+        };
+        drop(previous);
+        resolved
+    }
+}
+
+/// Rounding a new project gets when its background first gains padding: a
+/// tighter corner than older projects' 7.5, about 30 px on a 1080p screen.
+pub const NEW_PROJECT_ROUNDING: f64 = 5.5;
+
 impl ProjectConfiguration {
+    /// Where a new recording or import starts. Differs from `Default` (which
+    /// is what an older project missing a field reads as) only in framing
+    /// and motion: even padding, a lighter and softer card shadow, the
+    /// new-project zoom spring and the newer auto zoom rules. At zero padding both padding modes lay out
+    /// identically and the card fills the frame, so neither shows until the
+    /// card has room around it.
+    pub fn for_new_project() -> Self {
+        let mut config = Self::default();
+        config.background.padding_mode = PaddingMode::Even;
+        config.background.shadow = 50.0;
+        config.background.advanced_shadow = Some(ShadowConfiguration {
+            size: 0.0,
+            opacity: 62.4,
+            blur: 46.7,
+        });
+        config.screen_movement_spring = ScreenMovementSpring::NEW_PROJECT;
+        config.auto_zoom_version = crate::auto_zoom::AUTO_ZOOM_VERSION;
+        config.auto_zoom_pending = true;
+        config
+    }
+
+    pub fn with_preset(&self, mut preset: Self) -> Self {
+        let settings = preset.captions.take().map(|captions| captions.settings);
+        preset.captions = match (self.captions.clone(), settings) {
+            (Some(mut captions), settings) => {
+                let filler_language = captions.settings.filler_language.take();
+                captions.settings = CaptionSettings {
+                    filler_language,
+                    ..settings.unwrap_or_default()
+                };
+                Some(captions)
+            }
+            (None, Some(settings)) => Some(CaptionsData {
+                settings: CaptionSettings {
+                    filler_language: None,
+                    ..settings
+                },
+                ..Default::default()
+            }),
+            (None, None) => None,
+        };
+        preset.timeline = self.timeline.clone();
+        preset.clip_alignment_version = self.clip_alignment_version;
+        preset.text_size_version = self.text_size_version;
+        preset.text_anim_version = self.text_anim_version;
+        preset.auto_zoom_version = self.auto_zoom_version;
+        preset.auto_zoom_pending = self.auto_zoom_pending;
+        preset.overlay_order = self.overlay_order.clone();
+        preset.overlay_order_with_shapes = self.overlay_order_with_shapes.clone();
+        preset.clips = self.clips.clone();
+        preset.markers = self.markers.clone();
+        preset.camera_picture = self.camera_picture.clone();
+        preset
+    }
+
+    /// The saved overlay stacking order, top first.
+    pub fn overlay_order(&self) -> &[OverlayTrack] {
+        if self.overlay_order_with_shapes.is_empty() {
+            &self.overlay_order
+        } else {
+            &self.overlay_order_with_shapes
+        }
+    }
+
+    pub fn has_overlay_order(&self) -> bool {
+        !self.overlay_order().is_empty()
+    }
+
+    /// Saves `order`, writing the newer kinds only to the field older builds
+    /// ignore.
+    pub fn set_overlay_order(&mut self, order: Vec<OverlayTrack>) {
+        if order.iter().all(|track| track.kind.is_legacy()) {
+            self.overlay_order = order;
+            self.overlay_order_with_shapes.clear();
+        } else {
+            self.overlay_order = order
+                .iter()
+                .copied()
+                .filter(|track| track.kind.is_legacy())
+                .collect();
+            self.overlay_order_with_shapes = order;
+        }
+    }
+
     pub fn resolved_overlay_order(&self, available: &[OverlayTrack]) -> Vec<OverlayTrack> {
+        let saved = self.overlay_order();
         let mut ordered = Vec::with_capacity(available.len());
         for track in available {
-            if !self.overlay_order.contains(track) && !ordered.contains(track) {
+            if !saved.contains(track) && !ordered.contains(track) {
                 ordered.push(*track);
             }
         }
-        for track in &self.overlay_order {
+        for track in saved {
             if available.contains(track) && !ordered.contains(track) {
                 ordered.push(*track);
             }
@@ -2681,6 +3477,14 @@ impl ProjectConfiguration {
                 OverlayTrackKind::Text,
                 timeline
                     .text_segments
+                    .iter()
+                    .map(|segment| segment.track)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                OverlayTrackKind::Shape,
+                timeline
+                    .shape_segments
                     .iter()
                     .map(|segment| segment.track)
                     .collect::<Vec<_>>(),
@@ -2746,17 +3550,53 @@ impl ProjectConfiguration {
             .unwrap_or(&self.cursor)
     }
 
+    fn style_indices_at(&self, time: f64) -> [Option<usize>; 3] {
+        let mut selected: [Option<usize>; 3] = [None; 3];
+        let Some(timeline) = &self.timeline else {
+            return selected;
+        };
+        for (index, segment) in timeline.style_segments.iter().enumerate() {
+            if !segment.is_active_at(time) {
+                continue;
+            }
+            for (current, present) in selected.iter_mut().zip([
+                segment.overrides.background.is_some(),
+                segment.overrides.camera.is_some(),
+                segment.overrides.cursor.is_some(),
+            ]) {
+                if present
+                    && current.is_none_or(|previous| {
+                        let previous = &timeline.style_segments[previous];
+                        segment.track > previous.track
+                            || (segment.track == previous.track && segment.start >= previous.start)
+                    })
+                {
+                    *current = Some(index);
+                }
+            }
+        }
+        selected
+    }
+
     pub fn style_at(&self, time: f64) -> Cow<'_, Self> {
+        let Some(timeline) = &self.timeline else {
+            return Cow::Borrowed(self);
+        };
+        let [background, camera, cursor] = self.style_indices_at(time);
         let mut configuration = Cow::Borrowed(self);
-        if let Some(background) =
-            self.style_override_at(time, |overrides| overrides.background.as_ref())
+        if let Some(background) = background
+            .and_then(|index| timeline.style_segments[index].overrides.background.as_ref())
         {
             configuration.to_mut().background = background.clone();
         }
-        if let Some(camera) = self.style_override_at(time, |overrides| overrides.camera.as_ref()) {
+        if let Some(camera) =
+            camera.and_then(|index| timeline.style_segments[index].overrides.camera.as_ref())
+        {
             configuration.to_mut().camera = camera.clone();
         }
-        if let Some(cursor) = self.style_override_at(time, |overrides| overrides.cursor.as_ref()) {
+        if let Some(cursor) =
+            cursor.and_then(|index| timeline.style_segments[index].overrides.cursor.as_ref())
+        {
             configuration.to_mut().cursor = cursor.clone();
         }
         configuration
@@ -2789,9 +3629,8 @@ impl ProjectConfiguration {
     }
 
     fn default_screen_motion_blur() -> f32 {
-        // Screen Studio's default blur amount is 1.0; with length-based blur
-        // semantics (amount scales the smear length, output fully blurred)
-        // 1.0 reproduces its out-of-the-box look.
+        // With length-based blur semantics (amount scales the smear length,
+        // output fully blurred) 1.0 gives the natural out-of-the-box look.
         1.0
     }
 
@@ -2806,19 +3645,24 @@ impl ProjectConfiguration {
     pub fn load(project_path: impl AsRef<Path>) -> Result<Self, std::io::Error> {
         let project_path = project_path.as_ref();
         let config_path = project_path.join("project-config.json");
-        let config_str = std::fs::read_to_string(&config_path)?;
-        let parsed_value = serde_json::from_str::<Value>(&config_str).ok();
-        let missing_screen_motion_blur = parsed_value.as_ref().is_some_and(|value| {
-            value
-                .as_object()
-                .is_some_and(|object| !object.contains_key("screenMotionBlur"))
-        });
-        let needs_camera_migration = parsed_value
+        let config_str = String::from_utf8(std::fs::read(&config_path)?).map_err(|error| {
+            keep_unreadable_config(&config_path, error.as_bytes());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+        })?;
+        let migration_keys = serde_json::from_str::<MigrationKeys>(&config_str).ok();
+        let missing_screen_motion_blur = migration_keys
             .as_ref()
-            .map(camera_config_needs_migration)
-            .unwrap_or(false);
-        let mut config: Self = serde_json::from_str(&config_str)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            .is_some_and(|keys| !keys.screen_motion_blur);
+        let needs_camera_migration = migration_keys
+            .as_ref()
+            .and_then(|keys| keys.camera.as_ref())
+            .is_some_and(|camera| {
+                camera.zoom_size || camera.advanced_shadow || camera.rounding_type
+            });
+        let mut config: Self = serde_json::from_str(&config_str).map_err(|error| {
+            keep_unreadable_config(&config_path, config_str.as_bytes());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+        })?;
         let cursor_motion_blur = config.cursor.motion_blur.clamp(0.0, 1.0);
         let screen_motion_blur = config.screen_motion_blur.clamp(0.0, 1.0);
         let needs_motion_blur_clamp = (config.cursor.motion_blur - cursor_motion_blur).abs()
@@ -2866,14 +3710,27 @@ impl ProjectConfiguration {
             config.text_anim_version = TEXT_ANIM_VERSION;
         }
 
-        config
-            .validate()
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        // Auto-calculated camera offsets used to repeat the camera decoder's
+        // start-time alignment, playing the camera ahead by the same amount.
+        // The correct automatic value is always 0; user-entered offsets stay.
+        let mut needs_clip_offset_repair = false;
+        for clip in &mut config.clips {
+            if clip.offsets_auto_calculated && clip.offsets.camera != 0.0 {
+                clip.offsets.camera = 0.0;
+                needs_clip_offset_repair = true;
+            }
+        }
+
+        config.validate().map_err(|error| {
+            keep_unreadable_config(&config_path, config_str.as_bytes());
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error)
+        })?;
 
         if needs_camera_migration
             || needs_motion_blur_clamp
             || needs_screen_motion_blur_migration
             || needs_text_size_migration
+            || needs_clip_offset_repair
         {
             match config.write(project_path) {
                 Ok(_) => {
@@ -2894,17 +3751,16 @@ impl ProjectConfiguration {
 
         let project_path = project_path.as_ref();
         let config_path = project_path.join("project-config.json");
-        let temp_path =
-            project_path.join(format!(".project-config-{}.json.tmp", uuid::Uuid::new_v4()));
+        let temp_path = tempfile::TempPath::from_path(
+            project_path.join(format!(".project-config-{}.json.tmp", uuid::Uuid::new_v4())),
+        );
+        let config = serde_json::to_string_pretty(self)?;
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(config.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
 
-        std::fs::write(&temp_path, serde_json::to_string_pretty(self)?)?;
-
-        if let Err(error) = std::fs::rename(&temp_path, &config_path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(error);
-        }
-
-        Ok(())
+        std::fs::rename(&temp_path, &config_path)
     }
 
     pub fn get_segment_time(&self, frame_time: f64) -> Option<(f64, &TimelineSegment)> {
@@ -3022,9 +3878,367 @@ mod notch_tests {
     }
 }
 
+/// Callers fall back to a default configuration when the file cannot be
+/// read (written by a newer Cap, edited by hand) and save over it on the next
+/// edit. A copy named after its contents keeps the original recoverable.
+fn write_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    file.write_all(contents)
+        .and_then(|()| file.sync_all())
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
+}
+
+fn keep_unreadable_config(config_path: &Path, contents: &[u8]) {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    contents.hash(&mut hasher);
+    let backup = config_path.with_file_name(format!(
+        "project-config.json.unreadable-{:016x}",
+        hasher.finish()
+    ));
+    if backup.symlink_metadata().is_ok() {
+        return;
+    }
+    // A fresh exclusively created file, never a predictable path that a
+    // project folder from elsewhere could already hold as a symlink.
+    let result = config_path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("project config has no folder"))
+        .and_then(tempfile::NamedTempFile::new_in)
+        .and_then(|mut staged| {
+            staged.write_all(contents)?;
+            match staged.persist_noclobber(&backup) {
+                Ok(_) => Ok(()),
+                Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(error.error)
+                }
+                // exFAT on macOS and some network volumes refuse the
+                // no-replace move. Claim the name with O_EXCL instead, which
+                // also never follows or replaces an existing entry.
+                Err(_) => write_new_file(&backup, contents),
+            }
+        });
+    match result {
+        Ok(()) => {
+            tracing::warn!(path = %backup.display(), "kept a copy of an unreadable project config")
+        }
+        Err(error) => {
+            tracing::warn!(path = %backup.display(), %error, "could not keep a copy of an unreadable project config");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn an_unreadable_config_is_kept_before_callers_fall_back_to_defaults() {
+        let project = tempfile::tempdir().unwrap();
+        let config_path = project.path().join("project-config.json");
+        let unreadable = r#"{"aspectRatio":"ultrawide","timeline":{"segments":[]}}"#;
+        std::fs::write(&config_path, unreadable).unwrap();
+        let backups = || {
+            let mut names: Vec<String> = std::fs::read_dir(project.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with("project-config.json.unreadable-"))
+                .collect();
+            names.sort();
+            names
+        };
+
+        for _ in 0..2 {
+            let error = ProjectConfiguration::load(project.path()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+        let kept = backups();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(
+            std::fs::read_to_string(project.path().join(&kept[0])).unwrap(),
+            unreadable
+        );
+
+        ProjectConfiguration::default()
+            .write(project.path())
+            .unwrap();
+        ProjectConfiguration::load(project.path()).unwrap();
+        assert_eq!(backups(), kept);
+        // exFAT on macOS adds `._` AppleDouble files next to each one.
+        let files = std::fs::read_dir(project.path())
+            .unwrap()
+            .filter(|entry| {
+                !entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("._")
+            })
+            .count();
+        assert_eq!(files, 2);
+    }
+
+    #[test]
+    fn a_config_that_is_not_utf8_is_kept_too() {
+        let project = tempfile::tempdir().unwrap();
+        let unreadable = b"{\"aspectRatio\":\"wide\xff\"}".to_vec();
+        std::fs::write(project.path().join("project-config.json"), &unreadable).unwrap();
+
+        let error = ProjectConfiguration::load(project.path()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        let kept: Vec<_> = std::fs::read_dir(project.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("project-config.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read(&kept[0]).unwrap(), unreadable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_exclusive_fallback_never_replaces_or_follows_an_existing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        assert!(write_new_file(&link, b"copy").is_err());
+        assert!(write_new_file(&victim, b"copy").is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+
+        let fresh = dir.path().join("fresh");
+        write_new_file(&fresh, b"copy").unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), b"copy");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeping_a_copy_never_writes_through_a_symlink_in_the_project() {
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        std::fs::write(&victim, "keep me").unwrap();
+        for name in ["project-config.json.tmp", "project-config.tmp"] {
+            std::os::unix::fs::symlink(&victim, project.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            project.path().join("project-config.json"),
+            "{\"aspectRatio\":1}",
+        )
+        .unwrap();
+
+        ProjectConfiguration::load(project.path()).unwrap_err();
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn new_projects_use_the_newer_auto_zoom_rules_and_saved_ones_keep_theirs() {
+        assert_eq!(
+            ProjectConfiguration::for_new_project().auto_zoom_version,
+            crate::auto_zoom::AUTO_ZOOM_VERSION
+        );
+        let saved: ProjectConfiguration = serde_json::from_str("{}").unwrap();
+        assert_eq!(saved.auto_zoom_version, 0);
+        let written = serde_json::to_value(&saved).unwrap();
+        assert!(written.get("autoZoomVersion").is_none());
+        let fresh = serde_json::to_value(ProjectConfiguration::for_new_project()).unwrap();
+        assert_eq!(fresh["autoZoomVersion"], 1);
+        let reloaded: ProjectConfiguration = serde_json::from_value(fresh).unwrap();
+        assert_eq!(reloaded.auto_zoom_version, 1);
+        let styled = saved.with_preset(ProjectConfiguration::for_new_project());
+        assert_eq!(styled.auto_zoom_version, 0);
+    }
+
+    #[test]
+    fn only_new_projects_wait_for_their_first_auto_zoom() {
+        assert!(ProjectConfiguration::for_new_project().auto_zoom_pending);
+        let saved: ProjectConfiguration = serde_json::from_str("{}").unwrap();
+        assert!(!saved.auto_zoom_pending);
+        assert!(
+            serde_json::to_value(&saved)
+                .unwrap()
+                .get("autoZoomPending")
+                .is_none()
+        );
+        let fresh = serde_json::to_value(ProjectConfiguration::for_new_project()).unwrap();
+        assert_eq!(fresh["autoZoomPending"], true);
+        assert!(
+            !saved
+                .with_preset(ProjectConfiguration::for_new_project())
+                .auto_zoom_pending
+        );
+    }
+
+    #[test]
+    fn interaction_anchors_are_on_for_new_projects_and_off_for_saved_ones() {
+        assert!(ProjectConfiguration::default().cursor.interaction_anchors);
+        assert!(ProjectConfiguration::default().cursor.hover_anchors);
+        assert!(ProjectConfiguration::for_new_project().cursor.hover_anchors);
+
+        let saved: ProjectConfiguration =
+            serde_json::from_str(r#"{"cursor":{"tension":470.0,"mass":3.0,"friction":70.0}}"#)
+                .unwrap();
+        assert!(!saved.cursor.interaction_anchors);
+        assert!(!saved.cursor.hover_anchors);
+
+        let round_trip: ProjectConfiguration =
+            serde_json::from_value(serde_json::to_value(ProjectConfiguration::default()).unwrap())
+                .unwrap();
+        assert!(round_trip.cursor.interaction_anchors);
+        assert!(round_trip.cursor.hover_anchors);
+
+        let turned_off: ProjectConfiguration =
+            serde_json::from_str(r#"{"cursor":{"interactionAnchors":true,"hoverAnchors":false}}"#)
+                .unwrap();
+        assert!(!turned_off.cursor.hover_anchors);
+    }
+
+    #[test]
+    fn filler_settings_are_off_for_old_projects_and_only_written_when_set() {
+        let legacy: CaptionSettings =
+            serde_json::from_str(r#"{"enabled":true,"uppercase":true}"#).unwrap();
+        assert!(!legacy.show_filler_words);
+        let written = serde_json::to_value(&legacy).unwrap();
+        assert!(written.get("showFillerWords").is_none());
+
+        assert!(written.get("fillerLanguage").is_none());
+        assert!(!legacy.hides_fillers());
+
+        let english = CaptionSettings {
+            filler_language: Some("en".into()),
+            ..legacy.clone()
+        };
+        assert!(english.hides_fillers());
+        let shown = CaptionSettings {
+            show_filler_words: true,
+            ..english
+        };
+        assert!(!shown.hides_fillers());
+        let written = serde_json::to_value(&shown).unwrap();
+        assert_eq!(written["showFillerWords"], Value::Bool(true));
+        assert_eq!(written["fillerLanguage"], Value::from("en"));
+        let restored: CaptionSettings = serde_json::from_value(written).unwrap();
+        assert!(restored.show_filler_words);
+        assert_eq!(restored.filler_language.as_deref(), Some("en"));
+        assert!(restored.uppercase);
+    }
+
+    #[test]
+    fn padding_mode_is_proportional_for_saved_projects_and_only_written_when_even() {
+        let saved: BackgroundConfiguration =
+            serde_json::from_str(r#"{"padding":10.0,"rounding":7.5}"#).unwrap();
+        assert_eq!(saved.padding_mode, PaddingMode::Proportional);
+        let written = serde_json::to_value(&saved).unwrap();
+        assert!(written.get("paddingMode").is_none());
+
+        let project = ProjectConfiguration::default();
+        let bytes = serde_json::to_vec(&project).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("paddingMode"));
+
+        let mut even = saved.clone();
+        even.padding_mode = PaddingMode::Even;
+        let written = serde_json::to_value(&even).unwrap();
+        assert_eq!(written["paddingMode"], "even");
+        let restored: BackgroundConfiguration = serde_json::from_value(written).unwrap();
+        assert_eq!(restored.padding_mode, PaddingMode::Even);
+    }
+
+    #[test]
+    fn screen_enhancement_is_never_saved_or_loaded_with_the_project() {
+        let config = ProjectConfiguration {
+            screen_enhancement: ScreenEnhancement::on(),
+            ..ProjectConfiguration::default()
+        };
+        let written = serde_json::to_value(&config).unwrap();
+        assert!(written.get("screenEnhancement").is_none());
+        assert_eq!(
+            written,
+            serde_json::to_value(ProjectConfiguration::default()).unwrap()
+        );
+
+        let mut saved = written;
+        saved["screenEnhancement"] = serde_json::json!({"enabled": true, "strength": 1.0});
+        let loaded: ProjectConfiguration = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.screen_enhancement, ScreenEnhancement::default());
+        assert!(
+            !ProjectConfiguration::for_new_project()
+                .screen_enhancement
+                .enabled
+        );
+    }
+
+    #[test]
+    fn new_projects_pad_evenly_and_differ_from_default_only_in_framing() {
+        let fresh = ProjectConfiguration::for_new_project();
+        assert_eq!(fresh.background.padding_mode, PaddingMode::Even);
+        assert_eq!(fresh.background.padding, 0.0);
+        assert_eq!(fresh.background.rounding, 0.0);
+
+        let mut framing_reset = serde_json::to_value(&fresh).unwrap();
+        let default = serde_json::to_value(ProjectConfiguration::default()).unwrap();
+        for key in ["paddingMode", "shadow", "advancedShadow"] {
+            framing_reset["background"][key] = default["background"][key].clone();
+        }
+        framing_reset["background"]
+            .as_object_mut()
+            .unwrap()
+            .remove("paddingMode");
+        framing_reset["screenMovementSpring"] = default["screenMovementSpring"].clone();
+        framing_reset
+            .as_object_mut()
+            .unwrap()
+            .remove("autoZoomVersion");
+        framing_reset
+            .as_object_mut()
+            .unwrap()
+            .remove("autoZoomPending");
+        assert_eq!(framing_reset, default);
+    }
+
+    #[test]
+    fn zoom_spring_keeps_saved_values_and_only_writes_early_start_when_on() {
+        let saved: ProjectConfiguration = serde_json::from_str(
+            r#"{"screenMovementSpring":{"stiffness":200.0,"damping":40.0,"mass":2.25}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            saved.screen_movement_spring,
+            ScreenMovementSpring::default()
+        );
+        let written = serde_json::to_value(saved.screen_movement_spring).unwrap();
+        assert!(written.get("startZoomsEarly").is_none());
+
+        let early = ScreenMovementSpring {
+            start_zooms_early: true,
+            ..ScreenMovementSpring::NEW_PROJECT
+        };
+        let written = serde_json::to_value(early).unwrap();
+        assert_eq!(written["startZoomsEarly"], true);
+        assert_eq!(
+            serde_json::from_value::<ScreenMovementSpring>(written).unwrap(),
+            early
+        );
+        assert_eq!(
+            ProjectConfiguration::for_new_project().screen_movement_spring,
+            ScreenMovementSpring::NEW_PROJECT
+        );
+    }
 
     #[test]
     fn studio_sound_defaults_old_projects_to_balanced_and_round_trips_tiers() {
@@ -3083,6 +4297,7 @@ mod tests {
                     speed_audio_mode: None,
                     volume: None,
                     hide_cursor: None,
+                    voice_eq: None,
                 },
                 TimelineSegment {
                     recording_clip: 1,
@@ -3093,6 +4308,7 @@ mod tests {
                     speed_audio_mode: None,
                     volume: None,
                     hide_cursor: None,
+                    voice_eq: None,
                 },
             ],
             transitions,
@@ -3105,6 +4321,7 @@ mod tests {
             audio_segments: Vec::new(),
             style_segments: Vec::new(),
             image_segments: Vec::new(),
+            shape_segments: Vec::new(),
             camera3d_segments: Vec::new(),
         }
     }
@@ -3675,6 +4892,101 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_outro_maps_every_frame_to_the_last_clip() {
+        for transitions in [
+            Vec::new(),
+            vec![ClipTransition {
+                segment_index: 1,
+                kind: ClipTransitionType::CrossFade,
+                duration: 1.0,
+            }],
+        ] {
+            let mut timeline = timeline_with_transitions(transitions);
+            timeline.segments[1].timescale = 2.0;
+            timeline.text_segments = vec![fullscreen_text(1.0, 3.0)];
+            let outro_start = timeline.duration();
+            let outro_end = outro_start + 3.0;
+            timeline
+                .text_segments
+                .push(fullscreen_text(outro_start, outro_end));
+            let timeline: TimelineConfiguration =
+                serde_json::from_value(serde_json::to_value(&timeline).unwrap()).unwrap();
+
+            assert_eq!(timeline.duration(), outro_end);
+            for frame in 0..(outro_end * 30.0) as u32 {
+                let time = f64::from(frame) / 30.0;
+                let mapping = timeline.get_frame_mapping(time);
+                assert!(mapping.is_some(), "no source at output time {time}");
+                if time >= outro_start {
+                    assert!(matches!(
+                        mapping,
+                        Some(TimelineFrameMapping::Hold { source, output_end })
+                            if source.segment.recording_clip == 1
+                                && source.source_time > 16.0 - 1e-12
+                                && source.source_time < 16.0
+                                && output_end == outro_end
+                    ));
+                }
+            }
+            assert!(timeline.get_frame_mapping(outro_end).is_none());
+        }
+    }
+
+    #[test]
+    fn closing_title_after_an_intro_maps_despite_rounding() {
+        let mut timeline = timeline_with_transitions(Vec::new());
+        timeline.segments.truncate(1);
+        timeline.segments[0].end = 1.2;
+        timeline.text_segments = vec![fullscreen_text(0.0, 3.0), fullscreen_text(4.2, 6.2)];
+        for time in [4.2, 5.0, 6.1] {
+            assert!(matches!(
+                timeline.get_frame_mapping(time),
+                Some(TimelineFrameMapping::Hold { source, output_end })
+                    if source.segment_index == 0 && source.source_time < 1.2 && output_end == 6.2
+            ));
+        }
+    }
+
+    #[test]
+    fn holds_left_past_the_end_of_the_clips_are_not_counted() {
+        let mut timeline = timeline_with_transitions(Vec::new());
+        timeline.segments.truncate(1);
+        timeline.segments[0].end = 3.2;
+        timeline.text_segments = vec![
+            fullscreen_text(1.0, 2.0),
+            fullscreen_text(4.2, 5.0),
+            fullscreen_text(6.4, 7.4),
+            fullscreen_text(9.0, 9.5),
+        ];
+
+        assert_eq!(timeline.hold_windows(), vec![(1.0, 2.0), (4.2, 5.0)]);
+        assert_eq!(timeline.duration(), 5.0);
+        for frame in 0..150 {
+            let time = f64::from(frame) / 30.0;
+            assert!(
+                timeline.get_frame_mapping(time).is_some(),
+                "no source at output time {time}"
+            );
+        }
+        assert!(timeline.get_frame_mapping(5.0).is_none());
+
+        timeline.segments[0].end = 2.0;
+        assert_eq!(timeline.hold_windows(), vec![(1.0, 2.0)]);
+        assert_eq!(timeline.duration(), 3.0);
+    }
+
+    #[test]
+    fn fullscreen_title_does_not_create_a_source_for_an_empty_timeline() {
+        let mut timeline = timeline_with_transitions(Vec::new());
+        timeline.text_segments = vec![fullscreen_text(0.0, 3.0)];
+        timeline.segments.truncate(1);
+        timeline.segments[0].end = 0.0;
+        assert!(timeline.get_frame_mapping(1.0).is_none());
+        timeline.segments.clear();
+        assert!(timeline.get_frame_mapping(1.0).is_none());
+    }
+
+    #[test]
     fn overlay_and_disabled_texts_do_not_hold() {
         let mut timeline = timeline_with_transitions(Vec::new());
         let mut overlay = fullscreen_text(2.0, 5.0);
@@ -3700,6 +5012,25 @@ mod tests {
         assert_eq!(frozen, 2.0);
         let (after, _) = timeline.get_segment_time(6.5).unwrap();
         assert_eq!(after, 2.5);
+    }
+
+    #[test]
+    fn fullscreen_holds_merge_unsorted_nested_and_touching_windows() {
+        let mut timeline = timeline_with_transitions(Vec::new());
+        timeline.text_segments = vec![
+            fullscreen_text(8.0, 9.0),
+            fullscreen_text(4.0, 6.0),
+            fullscreen_text(3.0, 4.0),
+            fullscreen_text(2.0, 5.0),
+            fullscreen_text(6.0, 7.0),
+            fullscreen_text(1.0, 1.0),
+            fullscreen_text(10.0, 9.0),
+        ];
+
+        assert_eq!(timeline.hold_windows(), vec![(2.0, 7.0), (8.0, 9.0)]);
+        assert_eq!(timeline.held_duration(), 6.0);
+        assert_eq!(timeline.text_segments[0].start, 8.0);
+        assert_eq!(timeline.text_segments[3].end, 5.0);
     }
 
     #[test]
@@ -3771,6 +5102,135 @@ mod tests {
     }
 
     #[test]
+    fn every_frame_maps_across_transitions_at_rounding_boundaries() {
+        let mut timeline = timeline_with_transitions(
+            [1, 2]
+                .into_iter()
+                .map(|segment_index| ClipTransition {
+                    segment_index,
+                    kind: ClipTransitionType::CrossFade,
+                    duration: 0.5,
+                })
+                .collect(),
+        );
+        let template = timeline.segments[0].clone();
+        timeline.segments = [(0.0, 3.1), (4.1, 5.5), (6.5, 10.5)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start, end))| TimelineSegment {
+                recording_clip: index as u32,
+                start,
+                end,
+                timescale: 1.0,
+                ..template.clone()
+            })
+            .collect();
+
+        let frames = (timeline.duration() * 30.0).floor() as u32;
+        let unmapped = (0..frames)
+            .filter(|frame| timeline.get_segment_time(*frame as f64 / 30.0).is_none())
+            .collect::<Vec<_>>();
+        assert_eq!(unmapped, Vec::<u32>::new());
+    }
+
+    #[test]
+    fn adjacent_transition_mapping_matches_independent_clip_offsets() {
+        let mut timeline = timeline_with_transitions(Vec::new());
+        let template = timeline.segments[0].clone();
+        timeline.segments = (0..8)
+            .map(|index| {
+                let timescale = [0.5, 1.0, 2.0][index % 3];
+                TimelineSegment {
+                    recording_clip: index as u32,
+                    start: index as f64 * 10.0,
+                    end: index as f64 * 10.0 + 4.0 * timescale,
+                    timescale,
+                    ..template.clone()
+                }
+            })
+            .collect();
+        timeline.transitions = [1.0, 0.5, 999.0, f64::NAN, 0.0, 1.0, f64::INFINITY, 1.5, 1.0]
+            .into_iter()
+            .enumerate()
+            .map(|(index, duration)| ClipTransition {
+                segment_index: index as u32,
+                duration,
+                kind: if index % 2 == 0 {
+                    ClipTransitionType::CrossFade
+                } else {
+                    ClipTransitionType::FadeThroughBlack
+                },
+            })
+            .collect();
+        let offsets = crate::caption_timing::clip_timeline_offsets(&timeline);
+        for (index, segment) in timeline.segments.iter().enumerate() {
+            let start = offsets[index];
+            let incoming = timeline.effective_transition(index);
+            let next = timeline.effective_transition(index + 1);
+            let single_start = start + incoming.map_or(0.0, |transition| transition.duration);
+            let end =
+                start + segment.duration() - next.map_or(0.0, |transition| transition.duration);
+            for time in [single_start, (single_start + end) / 2.0, end.next_down()] {
+                let Some(TimelineFrameMapping::Single { source, output_end }) =
+                    timeline.get_frame_mapping(time)
+                else {
+                    panic!("expected single source at {time}");
+                };
+                assert_eq!(source.segment_index, index);
+                assert!(std::ptr::eq(source.segment, segment));
+                assert_eq!(
+                    source.source_time.to_bits(),
+                    (segment.start + (time - start) * segment.timescale).to_bits()
+                );
+                assert_eq!(output_end.to_bits(), end.to_bits());
+            }
+            if let Some(expected) = incoming {
+                for elapsed in [0.0, expected.duration / 2.0, expected.duration.next_down()] {
+                    let time = start + elapsed;
+                    if time >= start + expected.duration {
+                        continue;
+                    }
+                    let Some(TimelineFrameMapping::Transition {
+                        outgoing,
+                        incoming,
+                        kind,
+                        progress,
+                        duration,
+                        output_end,
+                    }) = timeline.get_frame_mapping(time)
+                    else {
+                        panic!("expected transition at {time}");
+                    };
+                    let previous = &timeline.segments[index - 1];
+                    let elapsed = time - start;
+                    assert_eq!(
+                        (outgoing.segment_index, incoming.segment_index),
+                        (index - 1, index)
+                    );
+                    assert!(std::ptr::eq(outgoing.segment, previous));
+                    assert!(std::ptr::eq(incoming.segment, segment));
+                    assert_eq!(
+                        outgoing.source_time.to_bits(),
+                        (previous.end - (expected.duration - elapsed) * previous.timescale)
+                            .to_bits()
+                    );
+                    assert_eq!(
+                        incoming.source_time.to_bits(),
+                        (segment.start + elapsed * segment.timescale).to_bits()
+                    );
+                    assert_eq!(kind, expected.kind);
+                    assert_eq!(duration.to_bits(), expected.duration.to_bits());
+                    assert_eq!(progress.to_bits(), (elapsed / duration).to_bits());
+                    assert_eq!(output_end.to_bits(), (start + duration).to_bits());
+                }
+            }
+        }
+        for time in [-1.0, timeline.duration(), f64::INFINITY, f64::NAN] {
+            assert!(timeline.get_frame_mapping(time).is_none());
+        }
+    }
+
+    #[test]
     fn timeline_segment_volume_is_backward_compatible_and_bounded() {
         let mut segment: TimelineSegment = serde_json::from_value(serde_json::json!({
             "recordingSegment": 0,
@@ -3801,6 +5261,74 @@ mod tests {
             segment.volume = Some(volume);
             assert_eq!(segment.volume(), expected);
         }
+    }
+
+    #[test]
+    fn voice_eq_is_absent_until_set_and_survives_partial_or_out_of_range_values() {
+        let mut segment: TimelineSegment = serde_json::from_value(serde_json::json!({
+            "recordingSegment": 0,
+            "timescale": 1.0,
+            "start": 0.0,
+            "end": 4.0
+        }))
+        .unwrap();
+        assert!(segment.voice_eq.is_none());
+        assert!(segment.active_voice_eq().is_none());
+        assert!(
+            serde_json::to_value(&segment)
+                .unwrap()
+                .get("voiceEq")
+                .is_none()
+        );
+
+        segment.voice_eq = Some(VoiceEq {
+            enabled: false,
+            ..VoiceEq::from_preset(VoiceEqPreset::Warm)
+        });
+        assert!(segment.active_voice_eq().is_none());
+        segment.voice_eq = Some(VoiceEq {
+            declick: VoiceDeclick::Light,
+            ..VoiceEq::from_preset(VoiceEqPreset::Warm)
+        });
+        let saved = serde_json::to_string(&segment).unwrap();
+        let restored: TimelineSegment = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.voice_eq, segment.voice_eq);
+        assert_eq!(restored.active_voice_eq(), segment.voice_eq);
+
+        let partial: TimelineSegment = serde_json::from_value(serde_json::json!({
+            "timescale": 1.0,
+            "start": 0.0,
+            "end": 4.0,
+            "voiceEq": { "declick": "strong", "enabled": false }
+        }))
+        .unwrap();
+        assert_eq!(
+            partial.voice_eq,
+            Some(VoiceEq {
+                enabled: false,
+                declick: VoiceDeclick::Strong,
+                ..VoiceEq::default()
+            })
+        );
+        assert!(partial.active_voice_eq().is_some());
+
+        let damaged: TimelineSegment = serde_json::from_value(serde_json::json!({
+            "timescale": 1.0,
+            "start": 0.0,
+            "end": 4.0,
+            "voiceEq": {
+                "highPassHz": 1e9,
+                "low": { "hz": -5.0, "gainDb": 400.0 },
+                "highMid": { "hz": 3500.0, "gainDb": -90.0, "q": 0.0 }
+            }
+        }))
+        .unwrap();
+        let active = damaged.active_voice_eq().unwrap();
+        assert_eq!(active.high_pass_hz, VoiceEq::HIGH_PASS_RANGE.1);
+        assert_eq!(active.low.hz, VoiceEqBandKind::Low.hz_range().0);
+        assert_eq!(active.low.gain_db, VoiceEq::GAIN_RANGE.1);
+        assert_eq!(active.high_mid.gain_db, VoiceEq::GAIN_RANGE.0);
+        assert_eq!(active.high_mid.q, VoiceEq::Q_RANGE.0);
     }
 
     #[test]
@@ -3962,6 +5490,7 @@ mod tests {
             speed_audio_mode: None,
             volume: None,
             hide_cursor: hide_cursor.then_some(true),
+            voice_eq: None,
         }
     }
 
@@ -4105,9 +5634,9 @@ mod tests {
 
     #[test]
     fn default_motion_blur_is_full() {
-        // 1.0 matches Screen Studio's default amount under length-based blur
-        // semantics; the two fields must agree because the editor drives them
-        // with one slider and load() re-couples them.
+        // 1.0 is the natural default under length-based blur semantics; the
+        // two fields must agree because the editor drives them with one
+        // slider and load() re-couples them.
         let config = ProjectConfiguration::default();
 
         assert_eq!(config.cursor.motion_blur, 1.0);
@@ -4148,6 +5677,151 @@ mod tests {
 
         assert_eq!(config.cursor.motion_blur, 0.0);
         assert_eq!(config.screen_motion_blur, 0.0);
+    }
+
+    #[test]
+    fn load_rewrites_a_missing_screen_motion_blur_and_null_legacy_camera_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config_with_motion_blur_values(dir.path(), 1.0, None);
+        ProjectConfiguration::load(dir.path()).unwrap();
+        let written = std::fs::read_to_string(dir.path().join("project-config.json")).unwrap();
+        assert!(written.contains("\"screenMotionBlur\""));
+
+        for (legacy_key, key, null) in [
+            ("zoom_size", "zoomSize", true),
+            ("zoom_size", "zoomSize", false),
+            ("advanced_shadow", "advancedShadow", false),
+            ("rounding_type", "roundingType", false),
+        ] {
+            let mut value = serde_json::to_value(ProjectConfiguration::default()).unwrap();
+            let camera = value["camera"].as_object_mut().unwrap();
+            let current = camera.remove(key).unwrap();
+            camera.insert(
+                legacy_key.to_string(),
+                if null { Value::Null } else { current },
+            );
+            let path = dir.path().join("project-config.json");
+            std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+
+            ProjectConfiguration::load(dir.path()).unwrap();
+
+            let written: Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert!(
+                !written["camera"]
+                    .as_object()
+                    .unwrap()
+                    .contains_key(legacy_key),
+                "{legacy_key} (null: {null}) was not migrated"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn benchmark_load_with_long_transcript() {
+        use std::time::Instant;
+
+        for (transcript, segments) in [("30 min", 600_u32), ("60 min", 1200)] {
+            let captions: Vec<_> = (0..segments)
+                .map(|i| {
+                    let start = f64::from(i) * 3.0;
+                    serde_json::json!({
+                        "id": format!("caption-{i}"),
+                        "start": start,
+                        "end": start + 2.5,
+                        "text": "the quick brown fox jumps over the lazy dog",
+                        "words": (0..8).map(|w| serde_json::json!({
+                            "text": format!("word{w}"),
+                            "start": start + f64::from(w) * 0.3,
+                            "end": start + f64::from(w) * 0.3 + 0.25,
+                        })).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+                "timeline": {
+                    "segments": [{"recordingClip": 0, "start": 0.0, "end": f64::from(segments) * 3.0, "timescale": 1.0}],
+                    "zoomSegments": [],
+                    "captionSegments": captions,
+                },
+                "captions": {"segments": captions, "settings": {}},
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            config.write(dir.path()).unwrap();
+            let bytes = std::fs::metadata(dir.path().join("project-config.json"))
+                .unwrap()
+                .len();
+            let mut runs: Vec<f64> = (0..21)
+                .map(|_| {
+                    let start = Instant::now();
+                    ProjectConfiguration::load(dir.path()).unwrap();
+                    start.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            runs.sort_by(f64::total_cmp);
+            println!(
+                "{}",
+                serde_json::json!({"transcript": transcript, "bytes": bytes, "median_ms": runs[10]})
+            );
+        }
+    }
+
+    #[test]
+    fn load_resets_auto_calculated_camera_offsets_and_keeps_user_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ProjectConfiguration {
+            clips: vec![
+                ClipConfiguration {
+                    index: 0,
+                    offsets: ClipOffsets {
+                        camera: 1.0,
+                        mic: 0.25,
+                        system_audio: 0.5,
+                    },
+                    offsets_auto_calculated: true,
+                },
+                ClipConfiguration {
+                    index: 1,
+                    offsets: ClipOffsets {
+                        camera: -0.2,
+                        mic: 0.1,
+                        system_audio: 0.0,
+                    },
+                    offsets_auto_calculated: false,
+                },
+            ],
+            ..Default::default()
+        };
+        config.write(dir.path()).unwrap();
+
+        let loaded = ProjectConfiguration::load(dir.path()).unwrap();
+        let written: ProjectConfiguration = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("project-config.json")).unwrap(),
+        )
+        .unwrap();
+
+        for clips in [&loaded.clips, &written.clips] {
+            assert_eq!(
+                [
+                    clips[0].offsets.camera,
+                    clips[0].offsets.mic,
+                    clips[0].offsets.system_audio
+                ],
+                [0.0, 0.25, 0.5]
+            );
+            assert!(clips[0].offsets_auto_calculated);
+            assert_eq!(
+                [
+                    clips[1].offsets.camera,
+                    clips[1].offsets.mic,
+                    clips[1].offsets.system_audio
+                ],
+                [-0.2, 0.1, 0.0]
+            );
+            assert!(!clips[1].offsets_auto_calculated);
+        }
     }
 
     #[test]
@@ -4210,6 +5884,57 @@ mod tests {
         assert_eq!(loaded.background.display_position, Some(XY::new(0.5, 0.4)));
     }
 
+    #[test]
+    fn manual_caption_position_loads_from_old_projects_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let mut value = serde_json::to_value(ProjectConfiguration::default()).unwrap();
+        value["captions"] = serde_json::json!({
+            "segments": [],
+            "settings": { "enabled": true, "position": "manual" },
+        });
+        std::fs::write(
+            dir.path().join("project-config.json"),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        let old = ProjectConfiguration::load(dir.path()).unwrap();
+        let settings = &old.captions.as_ref().unwrap().settings;
+        assert_eq!(settings.position, "manual");
+        assert_eq!(settings.manual_position, None);
+
+        value["captions"]["settings"]["manualPosition"] = serde_json::json!({ "x": 0.3, "y": 0.2 });
+        std::fs::write(
+            dir.path().join("project-config.json"),
+            serde_json::to_string(&value).unwrap(),
+        )
+        .unwrap();
+        let tauri = ProjectConfiguration::load(dir.path()).unwrap();
+        assert_eq!(
+            tauri.captions.as_ref().unwrap().settings.manual_position,
+            Some(XY::new(0.3, 0.2))
+        );
+
+        let mut config = tauri;
+        config.captions.as_mut().unwrap().settings.manual_position =
+            Some(XY::new(0.423_7, 0.123_4));
+        let saved = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            saved["captions"]["settings"]["manualPosition"],
+            serde_json::json!({ "x": 0.423_7_f32, "y": 0.123_4_f32 })
+        );
+        std::fs::write(
+            dir.path().join("project-config.json"),
+            serde_json::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let reopened = ProjectConfiguration::load(dir.path()).unwrap();
+        assert_eq!(
+            reopened.captions.as_ref().unwrap().settings.manual_position,
+            Some(XY::new(0.423_7, 0.123_4))
+        );
+    }
+
     fn write_config_with_text_segment(
         project_path: &std::path::Path,
         font_size: f32,
@@ -4261,6 +5986,7 @@ mod tests {
                 audio_segments: Vec::new(),
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
                 camera3d_segments: Vec::new(),
             }),
             ..Default::default()
@@ -4370,6 +6096,7 @@ mod tests {
                 audio_segments: Vec::new(),
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
                 camera3d_segments: Vec::new(),
             }),
             ..Default::default()
@@ -4692,5 +6419,176 @@ mod overlay_order_tests {
             project.resolved_overlay_order(&[text, new_image, image]),
             [new_image, image, text]
         );
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(rename_all = "camelCase")]
+    enum ShippedKind {
+        Mask,
+        Image,
+        Text,
+    }
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct ShippedTrack {
+        kind: ShippedKind,
+        track: u32,
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ShippedProject {
+        #[serde(default)]
+        overlay_order: Vec<ShippedTrack>,
+    }
+
+    #[test]
+    fn shape_layers_stay_out_of_the_field_shipped_builds_parse() {
+        let text = layer(OverlayTrackKind::Text, 0);
+        let shape = layer(OverlayTrackKind::Shape, 0);
+        let image = layer(OverlayTrackKind::Image, 0);
+        let mut project = ProjectConfiguration::default();
+        project.set_overlay_order(vec![shape, text, image]);
+        assert_eq!(project.overlay_order, [text, image]);
+        assert_eq!(project.overlay_order(), [shape, text, image]);
+
+        let json = serde_json::to_string(&project).unwrap();
+        let shipped: ShippedProject = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            shipped.overlay_order,
+            [
+                ShippedTrack {
+                    kind: ShippedKind::Text,
+                    track: 0
+                },
+                ShippedTrack {
+                    kind: ShippedKind::Image,
+                    track: 0
+                }
+            ]
+        );
+
+        let restored: ProjectConfiguration = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            restored.resolved_overlay_order(&[text, shape, image]),
+            [shape, text, image]
+        );
+    }
+
+    #[test]
+    fn an_order_without_shapes_clears_the_shape_aware_copy() {
+        let text = layer(OverlayTrackKind::Text, 0);
+        let shape = layer(OverlayTrackKind::Shape, 0);
+        let image = layer(OverlayTrackKind::Image, 0);
+        let mut project = ProjectConfiguration::default();
+        project.set_overlay_order(vec![shape, text]);
+        project.set_overlay_order(vec![image, text]);
+        assert!(project.overlay_order_with_shapes.is_empty());
+        assert_eq!(project.overlay_order(), [image, text]);
+        let json = serde_json::to_value(&project).unwrap();
+        assert!(json.get("overlayOrderWithShapes").is_none());
+        project.set_overlay_order(Vec::new());
+        assert!(!project.has_overlay_order());
+    }
+
+    #[test]
+    fn shape_tracks_default_between_text_and_images() {
+        let project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [],
+                "zoomSegments": [],
+                "textSegments": [{"start": 0.0, "end": 1.0}],
+                "maskSegments": [{
+                    "start": 0.0, "end": 1.0, "maskType": "sensitive",
+                    "center": {"x": 0.5, "y": 0.5}, "size": {"x": 0.2, "y": 0.2}
+                }],
+                "shapeSegments": [{"start": 0.0, "end": 1.0}, {"start": 0.0, "end": 1.0, "track": 1}]
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            project.overlay_tracks(),
+            [
+                layer(OverlayTrackKind::Text, 0),
+                layer(OverlayTrackKind::Shape, 1),
+                layer(OverlayTrackKind::Shape, 0),
+                layer(OverlayTrackKind::Mask, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn projects_without_shapes_serialize_without_shape_fields() {
+        let project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {"segments": [], "zoomSegments": []}
+        }))
+        .unwrap();
+        assert!(project.timeline.as_ref().unwrap().shape_segments.is_empty());
+        let json = serde_json::to_value(&project).unwrap();
+        assert!(json["timeline"].get("shapeSegments").is_none());
+        assert!(json.get("overlayOrderWithShapes").is_none());
+    }
+
+    #[test]
+    fn preset_application_keeps_the_shape_aware_order() {
+        let shape = layer(OverlayTrackKind::Shape, 0);
+        let text = layer(OverlayTrackKind::Text, 0);
+        let mut current = ProjectConfiguration::default();
+        current.set_overlay_order(vec![text, shape]);
+        let applied = current.with_preset(ProjectConfiguration::default());
+        assert_eq!(applied.overlay_order(), [text, shape]);
+    }
+}
+
+#[cfg(test)]
+mod timeline_repair_tests {
+    use super::*;
+
+    fn project(segments: serde_json::Value) -> ProjectConfiguration {
+        serde_json::from_value(
+            serde_json::json!({ "timeline": { "segments": segments, "zoomSegments": [] } }),
+        )
+        .unwrap()
+    }
+
+    fn ends(project: &ProjectConfiguration) -> Vec<f64> {
+        project
+            .timeline
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| s.end)
+            .collect()
+    }
+
+    #[test]
+    fn only_clips_far_past_their_recording_are_pulled_back() {
+        let mut config = project(serde_json::json!([
+            { "recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 10.02 },
+            { "recordingSegment": 0, "timescale": 1.0, "start": 2.0, "end": 1e300 },
+            { "recordingSegment": 1, "timescale": 1.0, "start": 0.0, "end": 500.0 },
+            { "recordingSegment": 7, "timescale": 1.0, "start": 0.0, "end": 1e300 }
+        ]));
+        clamp_timeline_to_sources(&mut config, &[10.0, 0.0]);
+        assert_eq!(ends(&config), vec![10.02, 10.0, 500.0, 1e300]);
+    }
+
+    #[test]
+    fn hostile_speeds_read_as_normal_speed() {
+        let config = project(serde_json::json!([
+            { "recordingSegment": 0, "timescale": 0.0, "start": 0.0, "end": 1.0 },
+            { "recordingSegment": 0, "timescale": 1e-300, "start": 0.0, "end": 1.0 },
+            { "recordingSegment": 0, "timescale": -2.0, "start": 0.0, "end": 1.0 },
+            { "recordingSegment": 0, "timescale": 0.25, "start": 0.0, "end": 1.0 }
+        ]));
+        let speeds: Vec<f64> = config
+            .timeline
+            .unwrap()
+            .segments
+            .iter()
+            .map(|s| s.timescale)
+            .collect();
+        assert_eq!(speeds, vec![1.0, 1.0, 1.0, 0.25]);
     }
 }

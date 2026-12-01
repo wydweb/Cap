@@ -29,6 +29,8 @@ use gpui::{
     prelude::FluentBuilder, px, svg,
 };
 
+use crate::i18n::tr;
+use crate::theme::LocaleFont as _;
 use crate::{
     platform,
     session::{Phase, RecordingSession},
@@ -127,6 +129,20 @@ pub fn advance_playback_position(
         .min(maximum_scroll.max(0.))
 }
 
+/// `playbackPosition = element.scrollTop`, with `if (element.scrollTop >=
+/// maximumScroll - 1) element.scrollTop = 0`: playback resumes from where the
+/// script actually is (a pause, or a wheel scroll between two plays, moves
+/// gpui's offset, not ours), and only restarts from the top once it reached the
+/// end. `offset_y` is gpui's scroll offset, which is negative.
+pub fn playback_resume_position(offset_y: f32, maximum_scroll: f32) -> f32 {
+    let position = (-offset_y).clamp(0., maximum_scroll.max(0.));
+    if position >= maximum_scroll - 1. {
+        0.
+    } else {
+        position
+    }
+}
+
 // ---------------------------------------------------------------------------
 
 /// Which range is being dragged, so one drag layer serves both pills.
@@ -207,6 +223,7 @@ pub struct TeleprompterWindow {
     script_input: Entity<ui::TextInputState>,
     _script_events: gpui::Subscription,
     _recording_events: gpui::Subscription,
+    _quit_events: gpui::Subscription,
     /// Track rects, captured in prepaint: the window is resizable, so neither
     /// pill's width is known here.
     speed_track: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -221,6 +238,12 @@ pub struct TeleprompterWindow {
 
 impl TeleprompterWindow {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        crate::theme::bind_window(window, cx);
+        let theme = Theme::for_window(window, cx, true);
+        Self::with_theme(theme, window, cx)
+    }
+
+    fn with_theme(theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let state = TeleprompterState::load();
         let save = Rc::new(RefCell::new(PendingSave {
             state: state.clone(),
@@ -236,11 +259,15 @@ impl TeleprompterWindow {
             cx.defer(crate::app_windows::teleprompter_closed);
             true
         });
+        let quit_events = cx.on_app_quit(|this, _| {
+            this.save_task = None;
+            this.save.borrow_mut().flush();
+            async {}
+        });
 
         let script_input = cx.new(|cx| {
             let mut input = ui::TextInputState::multi_line(window, cx);
             input.set_text(state.script.clone(), cx);
-            input.set_placeholder("Paste or type your script\u{2026}");
             input
         });
         let script_events = cx.subscribe_in(
@@ -278,9 +305,8 @@ impl TeleprompterWindow {
             window.refresh();
         });
 
-        crate::theme::bind_window(window, cx);
         Self {
-            theme: Theme::for_window(window, cx, true),
+            theme,
             state,
             settings_open: false,
             playback_state,
@@ -290,6 +316,7 @@ impl TeleprompterWindow {
             script_input,
             _script_events: script_events,
             _recording_events: recording_events,
+            _quit_events: quit_events,
             speed_track: Rc::new(Cell::new(None)),
             opacity_track: Rc::new(Cell::new(None)),
             dragging: None,
@@ -406,13 +433,8 @@ impl TeleprompterWindow {
         if !self.has_script() || maximum <= 1. {
             return;
         }
-        // `playbackPosition = element.scrollTop`: a wheel scroll between two
-        // plays moves gpui's offset, not ours, so playback resumes from where
-        // the script actually is.
-        self.position = (-f32::from(self.scroll.offset().y)).clamp(0., maximum);
-        // `if (element.scrollTop >= maximumScroll - 1) element.scrollTop = 0`
-        if self.position >= maximum - 1. {
-            self.position = 0.;
+        self.position = playback_resume_position(f32::from(self.scroll.offset().y), maximum);
+        if self.position == 0. {
             self.apply_scroll();
         }
         self.settings_open = false;
@@ -566,6 +588,9 @@ fn stepped(fraction: f32, minimum: f32, maximum: f32, step: f32) -> f32 {
 impl Render for TeleprompterWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_appearance(window, cx);
+        self.script_input.update(cx, |input, _| {
+            input.set_placeholder(tr::dialog::teleprompter::placeholder())
+        });
         let theme = self.theme;
 
         div()
@@ -583,7 +608,8 @@ impl Render for TeleprompterWindow {
             .when_some(theme.teleprompter_shell_border(), |this, color| {
                 this.border_1().border_color(color)
             })
-            .font_family("Geist")
+            .font_family(crate::theme::UI_FONT)
+            .locale_font()
             // `body { font-weight: 500 }` (`ui-solid/src/main.css:189-192`).
             .font_weight(FontWeight::MEDIUM)
             .text_color(Hsla::from(theme.gray_12))
@@ -651,9 +677,9 @@ impl TeleprompterWindow {
                             .text_color(Hsla::from(theme.gray_9)),
                     )
                     .child(if self.playback_state.recording_paused {
-                        "Scrolling paused with recording"
+                        tr::dialog::teleprompter::paused()
                     } else {
-                        "This window is hidden from Cap recordings"
+                        tr::dialog::teleprompter::hidden()
                     }),
             );
 
@@ -857,7 +883,9 @@ impl TeleprompterWindow {
                             .text_right()
                             .text_size(px(10.))
                             .text_color(Hsla::from(theme.gray_9))
-                            .child(format!("{} wpm", self.state.words_per_minute)),
+                            .child(tr::dialog::teleprompter::words_per_minute(
+                                self.state.words_per_minute,
+                            )),
                     ),
             )
             .child(
@@ -1016,7 +1044,7 @@ impl TeleprompterWindow {
                 .child(self.render_setting_toggle(
                     "cue-markers",
                     "icons/chevron-right.svg",
-                    "Cue markers",
+                    tr::dialog::teleprompter::cue_markers(),
                     self.state.show_cue_markers,
                     cx.listener(|this, _, window, cx| {
                         this.state.show_cue_markers = !this.state.show_cue_markers;
@@ -1027,7 +1055,7 @@ impl TeleprompterWindow {
                 .child(self.render_setting_toggle(
                     "mirror",
                     "icons/flip-horizontal-2.svg",
-                    "Mirror text",
+                    tr::dialog::teleprompter::mirror(),
                     self.state.mirror,
                     cx.listener(|this, _, window, cx| {
                         // Persisted, but inert: this gpui rev has no flip
@@ -1069,6 +1097,7 @@ impl TeleprompterWindow {
                     .flex()
                     .flex_row()
                     .items_center()
+                    .min_w_0()
                     .gap(px(8.))
                     .child(
                         svg()
@@ -1077,7 +1106,7 @@ impl TeleprompterWindow {
                             .flex_shrink_0()
                             .text_color(Hsla::from(theme.gray_10)),
                     )
-                    .child(label),
+                    .child(div().min_w_0().truncate().child(label)),
             )
             // `<Toggle size="sm">` on bare glass.
             .child(ui::Toggle::glass(
@@ -1092,6 +1121,44 @@ impl TeleprompterWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn quitting_flushes_debounced_script_and_settings(cx: &mut gpui::TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("store");
+        std::fs::write(
+            &path,
+            r#"{"teleprompter":{"script":"Saved script.","futureSetting":true},"otherSection":{"keep":true}}"#,
+        )
+        .unwrap();
+        store::set_test_tauri_store_path(Some(path.clone()));
+        cx.update(|cx| {
+            RecordingSession::init(cx);
+        });
+        let view = {
+            let cx = cx.add_empty_window();
+            let view = cx.update(|window, cx| {
+                cx.new(|cx| TeleprompterWindow::with_theme(Theme::light(), window, cx))
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.type_script(" New ending. 中文 👋", window, cx);
+                view.change_font_size(FONT_SIZE_STEP, window, cx);
+            });
+            view
+        };
+        cx.quit();
+        drop(view);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        store::set_test_tauri_store_path(None);
+        assert_eq!(
+            saved["teleprompter"]["script"],
+            "Saved script. New ending. 中文 👋"
+        );
+        assert_eq!(saved["teleprompter"]["fontSize"], 32.);
+        assert_eq!(saved["teleprompter"]["futureSetting"], true);
+        assert_eq!(saved["otherSection"]["keep"], true);
+    }
 
     #[test]
     fn recording_pause_preserves_manual_playback_intent() {
@@ -1183,6 +1250,23 @@ mod tests {
         assert_eq!(calculate_playback_speed(120., 3, 350), 120.);
         assert_eq!(advance_playback_position(90., 100., 1000., 1.), 100.);
         assert_eq!(advance_playback_position(-5., 100., 0., 1.), 0.);
+    }
+
+    /// Pausing keeps the scroll offset, so pressing play again picks up where
+    /// the script stopped; only a script that already reached the end goes
+    /// back to the top (https://github.com/CapSoftware/Cap/issues/2081).
+    #[test]
+    fn playback_resumes_where_it_was_paused() {
+        let maximum = 1000.;
+        let mut position = playback_resume_position(0., maximum);
+        assert_eq!(position, 0.);
+        for _ in 0..90 {
+            position = advance_playback_position(position, maximum, 40., 1. / 30.);
+        }
+        assert!(position > 100.);
+        assert_eq!(playback_resume_position(-position, maximum), position);
+        assert_eq!(playback_resume_position(-(maximum - 0.5), maximum), 0.);
+        assert_eq!(playback_resume_position(25., maximum), 0.);
     }
 
     /// The ranges snap to their steps and stay inside their bounds, which is

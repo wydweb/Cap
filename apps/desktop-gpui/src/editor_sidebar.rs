@@ -43,7 +43,7 @@ use std::{
 
 use cap_project::{
     AnimatedGradientParameter, BackgroundSource, BorderConfiguration, Color, CornerStyle,
-    DisplayNotch, NotchConfiguration, ProjectConfiguration, ShadowConfiguration,
+    DisplayNotch, NotchConfiguration, PaddingMode, ProjectConfiguration, ShadowConfiguration,
 };
 use gpui::{
     AnyElement, Bounds, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseDownEvent,
@@ -58,6 +58,7 @@ use crate::{
     editor_tabs::{AudioSlider, CameraSlider, CaptionSlider, CursorSlider, KeyboardSlider},
     editor_timeline::TrackKind,
     editor_window::EditorWindow,
+    i18n::tr,
     library,
     ui::{self, CollapsibleState, SliderTrack},
 };
@@ -138,6 +139,17 @@ pub const BACKGROUND_THEMES: [(&str, &str); 6] = [
     ("orange", "Orange"),
 ];
 
+pub fn background_theme_label(id: &str) -> &'static str {
+    match id {
+        "dark" => tr::editor::sidebar::wallpaper_theme::dark(),
+        "blue" => tr::editor::sidebar::wallpaper_theme::blue(),
+        "cities" => tr::editor::sidebar::wallpaper_theme::cities(),
+        "purple" => tr::editor::sidebar::wallpaper_theme::purple(),
+        "orange" => tr::editor::sidebar::wallpaper_theme::orange(),
+        _ => "macOS",
+    }
+}
+
 /// `BACKGROUND_COLORS` (`:259-277`). The last one is transparent and renders as
 /// a checkerboard rather than a swatch.
 pub const BACKGROUND_COLORS: [&str; 17] = [
@@ -188,6 +200,16 @@ pub const DEFAULT_GRADIENT_TO: Color = [255, 71, 102];
 /// `projectConfig.ts:18-19`.
 pub const DEFAULT_BACKGROUND_PADDING: f64 = 10.;
 pub const DEFAULT_BACKGROUND_ROUNDING: f64 = 7.5;
+
+/// Rounding seeded when a background first appears. Even padding is what new
+/// projects start with, so it gets the new-project corner; older projects
+/// keep the rounding they always got.
+pub fn default_background_rounding(mode: PaddingMode) -> f64 {
+    match mode {
+        PaddingMode::Even => cap_project::NEW_PROJECT_ROUNDING,
+        PaddingMode::Proportional => DEFAULT_BACKGROUND_ROUNDING,
+    }
+}
 /// `GradientEditor.tsx:39-40`.
 pub const DEFAULT_NOISE_SCALE: f32 = 3.;
 /// `BACKGROUND_IMAGE_EXTENSIONS` (`:250-257`).
@@ -196,6 +218,7 @@ pub const BACKGROUND_IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif",
 pub const CURRENT_DESKTOP_BACKGROUND_BASENAME: &str = "current-desktop-background";
 /// `recording.rs:92-93`.
 const DESKTOP_BACKGROUND_MAX_DIMENSION: u32 = 2560;
+#[cfg(target_os = "macos")]
 const DESKTOP_BACKGROUND_JPEG_QUALITY: u8 = 82;
 
 /// The sidebar's fallback border/shadow objects. The UI's numbers, **not**
@@ -265,8 +288,19 @@ impl SidebarTab {
         }
     }
 
-    /// The tab's own name. Used by the timeline's own logging and by the tests
-    /// that pin the rail's order; the rail itself is icon-only.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Background => tr::editor::sidebar::tab::background(),
+            Self::Camera => tr::editor::sidebar::tab::camera(),
+            Self::Audio => tr::editor::sidebar::tab::audio(),
+            Self::Cursor => tr::editor::sidebar::tab::cursor(),
+            Self::Keyboard => tr::editor::sidebar::tab::keyboard(),
+            Self::Captions => tr::editor::sidebar::tab::captions(),
+        }
+    }
+
+    /// The tab's own English name, which `CAP_GPUI_AUTO_SIDEBAR` matches
+    /// and the tests that pin the rail's order read.
     #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
@@ -309,13 +343,13 @@ impl SourceTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Desktop => "Desktop",
-            Self::Wallpaper => "Wallpaper",
-            Self::Image => "Image",
-            Self::Color => "Color",
-            Self::Gradient => "Gradient",
-            Self::AnimatedGradient => "Animated",
-            Self::None => "None",
+            Self::Desktop => tr::editor::sidebar::source::desktop(),
+            Self::Wallpaper => tr::editor::sidebar::source::wallpaper(),
+            Self::Image => tr::editor::sidebar::source::image(),
+            Self::Color => tr::editor::sidebar::source::color(),
+            Self::Gradient => tr::editor::sidebar::source::gradient(),
+            Self::AnimatedGradient => tr::editor::sidebar::source::animated(),
+            Self::None => tr::editor::sidebar::source::none(),
         }
     }
 }
@@ -510,35 +544,8 @@ fn wallpaper_dir_from(
     candidates.push(PathBuf::from(
         "/Applications/Cap.app/Contents/Resources/assets/backgrounds",
     ));
-    candidates.push(
-        manifest
-            .join("../desktop/src-tauri/assets/backgrounds")
-            .clean(),
-    );
+    candidates.push(manifest.join("assets/backgrounds"));
     candidates.into_iter().find(|path| path.is_dir())
-}
-
-/// `PathBuf::canonicalize` fails on a path that does not exist, and a `..`
-/// segment left in place reads badly in a log line, so the `../` is folded
-/// here instead.
-trait Clean {
-    fn clean(self) -> PathBuf;
-}
-
-impl Clean for PathBuf {
-    fn clean(self) -> PathBuf {
-        let mut out = PathBuf::new();
-        for component in self.components() {
-            match component {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
-                std::path::Component::CurDir => {}
-                other => out.push(other),
-            }
-        }
-        out
-    }
 }
 
 pub fn wallpaper_path(id: &str) -> Option<PathBuf> {
@@ -590,58 +597,40 @@ pub fn noise_opacity(intensity: f32) -> f32 {
 /// `noise_scale` itself (`layers/background.rs:251-299`), so the player shows
 /// the real thing.
 fn noise_texture(width: u32, height: u32, base_frequency: f32) -> Arc<RenderImage> {
-    let mut rgba = image::RgbaImage::new(width.max(1), height.max(1));
-    for (x, y, pixel) in rgba.enumerate_pixels_mut() {
-        let value = fractal_noise(x as f32 * base_frequency, y as f32 * base_frequency, 0);
-        let alpha = fractal_noise(x as f32 * base_frequency, y as f32 * base_frequency, 7);
-        let level = (value.clamp(0., 1.) * 255.) as u8;
-        // BGRA, gpui's atlas order.
-        *pixel = image::Rgba([level, level, level, (alpha.clamp(0., 1.) * 255.) as u8]);
-    }
+    let rgba = cap_gpui_kernels::texture::noise_texture_bgra(width, height, base_frequency);
     Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
         rgba
     )]))
 }
 
-/// Four octaves, each twice the frequency and half the amplitude -- what
-/// `numOctaves="4"` means.
-fn fractal_noise(x: f32, y: f32, seed: u32) -> f32 {
-    fractal_noise_octaves(x, y, seed, 4)
+#[derive(Default)]
+struct NoiseCache {
+    current: Option<(i32, Arc<RenderImage>)>,
+    retired: Vec<Arc<RenderImage>>,
 }
 
-/// The same, at whatever `numOctaves` the call site's `feTurbulence` declares.
-/// The colour-grade previews' grain is `numOctaves="2"`
-/// (`colorCorrection.ts:56`).
-pub(crate) fn fractal_noise_octaves(x: f32, y: f32, seed: u32, octaves: u32) -> f32 {
-    let (mut value, mut amplitude, mut total, mut frequency) = (0., 1., 0., 1.);
-    for octave in 0..octaves {
-        value += amplitude * value_noise(x * frequency, y * frequency, seed + octave);
-        total += amplitude;
-        amplitude *= 0.5;
-        frequency *= 2.;
+impl NoiseCache {
+    fn image(&mut self, scale: f32) -> Arc<RenderImage> {
+        let key = scale.round() as i32;
+        if let Some((cached, image)) = &self.current
+            && *cached == key
+        {
+            return image.clone();
+        }
+        let image = noise_texture(
+            GRADIENT_PREVIEW_WIDTH as u32,
+            GRADIENT_PREVIEW_HEIGHT as u32,
+            noise_base_frequency(scale),
+        );
+        if let Some((_, previous)) = self.current.replace((key, image.clone())) {
+            self.retired.push(previous);
+        }
+        image
     }
-    value / total
-}
 
-fn value_noise(x: f32, y: f32, seed: u32) -> f32 {
-    let (x0, y0) = (x.floor(), y.floor());
-    let (fx, fy) = (x - x0, y - y0);
-    // Smoothstep, as the spec's interpolant is smooth rather than linear.
-    let (sx, sy) = (fx * fx * (3. - 2. * fx), fy * fy * (3. - 2. * fy));
-    let (x0, y0) = (x0 as i32, y0 as i32);
-    let corner = |dx: i32, dy: i32| lattice(x0 + dx, y0 + dy, seed);
-    let top = corner(0, 0) + sx * (corner(1, 0) - corner(0, 0));
-    let bottom = corner(0, 1) + sx * (corner(1, 1) - corner(0, 1));
-    top + sy * (bottom - top)
-}
-
-fn lattice(x: i32, y: i32, seed: u32) -> f32 {
-    let mut hash = (x as u32)
-        .wrapping_mul(374_761_393)
-        .wrapping_add((y as u32).wrapping_mul(668_265_263))
-        .wrapping_add(seed.wrapping_mul(2_246_822_519));
-    hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
-    f32::from((hash ^ (hash >> 16)) as u16) / 65_535.
+    fn take_retired(&mut self) -> Vec<Arc<RenderImage>> {
+        std::mem::take(&mut self.retired)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -670,6 +659,31 @@ pub enum BgSlider {
 }
 
 impl BgSlider {
+    /// Whether this slider writes a field
+    /// [`crate::editor_timeline::TimelineModel::build`] or
+    /// [`crate::editor_timeline::TrackLanes::from_project`] reads. The match
+    /// is exhaustive so a new slider has to make the choice explicitly.
+    pub(crate) fn changes_timeline_model(self) -> bool {
+        match self {
+            Self::Blur
+            | Self::Padding
+            | Self::Rounding
+            | Self::MotionBlur
+            | Self::BorderWidth
+            | Self::BorderOpacity
+            | Self::NotchWidth
+            | Self::NotchHeight
+            | Self::NotchX
+            | Self::Shadow
+            | Self::ShadowSize
+            | Self::ShadowOpacity
+            | Self::ShadowBlur
+            | Self::GradientAngle
+            | Self::GradientNoise
+            | Self::GradientGrain => false,
+        }
+    }
+
     /// `minValue` / `maxValue` / `step`, per call site. `NotchX`'s maximum is
     /// `notchXMax()` and therefore not constant; it is patched in by
     /// [`EditorWindow::slider_limits`].
@@ -715,6 +729,7 @@ pub enum SliderKey {
     Caption(CaptionSlider),
     Keyboard(KeyboardSlider),
     Panel(PanelSlider, usize),
+    VoiceEq(crate::editor_voice_eq::VoiceEqSlider),
 }
 
 /// Which colour the open `NSColorPanel` is editing.
@@ -748,6 +763,9 @@ pub enum ColorTarget {
     /// The right-hand stop of the horizontal gradient, only reachable while
     /// `gradient_color` is set.
     TextGradient(usize),
+    /// A shape's stroke and fill, per shape index.
+    ShapeStroke(usize),
+    ShapeFill(usize),
 }
 
 impl ColorTarget {
@@ -778,6 +796,11 @@ pub struct SidebarState {
     pub audio_enhancement_default: bool,
     pub audio_enhancement_error: Option<String>,
     pub(crate) style_target: Option<(usize, StyleGroup)>,
+    /// Set while `EditorWindow::with_style_controls` has swapped the scoped
+    /// project into place. Controls rendered inside that scope read it through
+    /// `style_control_project`, which would otherwise clone the whole project
+    /// again for every slider and swatch on the page.
+    style_scoped: bool,
     pub(crate) image_import_error: Option<String>,
     pub(crate) image_asset_status: Option<(String, bool)>,
     animated_gradient: animated_gradient::AnimatedGradientState,
@@ -808,13 +831,11 @@ pub struct SidebarState {
     pads: std::cell::RefCell<HashMap<PadKey, SliderTrack>>,
     /// The live pad drag, and whether it is holding a `history.pause()`.
     pub pad_drag: Option<PadKey>,
+    pub voice_eq: crate::editor_voice_eq::VoiceEqView,
 
     /// `ColorCorrectionSection`'s `adjustOpen` signal -- one per instance, so
     /// the Background tab's and the Camera tab's open independently.
     grade_adjust: [CollapsibleState; 2],
-    /// The nine preset tiles, generated once for the process. The catalogue is
-    /// static, so nothing can invalidate them.
-    pub(crate) grade_previews: std::cell::RefCell<HashMap<&'static str, Arc<RenderImage>>>,
     /// The camera tab's own `ShadowSettings` reveal, and the cursor tab's
     /// `KCollapsible open={!project.cursor.raw}` physics panel.
     pub camera_shadow_open: CollapsibleState,
@@ -835,7 +856,7 @@ pub struct SidebarState {
     /// The gradient preview's grain, cached by the grain-scale step it was
     /// generated for -- regenerating 42k pixels of noise on every frame of a
     /// slider drag would be the one expensive thing in this panel.
-    noise: std::cell::RefCell<Option<(i32, Arc<RenderImage>)>>,
+    noise: std::cell::RefCell<NoiseCache>,
 
     /// The open `KSelect`'s menu, if any -- one slot for every select in the
     /// sidebar, the settings window's `Menu.popup()` stand-in.
@@ -898,6 +919,7 @@ impl SidebarState {
             audio_enhancement_default: crate::store::studio_sound_by_default(),
             audio_enhancement_error: None,
             style_target: None,
+            style_scoped: false,
             image_import_error: None,
             image_asset_status: None,
             animated_gradient: animated_gradient::AnimatedGradientState::new(),
@@ -916,15 +938,15 @@ impl SidebarState {
             tracks: std::cell::RefCell::new(HashMap::new()),
             pads: std::cell::RefCell::new(HashMap::new()),
             pad_drag: None,
+            voice_eq: crate::editor_voice_eq::VoiceEqView::default(),
             grade_adjust: [CollapsibleState::new(false), CollapsibleState::new(false)],
-            grade_previews: std::cell::RefCell::new(HashMap::new()),
             camera_shadow_open: CollapsibleState::new(false),
             cursor_physics_open: CollapsibleState::new(!config.cursor.raw),
             cursor_ripple_open: CollapsibleState::new(config.cursor.ripple.enabled),
             cursor_previews: std::cell::RefCell::new(BTreeMap::new()),
             cursor_scale: 2.,
             panel_sections: std::cell::RefCell::new(HashMap::new()),
-            noise: std::cell::RefCell::new(None),
+            noise: std::cell::RefCell::default(),
             menu: None,
             caption_model: "best",
             caption_language: "auto",
@@ -953,19 +975,16 @@ impl SidebarState {
 
     /// The grain texture for a grain-scale value, generated once per step.
     fn noise_image(&self, scale: f32) -> Arc<RenderImage> {
-        let key = scale.round() as i32;
-        if let Some((cached, image)) = self.noise.borrow().as_ref()
-            && *cached == key
-        {
-            return image.clone();
+        self.noise.borrow_mut().image(scale)
+    }
+
+    /// Evicts the grain textures earlier steps of a slider drag left in the
+    /// window's atlas. The panel is built without a `&mut Window`, so they
+    /// are queued there and released from `render` on the next frame.
+    pub(crate) fn release_retired_images(&self, window: &mut Window) {
+        for image in self.noise.borrow_mut().take_retired() {
+            let _ = window.drop_image(image);
         }
-        let image = noise_texture(
-            GRADIENT_PREVIEW_WIDTH as u32,
-            GRADIENT_PREVIEW_HEIGHT as u32,
-            noise_base_frequency(scale),
-        );
-        *self.noise.borrow_mut() = Some((key, image.clone()));
-        image
     }
 
     /// The stored track rect, without creating one -- the pointer maths reads
@@ -1043,7 +1062,12 @@ impl EditorWindow {
 
     /// The tab rail's click: clear any selection, then switch tab and put the
     /// scroll body back to the top (`:632-650`).
-    fn select_sidebar_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select_sidebar_tab(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = SidebarTab::ALL.get(index).copied() else {
             return;
         };
@@ -1080,6 +1104,32 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.edit_background_inner(true, reason, change, window, cx);
+    }
+
+    /// [`Self::edit_background`] for edits that cannot change the timeline
+    /// model or its lanes -- the background tab's sliders and the
+    /// animated-gradient add/remove/stop/reset edits, whose fields
+    /// [`crate::editor_timeline::TimelineModel::build`] and
+    /// [`crate::editor_timeline::TrackLanes::from_project`] do not read.
+    fn edit_background_without_timeline(
+        &mut self,
+        reason: &'static str,
+        change: impl FnOnce(&mut ProjectConfiguration) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_background_inner(false, reason, change, window, cx);
+    }
+
+    fn edit_background_inner(
+        &mut self,
+        rebuild_timeline: bool,
+        reason: &'static str,
+        change: impl FnOnce(&mut ProjectConfiguration) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.project_ready() {
             return;
         }
@@ -1094,7 +1144,11 @@ impl EditorWindow {
         if !self.apply_control_change(change) {
             return;
         }
-        self.project_changed(window, cx);
+        if rebuild_timeline {
+            self.project_changed(window, cx);
+        } else {
+            self.project_changed_without_timeline(window, cx);
+        }
         self.remember_animated_gradient_selection(previous_animated_gradient, window, cx);
         self.note_sidebar_edit(reason);
     }
@@ -1110,6 +1164,31 @@ impl EditorWindow {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut ProjectConfiguration) -> bool,
     ) {
+        self.edit_project_with_rebuild(true, reason, window, cx, change);
+    }
+
+    /// [`Self::edit_project`] for edits that cannot change the timeline model.
+    pub(crate) fn edit_project_without_timeline(
+        &mut self,
+        reason: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut ProjectConfiguration) -> bool,
+    ) {
+        self.edit_project_with_rebuild(false, reason, window, cx, change);
+    }
+
+    /// The shared project write. `rebuild_timeline` is true for edits that
+    /// touch a field [`crate::editor_timeline::TimelineModel::build`] or
+    /// [`crate::editor_timeline::TrackLanes::from_project`] reads.
+    pub(crate) fn edit_project_with_rebuild(
+        &mut self,
+        rebuild_timeline: bool,
+        reason: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut ProjectConfiguration) -> bool,
+    ) {
         if !self.project_ready() {
             return;
         }
@@ -1117,7 +1196,11 @@ impl EditorWindow {
         if !self.apply_control_change(change) {
             return;
         }
-        self.project_changed(window, cx);
+        if rebuild_timeline {
+            self.project_changed(window, cx);
+        } else {
+            self.project_changed_without_timeline(window, cx);
+        }
         self.note_project_edit(reason);
     }
 
@@ -1222,6 +1305,7 @@ impl EditorWindow {
             SliderKey::Caption(slider) => slider.limits(),
             SliderKey::Keyboard(slider) => slider.limits(),
             SliderKey::Panel(slider, index) => self.panel_slider_limits(slider, index),
+            SliderKey::VoiceEq(slider) => slider.limits(),
         }
     }
 
@@ -1251,6 +1335,7 @@ impl EditorWindow {
             SliderKey::Caption(slider) => slider.read(&project),
             SliderKey::Keyboard(slider) => slider.read(&project),
             SliderKey::Panel(slider, index) => self.panel_slider_value(slider, index),
+            SliderKey::VoiceEq(slider) => self.voice_eq_slider_value(slider),
         }
     }
 
@@ -1284,6 +1369,7 @@ impl EditorWindow {
             SliderKey::Panel(slider, index) => {
                 self.apply_panel_slider(slider, index, value, window, cx)
             }
+            SliderKey::VoiceEq(slider) => self.apply_voice_eq_slider(slider, value, window, cx),
         }
     }
 
@@ -1363,7 +1449,8 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) {
         let base = self.notch_base();
-        self.edit_background(
+        self.edit_background_inner(
+            slider.changes_timeline_model(),
             "slider",
             |project| {
                 let background = &mut project.background;
@@ -1503,6 +1590,21 @@ impl EditorWindow {
         if (value - self.slider_value(slider)).abs() < f32::EPSILON {
             return;
         }
+        self.apply_slider(slider, value, window, cx);
+    }
+
+    pub(crate) fn bench_slider_press(&mut self, slider: SliderKey) {
+        let history = &mut self.history;
+        self.sidebar.slider_drag.begin(slider, || history.pause());
+    }
+
+    pub(crate) fn bench_slider_move(
+        &mut self,
+        slider: SliderKey,
+        value: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.apply_slider(slider, value, window, cx);
     }
 
@@ -1745,6 +1847,18 @@ impl EditorWindow {
                 .as_ref()
                 .and_then(|timeline| timeline.text_segments.get(index))
                 .and_then(|segment| segment.gradient_color.clone()),
+            ColorTarget::ShapeStroke(index) => self
+                .project
+                .timeline
+                .as_ref()
+                .and_then(|timeline| timeline.shape_segments.get(index))
+                .map(|segment| segment.stroke_color.clone()),
+            ColorTarget::ShapeFill(index) => self
+                .project
+                .timeline
+                .as_ref()
+                .and_then(|timeline| timeline.shape_segments.get(index))
+                .map(|segment| segment.fill_color.clone()),
             _ => None,
         }
     }
@@ -1892,6 +2006,24 @@ impl EditorWindow {
                     true
                 })
             }
+            ColorTarget::ShapeStroke(index) => {
+                self.edit_shape_segment("shape-stroke-color", index, window, cx, move |segment| {
+                    if segment.stroke_color == hex {
+                        return false;
+                    }
+                    segment.stroke_color = hex;
+                    true
+                })
+            }
+            ColorTarget::ShapeFill(index) => {
+                self.edit_shape_segment("shape-fill-color", index, window, cx, move |segment| {
+                    if segment.fill_color == hex {
+                        return false;
+                    }
+                    segment.fill_color = hex;
+                    true
+                })
+            }
             _ => {}
         }
     }
@@ -1943,22 +2075,7 @@ fn decode_scaled_rgba(path: &Path, max: u32) -> Option<image::RgbaImage> {
 }
 
 fn decode_jpeg_thumbnail(bytes: &[u8], max: u32) -> Option<(image::DynamicImage, u32, u32)> {
-    let mut decoder = jpeg_decoder::Decoder::new(bytes);
-    decoder.read_info().ok()?;
-    let info = decoder.info()?;
-    let requested = max.clamp(1, u16::MAX as u32) as u16;
-    let (width, height) = decoder.scale(requested, requested).ok()?;
-    let pixels = decoder.decode().ok()?;
-    let decoded = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => image::DynamicImage::ImageRgb8(
-            image::RgbImage::from_raw(width as u32, height as u32, pixels)?,
-        ),
-        jpeg_decoder::PixelFormat::L8 => image::DynamicImage::ImageLuma8(
-            image::GrayImage::from_raw(width as u32, height as u32, pixels)?,
-        ),
-        _ => return None,
-    };
-    Some((decoded, info.width as u32, info.height as u32))
+    crate::jpeg_thumbnail::decode_jpeg_thumbnail(bytes, |_, _| (max, max))
 }
 
 /// [`decode_scaled_rgba`] in gpui's BGRA order.
@@ -1971,8 +2088,9 @@ const WALLPAPER_TILE_MAX: u32 = 128;
 
 /// One wallpaper tile, through the persistent cache. The bundled assets are
 /// immutable in practice, so after the first-ever run every theme switch is
-/// eighteen ~3KB JPEG reads instead of eighteen 4000x2500 decodes; the mtime
-/// in the key still invalidates if an app update ever replaces them.
+/// eighteen ~3KB JPEG reads instead of eighteen 4000x2500 decodes; the
+/// version (mtime plus length) in the key still invalidates if an app update
+/// ever replaces them.
 pub(crate) fn decode_wallpaper_thumbnail(id: &str) -> Option<Arc<RenderImage>> {
     let path = wallpaper_path(id)?;
     // Ids are catalogue paths ("macOS/tahoe-dusk-min"); flattened so the key
@@ -2001,31 +2119,38 @@ pub(crate) fn decode_wallpaper_thumbnail(id: &str) -> Option<Arc<RenderImage>> {
 /// re-encoding to JPEG at quality 82. The `sips` path matters -- macOS ships
 /// HEIC wallpapers the `image` crate cannot decode.
 fn write_desktop_background_snapshot(source: &Path, output: &Path) -> Result<(), String> {
-    let needs_downscale = image::image_dimensions(source).is_ok_and(|(width, height)| {
-        width > DESKTOP_BACKGROUND_MAX_DIMENSION || height > DESKTOP_BACKGROUND_MAX_DIMENSION
-    });
-
-    let mut command = std::process::Command::new("sips");
-    command
-        .arg("-s")
-        .arg("format")
-        .arg("jpeg")
-        .arg("-s")
-        .arg("formatOptions")
-        .arg(DESKTOP_BACKGROUND_JPEG_QUALITY.to_string());
-    if needs_downscale {
-        command
-            .arg("-Z")
-            .arg(DESKTOP_BACKGROUND_MAX_DIMENSION.to_string());
-    }
-    if let Ok(output_status) = command.arg(source).arg("--out").arg(output).output()
-        && output_status.status.success()
+    #[cfg(target_os = "macos")]
     {
-        return Ok(());
+        let needs_downscale = image::image_dimensions(source).is_ok_and(|(width, height)| {
+            width > DESKTOP_BACKGROUND_MAX_DIMENSION || height > DESKTOP_BACKGROUND_MAX_DIMENSION
+        });
+
+        let mut command = std::process::Command::new("sips");
+        command
+            .arg("-s")
+            .arg("format")
+            .arg("jpeg")
+            .arg("-s")
+            .arg("formatOptions")
+            .arg(DESKTOP_BACKGROUND_JPEG_QUALITY.to_string());
+        if needs_downscale {
+            command
+                .arg("-Z")
+                .arg(DESKTOP_BACKGROUND_MAX_DIMENSION.to_string());
+        }
+        if let Ok(output_status) = command.arg(source).arg("--out").arg(output).output()
+            && output_status.status.success()
+        {
+            return Ok(());
+        }
     }
 
-    let decoded =
-        image::open(source).map_err(|err| format!("failed to decode desktop background: {err}"))?;
+    #[cfg(target_os = "linux")]
+    let decoded = crate::linux_wallpaper::decode_jpeg_xl(source)
+        .unwrap_or_else(|| cap_gpui_kernels::codec::decode_image_file(source));
+    #[cfg(not(target_os = "linux"))]
+    let decoded = cap_gpui_kernels::codec::decode_image_file(source);
+    let decoded = decoded.map_err(|err| format!("failed to decode desktop background: {err}"))?;
     let decoded = if decoded.width() > DESKTOP_BACKGROUND_MAX_DIMENSION
         || decoded.height() > DESKTOP_BACKGROUND_MAX_DIMENSION
     {
@@ -2037,9 +2162,7 @@ fn write_desktop_background_snapshot(source: &Path, output: &Path) -> Result<(),
     } else {
         decoded
     };
-    decoded
-        .to_rgb8()
-        .save_with_format(output, image::ImageFormat::Jpeg)
+    cap_gpui_kernels::codec::save_rgb_image(&decoded.to_rgb8(), output, image::ImageFormat::Jpeg)
         .map_err(|err| format!("failed to save desktop background: {err}"))
 }
 
@@ -2187,7 +2310,9 @@ impl EditorWindow {
     /// selected path.
     fn ensure_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.preview_path() else {
-            self.sidebar.preview = None;
+            if let Some((_, previous)) = self.sidebar.preview.take() {
+                let _ = window.drop_image(previous);
+            }
             return;
         };
         if self
@@ -2207,8 +2332,10 @@ impl EditorWindow {
                     .await
             };
             let Some(image) = decoded else { return };
-            this.update(cx, |this, cx| {
-                this.sidebar.preview = Some((target, image));
+            this.update_in(cx, |this, window, cx| {
+                if let Some((_, previous)) = this.sidebar.preview.replace((target, image)) {
+                    let _ = window.drop_image(previous);
+                }
                 cx.notify();
             })
             .ok();
@@ -2256,7 +2383,7 @@ impl EditorWindow {
                 changed = true;
             }
             if from_none && background.rounding == 0. {
-                background.rounding = DEFAULT_BACKGROUND_ROUNDING;
+                background.rounding = default_background_rounding(background.padding_mode);
                 changed = true;
             }
             changed
@@ -2365,7 +2492,7 @@ impl EditorWindow {
     /// goes through a task rather than the click's update, and the chosen file
     /// is copied into the app-data dir as `bg-<ts>-<name>` exactly as the
     /// `<input type="file">` handler does (`:2513-2541`).
-    fn pick_background_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn pick_background_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar.picking_image {
             return;
         }
@@ -2373,6 +2500,17 @@ impl EditorWindow {
         let style_target = self.sidebar.style_target;
         let style_fingerprint = self.style_target_fingerprint();
         self.sidebar.picker_task = Some(cx.spawn_in(window, async move |this, cx| {
+            #[cfg(target_os = "linux")]
+            let picked = crate::platform::open_file_panel_async(
+                &[(
+                    tr::editor::sidebar::source::image(),
+                    &BACKGROUND_IMAGE_EXTENSIONS[..],
+                )],
+                None,
+                cx,
+            )
+            .await;
+            #[cfg(not(target_os = "linux"))]
             let picked = cx
                 .update(|_, _| crate::platform::open_image_panel(&BACKGROUND_IMAGE_EXTENSIONS))
                 .ok()
@@ -2420,6 +2558,7 @@ impl EditorWindow {
                 }
                 match stored {
                     Ok(path) => {
+                        tracing::info!(path = %path.display(), "background image chosen");
                         this.edit_background(
                             "image",
                             |project| {
@@ -2445,7 +2584,11 @@ impl EditorWindow {
     }
 
     /// `importDesktopBackground` (`:2033-2052`).
-    fn import_desktop_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn import_desktop_background(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.sidebar.importing_desktop {
             return;
         }
@@ -2469,6 +2612,7 @@ impl EditorWindow {
                 }
                 match imported {
                     Ok(path) => {
+                        tracing::info!(path = %path.display(), "desktop wallpaper imported");
                         this.sidebar.desktop_background = Some(path.clone());
                         this.sidebar.source_tab = SourceTab::Desktop;
                         this.ensure_background_presentation(from_none);
@@ -2476,6 +2620,13 @@ impl EditorWindow {
                     }
                     Err(error) => {
                         tracing::error!("couldn't import your desktop wallpaper: {error}");
+                        cx.spawn(async move |_, _| {
+                            crate::platform::alert_dialog(
+                                tr::editor::sidebar::desktop_import_failed(),
+                                &error,
+                            );
+                        })
+                        .detach();
                     }
                 }
                 cx.notify();
@@ -2513,7 +2664,12 @@ impl EditorWindow {
             .into_iter()
             .map(|tab| {
                 let disabled = match tab {
-                    SidebarTab::Camera => !summary.is_some_and(|summary| summary.has_camera),
+                    // A recording without a camera can take a picture in its
+                    // place, unless it has no picture to show it over.
+                    SidebarTab::Camera => match summary {
+                        Some(summary) => !summary.has_camera && self.is_audio_only(),
+                        None => true,
+                    },
                     SidebarTab::Cursor => !summary.is_some_and(|summary| summary.has_cursor_data),
                     _ => false,
                 };
@@ -2522,7 +2678,7 @@ impl EditorWindow {
                 // the indicator is hidden (`:586-592, 667-677`).
                 ui::TabRailItem::new(
                     tab.icon(),
-                    tab.label(),
+                    tab.title(),
                     selection.is_none() && tab == selected_tab,
                     disabled,
                 )
@@ -2535,50 +2691,40 @@ impl EditorWindow {
                 this.select_sidebar_tab(*index, window, cx);
             }));
 
-        div()
-            .w(px(crate::editor_window::SIDEBAR_WIDTH))
-            .h_full()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .min_h_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .h_full()
-                    .overflow_hidden()
-                    .rounded(px(12.))
-                    .bg(self.panel_bg())
-                    .border_1()
-                    .border_color(self.card_line())
-                    .shadow(theme.editor.card_shadow())
-                    .child(rail)
-                    .children(self.sidebar.image_import_error.as_ref().map(|error| {
-                        div()
-                            .p(px(12.))
-                            .text_size(px(12.))
-                            .text_color(Hsla::from(theme.editor.text_1))
-                            .child(error.clone())
-                    }))
-                    .children(
-                        self.sidebar
-                            .picking_image
-                            .then(|| div().p(px(12.)).child("Importing image…")),
-                    )
-                    .child(if let Some((index, group)) = self.sidebar.style_target {
-                        self.render_style_group(index, group, cx)
-                    } else if self.audio_picker.is_some() {
-                        self.render_audio_library(cx)
-                    } else {
-                        match selection {
-                            Some(selection) => self.render_selection_panel(&selection, cx),
-                            None => self.render_tab_body(cx),
-                        }
-                    }),
-            )
+        // The panel card around it, and the switcher above the rail, are the
+        // root's (`crate::editor_side_panel`).
+        div().size_full().flex().flex_col().min_h_0().child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .child(rail)
+                .children(self.sidebar.image_import_error.as_ref().map(|error| {
+                    div()
+                        .p(px(12.))
+                        .text_size(px(12.))
+                        .text_color(Hsla::from(theme.editor.text_1))
+                        .child(error.clone())
+                }))
+                .children(self.sidebar.picking_image.then(|| {
+                    div()
+                        .p(px(12.))
+                        .child(tr::editor::sidebar::importing_image())
+                }))
+                .child(if let Some((index, group)) = self.sidebar.style_target {
+                    self.render_style_group(index, group, cx)
+                } else if self.audio_picker.is_some() {
+                    self.render_audio_library(cx)
+                } else {
+                    match selection {
+                        Some(selection) => self.render_selection_panel(&selection, cx),
+                        None => self.render_tab_body(cx),
+                    }
+                }),
+        )
     }
 
     /// The scroll region (`:679-692`): `custom-scroll overflow-x-hidden
@@ -2586,7 +2732,16 @@ impl EditorWindow {
     /// own `flex flex-col gap-6 p-4` inside it.
     fn render_tab_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let content: AnyElement = match self.sidebar.tab {
-            SidebarTab::Background => self.render_background_tab(cx).into_any_element(),
+            SidebarTab::Background => match self.render_audio_visuals_card(cx) {
+                Some(visuals) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(visuals)
+                    .child(self.render_background_tab(cx))
+                    .into_any_element(),
+                None => self.render_background_tab(cx).into_any_element(),
+            },
             SidebarTab::Camera => self.render_camera_tab(cx),
             SidebarTab::Audio => self.render_audio_tab(cx),
             SidebarTab::Cursor => self.render_cursor_tab(cx),
@@ -2594,10 +2749,11 @@ impl EditorWindow {
             SidebarTab::Captions => self.render_captions_tab(cx),
         };
 
+        // Block, not a flex column: its one child lays out the same, without
+        // the extra layout pass a flex column spends sizing it on every rebuild.
         div()
             .id("sidebar-scroll")
-            .flex()
-            .flex_col()
+            .block()
             .flex_1()
             .min_h_0()
             .overflow_x_hidden()
@@ -2649,22 +2805,23 @@ impl EditorWindow {
             .child(self.render_source_field(cx))
             .child(dashed_divider(Hsla::from(theme.editor.line)))
             .child(
-                ui::Field::section(&theme, "Layout").child(
+                ui::Field::section(&theme, tr::editor::sidebar::layout::title()).child(
                     div()
                         .flex()
                         .flex_col()
                         .child(self.slider_field(
-                            "Background Blur",
+                            tr::editor::sidebar::layout::background_blur(),
                             SliderKey::Bg(BgSlider::Blur),
                             "%",
                             cx,
                         ))
                         .child(self.slider_field(
-                            "Padding",
+                            tr::editor::sidebar::layout::padding(),
                             SliderKey::Bg(BgSlider::Padding),
                             "%",
                             cx,
                         ))
+                        .child(self.render_padding_mode(cx))
                         // The custom screen position row, shown only once the
                         // display has been dragged on the canvas (`:2656-2667`).
                         .children(background.display_position.map(|_| {
@@ -2676,14 +2833,16 @@ impl EditorWindow {
                                 .h(px(34.))
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(px(12.))
                                         .text_color(Hsla::from(theme.editor.text_2))
-                                        .child("Custom screen position (dragged on canvas)"),
+                                        .child(tr::editor::sidebar::layout::custom_position()),
                                 )
                                 .child(section_action(
                                     &theme,
                                     "reset-display-position",
-                                    "Reset",
+                                    tr::common::reset(),
                                     None,
                                     false,
                                     cx.listener(|this, _, window, cx| {
@@ -2701,7 +2860,7 @@ impl EditorWindow {
                                 .into_any_element()
                         }))
                         .child(self.slider_field(
-                            "Rounded Corners",
+                            tr::editor::sidebar::layout::rounded_corners(),
                             SliderKey::Bg(BgSlider::Rounding),
                             "%",
                             cx,
@@ -2709,7 +2868,7 @@ impl EditorWindow {
                         .child(self.render_corner_style(cx))
                         .children(self.sidebar.style_target.is_none().then(|| {
                             self.slider_field(
-                                "Motion Blur",
+                                tr::editor::sidebar::layout::motion_blur(),
                                 SliderKey::Bg(BgSlider::MotionBlur),
                                 "x100%",
                                 cx,
@@ -2744,7 +2903,7 @@ impl EditorWindow {
             .map(|item| ui::SegmentOption::new(item.label(), tab == item))
             .collect();
 
-        ui::Field::section(&theme, "Background")
+        ui::Field::section(&theme, tr::editor::sidebar::background::title())
             .value(section_action(
                 &theme,
                 "source-none",
@@ -2795,9 +2954,9 @@ impl EditorWindow {
         let theme = self.theme;
         let importing = self.sidebar.importing_desktop;
         let label = if importing {
-            "Importing..."
+            tr::editor::sidebar::desktop::importing()
         } else {
-            "Import desktop background"
+            tr::editor::sidebar::desktop::import()
         };
 
         match self.sidebar.desktop_background.clone() {
@@ -2822,7 +2981,7 @@ impl EditorWindow {
                     div()
                         .text_size(px(13.))
                         .text_color(Hsla::from(theme.editor.text_1))
-                        .child("Use the wallpaper from your desktop"),
+                        .child(tr::editor::sidebar::desktop::prompt()),
                 )
                 .child(
                     ui::EditorButton::plain(&theme, "import-desktop")
@@ -2884,9 +3043,9 @@ impl EditorWindow {
                                 .left_icon("icons/monitor-outline.svg")
                                 .icon_size(px(16.))
                                 .label(if importing {
-                                    "Importing..."
+                                    tr::editor::sidebar::desktop::importing()
                                 } else {
-                                    "Re-import"
+                                    tr::editor::sidebar::desktop::reimport()
                                 })
                                 .disabled(importing)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2940,7 +3099,7 @@ impl EditorWindow {
                         BACKGROUND_THEMES
                             .iter()
                             .enumerate()
-                            .map(|(index, (_, label))| {
+                            .map(|(index, (id, _))| {
                                 let selected = index == selected_theme;
                                 div()
                                     .id(SharedString::from(format!("wallpaper-theme-{index}")))
@@ -2961,7 +3120,7 @@ impl EditorWindow {
                                             .cursor_pointer()
                                             .hover(|this| this.bg(Hsla::from(theme.editor.ctl)))
                                     })
-                                    .child(*label)
+                                    .child(background_theme_label(id))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.sidebar.wallpaper_theme = index;
                                         this.ensure_wallpapers(window, cx);
@@ -3054,7 +3213,7 @@ impl EditorWindow {
                 .child(
                     div()
                         .text_color(Hsla::from(theme.editor.text_1))
-                        .child("Click to select or drag and drop image"),
+                        .child(tr::editor::sidebar::image::prompt()),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.pick_background_image(window, cx);
@@ -3298,14 +3457,14 @@ impl EditorWindow {
                     .items_end()
                     .child(self.render_gradient_stop(
                         "gradient-from",
-                        "From",
+                        tr::editor::sidebar::gradient::from(),
                         ColorTarget::GradientFrom,
                         from,
                         cx,
                     ))
                     .child(self.render_gradient_stop(
                         "gradient-to",
-                        "To",
+                        tr::editor::sidebar::gradient::to(),
                         ColorTarget::GradientTo,
                         to,
                         cx,
@@ -3317,13 +3476,13 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .child(self.slider_field(
-                        "Angle",
+                        tr::editor::sidebar::gradient::angle(),
                         SliderKey::Bg(BgSlider::GradientAngle),
                         "deg",
                         cx,
                     ))
                     .child(self.slider_field(
-                        "Noise",
+                        tr::editor::sidebar::gradient::noise(),
                         SliderKey::Bg(BgSlider::GradientNoise),
                         "%",
                         cx,
@@ -3331,7 +3490,7 @@ impl EditorWindow {
                     // Grain Scale appears only while noise is on (`:204-221`).
                     .children((noise > 0.).then(|| {
                         self.slider_field(
-                            "Grain Scale",
+                            tr::editor::sidebar::gradient::grain_scale(),
                             SliderKey::Bg(BgSlider::GradientGrain),
                             "%",
                             cx,
@@ -3476,16 +3635,55 @@ impl EditorWindow {
         let theme = self.theme;
         let current = self.project.background.rounding_type;
         let label = match current {
-            CornerStyle::Squircle => "Squircle",
-            CornerStyle::Rounded => "Rounded",
+            CornerStyle::Squircle => tr::editor::sidebar::corner::squircle(),
+            CornerStyle::Rounded => tr::editor::sidebar::corner::rounded(),
         };
 
-        ui::Field::inline(&theme, "Corner Style").child(div().w(px(150.)).child(self.menu_select(
-            crate::editor_tabs::SidebarMenu::BackgroundCornerStyle,
-            "corner-style",
-            label,
+        ui::Field::inline(&theme, tr::editor::sidebar::corner::title()).child(
+            div().w(px(150.)).child(self.menu_select(
+                crate::editor_tabs::SidebarMenu::BackgroundCornerStyle,
+                "corner-style",
+                label,
+                cx,
+            )),
+        )
+    }
+
+    fn render_padding_mode(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let label = match self.style_control_project().background.padding_mode {
+            PaddingMode::Even => tr::editor::tabs::padding::even(),
+            PaddingMode::Proportional => tr::editor::tabs::padding::proportional(),
+        };
+
+        ui::Field::inline(&theme, tr::editor::sidebar::layout::padding_style()).child(
+            div().w(px(150.)).child(self.menu_select(
+                crate::editor_tabs::SidebarMenu::BackgroundPaddingMode,
+                "padding-mode",
+                label,
+                cx,
+            )),
+        )
+    }
+
+    pub(crate) fn set_padding_mode(
+        &mut self,
+        mode: PaddingMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_background_without_timeline(
+            "padding-mode",
+            move |project| {
+                if project.background.padding_mode == mode {
+                    return false;
+                }
+                project.background.padding_mode = mode;
+                true
+            },
+            window,
             cx,
-        )))
+        );
     }
 
     fn render_border_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3498,7 +3696,7 @@ impl EditorWindow {
             .flex()
             .flex_col()
             .child(
-                ui::Field::inline(&theme, "Border").value(
+                ui::Field::inline(&theme, tr::editor::sidebar::border::title()).value(
                     ui::Toggle::plain(&theme, "border-enabled", enabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let next = !enabled;
@@ -3532,21 +3730,23 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .child(self.slider_field(
-                        "Border Width",
+                        tr::editor::sidebar::border::width(),
                         SliderKey::Bg(BgSlider::BorderWidth),
                         "px",
                         cx,
                     ))
                     .child(
-                        ui::Field::stacked(&theme, "Border Color").child(self.render_rgb_input(
-                            "border-color",
-                            ColorTarget::BorderColor,
-                            color,
-                            cx,
-                        )),
+                        ui::Field::stacked(&theme, tr::editor::sidebar::border::color()).child(
+                            self.render_rgb_input(
+                                "border-color",
+                                ColorTarget::BorderColor,
+                                color,
+                                cx,
+                            ),
+                        ),
                     )
                     .child(self.slider_field(
-                        "Border Opacity",
+                        tr::editor::sidebar::border::opacity(),
                         SliderKey::Bg(BgSlider::BorderOpacity),
                         "%",
                         cx,
@@ -3568,7 +3768,7 @@ impl EditorWindow {
             .flex()
             .flex_col()
             .child(
-                ui::Field::inline(&theme, "MacBook notch").value(
+                ui::Field::inline(&theme, tr::editor::sidebar::notch::title()).value(
                     ui::Toggle::plain(&theme, "notch-enabled", enabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             let next = !enabled;
@@ -3605,26 +3805,22 @@ impl EditorWindow {
                             .pt(px(4.))
                             .text_size(px(12.))
                             .text_color(Hsla::from(theme.editor.text_2))
-                            .child(
-                                "Draws a MacBook notch over the recording. Recordings made \
-                                 on a Mac with a notch use their own measurements; \
-                                 otherwise start from the size below and adjust to match.",
-                            ),
+                            .child(tr::editor::sidebar::notch::description()),
                     )
                     .child(self.slider_field(
-                        "Notch Width",
+                        tr::editor::sidebar::notch::width(),
                         SliderKey::Bg(BgSlider::NotchWidth),
                         "pct",
                         cx,
                     ))
                     .child(self.slider_field(
-                        "Notch Height",
+                        tr::editor::sidebar::notch::height(),
                         SliderKey::Bg(BgSlider::NotchHeight),
                         "pct",
                         cx,
                     ))
                     .child(self.slider_field(
-                        "Notch Position",
+                        tr::editor::sidebar::notch::position(),
                         SliderKey::Bg(BgSlider::NotchX),
                         "pct",
                         cx,
@@ -3640,7 +3836,12 @@ impl EditorWindow {
         div()
             .flex()
             .flex_col()
-            .child(self.slider_field("Shadow", SliderKey::Bg(BgSlider::Shadow), "%", cx))
+            .child(self.slider_field(
+                tr::editor::sidebar::shadow::title(),
+                SliderKey::Bg(BgSlider::Shadow),
+                "%",
+                cx,
+            ))
             // `ShadowSettings` (`ShadowSettings.tsx:37-86`): its own trigger
             // row with a rotating chevron, over three sliders.
             .child(
@@ -3650,7 +3851,7 @@ impl EditorWindow {
                     .child(disclosure_row(
                         &theme,
                         "shadow-advanced",
-                        "Advanced shadow settings",
+                        tr::editor::sidebar::shadow::advanced(),
                         open,
                         cx.listener(|this, _, window, cx| {
                             this.sidebar.shadow_open.toggle();
@@ -3663,19 +3864,19 @@ impl EditorWindow {
                             .flex()
                             .flex_col()
                             .child(self.slider_field(
-                                "Size",
+                                tr::editor::sidebar::shadow::shadow_size(),
                                 SliderKey::Bg(BgSlider::ShadowSize),
                                 "",
                                 cx,
                             ))
                             .child(self.slider_field(
-                                "Opacity",
+                                tr::editor::sidebar::shadow::opacity(),
                                 SliderKey::Bg(BgSlider::ShadowOpacity),
                                 "",
                                 cx,
                             ))
                             .child(self.slider_field(
-                                "Blur",
+                                tr::editor::sidebar::shadow::blur(),
                                 SliderKey::Bg(BgSlider::ShadowBlur),
                                 "",
                                 cx,
@@ -3850,6 +4051,9 @@ pub(crate) fn format_slider_value(value: f32, unit: &str) -> String {
         "pct" => format!("{:.1}%", value * 100.),
         // The ripple duration's `${v.toFixed(2)}s`.
         "secs" => format!("{value:.2}s"),
+        "log2hz" => crate::editor_voice_eq::format_hz(value.exp2()),
+        "sdb" => crate::editor_voice_eq::format_gain(value),
+        "q" => crate::i18n::decimal(format!("{value:.2}")),
         unit => format!("{value:.1}{unit}"),
     }
 }
@@ -4090,6 +4294,7 @@ impl EditorWindow {
             "text" => TrackKind::Text,
             "caption" => TrackKind::Caption,
             "mask" => TrackKind::Mask,
+            "shape" => TrackKind::Shape,
             "audio" => TrackKind::Audio,
             "keyboard" => TrackKind::Keyboard,
             "scene" => TrackKind::Scene,
@@ -4119,6 +4324,24 @@ impl EditorWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_grain_step_retires_the_old_texture_for_atlas_eviction() {
+        let mut noise = NoiseCache::default();
+        let first = noise.image(20.);
+        assert!(Arc::ptr_eq(&noise.image(20.2), &first));
+        assert!(noise.take_retired().is_empty());
+
+        let second = noise.image(35.);
+        let third = noise.image(50.);
+        assert!(!Arc::ptr_eq(&second, &first));
+        let retired = noise.take_retired();
+        assert_eq!(retired.len(), 2);
+        assert!(Arc::ptr_eq(&retired[0], &first));
+        assert!(Arc::ptr_eq(&retired[1], &second));
+        assert!(noise.take_retired().is_empty());
+        assert!(Arc::ptr_eq(&noise.image(50.), &third));
+    }
 
     #[test]
     fn the_catalogue_matches_the_source() {
@@ -4385,9 +4608,9 @@ pub(crate) enum StyleGroup {
 impl StyleGroup {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Background => "Background & frame",
-            Self::Camera => "Camera",
-            Self::Cursor => "Cursor",
+            Self::Background => tr::editor::sidebar::style_group::background(),
+            Self::Camera => tr::editor::sidebar::style_group::camera(),
+            Self::Cursor => tr::editor::sidebar::style_group::cursor(),
         }
     }
 
@@ -4471,6 +4694,12 @@ impl EditorWindow {
     }
 
     pub(crate) fn style_control_project(&self) -> std::borrow::Cow<'_, ProjectConfiguration> {
+        // `with_style_controls` already replaced `self.project` with the scoped
+        // configuration, so inside its closure the override is in place and a
+        // second clone would only copy the copy.
+        if self.sidebar.style_scoped {
+            return std::borrow::Cow::Borrowed(&self.project);
+        }
         let Some((index, group)) = self.sidebar.style_target else {
             return std::borrow::Cow::Borrowed(&self.project);
         };
@@ -4504,12 +4733,20 @@ impl EditorWindow {
     }
 
     pub(crate) fn with_style_controls<R>(&mut self, render: impl FnOnce(&mut Self) -> R) -> R {
+        // A nested scope would see the outer override through the flag and
+        // silently render with it, so callers must enter one scope at a time.
+        debug_assert!(
+            !self.sidebar.style_scoped,
+            "with_style_controls must not nest"
+        );
         let std::borrow::Cow::Owned(scoped) = self.style_control_project() else {
             return render(self);
         };
         // Existing controls read the project while building their elements. Restore the base before any event can publish or save it.
         let base = std::mem::replace(&mut self.project, scoped);
+        self.sidebar.style_scoped = true;
         let result = render(self);
+        self.sidebar.style_scoped = false;
         self.project = base;
         result
     }
@@ -4576,12 +4813,15 @@ impl EditorWindow {
                             .gap(px(8.))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .child(svg().path(group.icon()).size(px(16.)))
-                            .child(format!("Style {} · {}", index + 1, group.label())),
+                            .child(tr::editor::sidebar::style_group::title(
+                                index + 1,
+                                group.label(),
+                            )),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
-                            .child("Editing this segment only. Global settings are unchanged."),
+                            .child(tr::editor::sidebar::style_group::editing_note()),
                     )
                     .child(
                         div()
@@ -4595,7 +4835,7 @@ impl EditorWindow {
                                     .items_center()
                                     .gap(px(4.))
                                     .child(svg().path("icons/arrow-left.svg").size(px(14.)))
-                                    .child("Back to Style"),
+                                    .child(tr::editor::sidebar::style_group::back()),
                             )
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.end_field_edit(cx);

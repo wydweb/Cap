@@ -190,11 +190,7 @@ export const onlineClassroomToolsContent: SeoPageContent = {
 		],
 	},
 
-	video: {
-		url: "/videos/online-classroom-tools-demo.mp4",
-		thumbnail: "/videos/online-classroom-tools-thumbnail.png",
-		alt: "Cap screen recorder demonstration for online classroom teaching",
-	},
+	video: {},
 
 	cta: {
 		title: "Ready to Transform Your Online Teaching Experience?",

@@ -3,8 +3,7 @@
 import { LogoSpinner } from "@cap/ui";
 import { calculateStrokeDashoffset, getProgressCircleConfig } from "@cap/utils";
 import type { Video } from "@cap/web-domain";
-import { faPlay } from "@fortawesome/free-solid-svg-icons";
-import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
+import { faPlay } from "@fortawesome/free-solid-svg-icons/faPlay";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
 import { AlertTriangleIcon, InfoIcon } from "lucide-react";
@@ -14,20 +13,36 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { retryVideoProcessing } from "@/actions/video/retry-processing";
+import { FontAwesomeIcon } from "@/components/FontAwesomeIcon";
+import type { ShareCallToAction } from "@/lib/share-call-to-action";
 import CommentStamp from "./CommentStamp";
+import { CallToActionOverlay } from "./call-to-action/CallToActionOverlay";
 import { bindCaptionTrackCueText } from "./caption-tracks";
 import { resolveInitialPlaybackUrl } from "./initial-playback-url";
 import {
-	AVC_LEVEL_IOS_HARDWARE_CEILING,
+	capturePlayback,
+	createSourceRefreshBudget,
+	holdDisplayedTime,
+	isMediaLoadError,
+	isSignedMediaUrl,
+	type PlaybackSnapshot,
+	signedUrlRefreshDueAt,
+	sourceMayHaveExpired,
+	trackPlaybackIntent,
+	whenSourceRefreshDue,
+} from "./media-source-refresh";
+import {
 	createLevelPatchedMp4ObjectUrl,
 	isIosSafari,
-	probeAvcLevelFromUrl,
+	probeAvcFromUrl,
+	shouldPatchAvcLevelForIos,
 } from "./mp4-level-patch";
 import {
 	type ResolvedPlaybackSource,
 	resolvePlaybackSource,
 	shouldFallbackToRawPlaybackSource,
 } from "./playback-source";
+import { replayMissedMediaEvents } from "./replay-missed-media-events";
 import {
 	canRetryFailedProcessing,
 	getUploadFailureMessage,
@@ -35,7 +50,7 @@ import {
 	shouldReloadPlaybackAfterUploadCompletes,
 	type UploadProgress,
 } from "./upload-progress";
-import { VideoPreviewGif } from "./VideoPreviewGif";
+import { VideoPoster, VideoPreviewGif } from "./VideoPreviewGif";
 import {
 	MediaPlayer,
 	MediaPlayerCaptions,
@@ -95,14 +110,19 @@ interface CaptionOption {
 interface Props {
 	videoSrc: string;
 	initialPlaybackUrl?: Promise<string | null>;
+	// The same signed MP4 URL, resolved on the server so the <video> is in the
+	// HTML and loads before hydration. Only set for Cap's own CDN.
+	serverPlaybackUrl?: string | null;
 	rawFallbackSrc?: string;
 	videoId: Video.VideoId;
 	chaptersSrc: string;
 	captionsSrc: string;
 	disableCaptions?: boolean;
+	captionsInitiallyOff?: boolean;
 	videoRef: React.RefObject<HTMLVideoElement | null>;
 	mediaPlayerClassName?: string;
 	autoplay?: boolean;
+	muted?: boolean;
 	enableCrossOrigin?: boolean;
 	hasActiveUpload: boolean | undefined;
 	blockPlaybackDuringProcessing?: boolean;
@@ -139,19 +159,44 @@ interface Props {
 	showPlaybackStatusBadge?: boolean;
 	showFloatingVolumeControl?: boolean;
 	onUploadComplete?: () => void;
+	callToAction?: ShareCallToAction | null;
+	posterUrl?: string | null;
+}
+
+const FRAME_COVER_LEAD_MS = 100;
+
+type HeldTimeRef = { current: (() => void) | null };
+
+function replaceHeldTime(
+	ref: HeldTimeRef,
+	video: HTMLVideoElement,
+	time: number,
+) {
+	const previous = ref.current;
+	ref.current = holdDisplayedTime(video, time);
+	previous?.();
+}
+
+function releaseHeldTime(ref: HeldTimeRef) {
+	const release = ref.current;
+	ref.current = null;
+	release?.();
 }
 
 export function CapVideoPlayer({
 	videoSrc,
 	initialPlaybackUrl,
+	serverPlaybackUrl = null,
 	rawFallbackSrc,
 	videoId,
 	chaptersSrc,
 	captionsSrc,
 	disableCaptions,
+	captionsInitiallyOff = false,
 	videoRef,
 	mediaPlayerClassName,
 	autoplay = false,
+	muted = false,
 	enableCrossOrigin = false,
 	hasActiveUpload,
 	blockPlaybackDuringProcessing = false,
@@ -176,16 +221,22 @@ export function CapVideoPlayer({
 	showPlaybackStatusBadge = false,
 	showFloatingVolumeControl = false,
 	onUploadComplete,
+	callToAction = null,
+	posterUrl = null,
 }: Props) {
 	const [currentCue, setCurrentCue] = useState<string>("");
 	const [controlsVisible, setControlsVisible] = useState(false);
 	const [mainControlsVisible, setMainControlsVisible] = useState(false);
-	const [toggleCaptions, setToggleCaptions] = useState(true);
+	const [toggleCaptions, setToggleCaptions] = useState(!captionsInitiallyOff);
 	const [showPlayButton, setShowPlayButton] = useState(false);
 	const [videoLoaded, setVideoLoaded] = useState(false);
 	const [hasPlayedOnce, setHasPlayedOnce] = useState(false);
 	const [isMobile, setIsMobile] = useState(false);
 	const [hasError, setHasError] = useState(false);
+	const [
+		isRefreshingInitialPlaybackSource,
+		setIsRefreshingInitialPlaybackSource,
+	] = useState(false);
 	const [isRetryingProcessing, setIsRetryingProcessing] = useState(false);
 	const [playerDuration, setPlayerDuration] = useState(fallbackDuration ?? 0);
 	const [preferredSource, setPreferredSource] = useState<"mp4" | "raw">("mp4");
@@ -194,9 +245,19 @@ export function CapVideoPlayer({
 		null,
 	);
 	const queryClient = useQueryClient();
+	// A server-rendered source has already used the initial URL, so a refetch
+	// after a media error goes straight to the playlist route and raw fallback.
 	const initialPlaybackUrlUsed = useRef<Promise<string | null> | undefined>(
-		undefined,
+		serverPlaybackUrl ? initialPlaybackUrl : undefined,
 	);
+	const hasRetriedInitialPlaybackSource = useRef(false);
+	const initialPlaybackSourceRetryPending = useRef(false);
+	const playbackToRestore = useRef<
+		(PlaybackSnapshot & { sourceUrl: string; loadStarted?: true }) | null
+	>(null);
+	const signedSourceRefreshes = useRef(createSourceRefreshBudget());
+	const sourceObtainedAt = useRef(Date.now());
+	const heldTime = useRef<(() => void) | null>(null);
 
 	useEffect(() => {
 		const checkMobile = () => {
@@ -262,6 +323,16 @@ export function CapVideoPlayer({
 						preferredSource,
 					});
 				},
+		initialData:
+			serverPlaybackUrl && preferredSource === "mp4"
+				? {
+						url: serverPlaybackUrl,
+						type: "mp4",
+						supportsCrossOrigin: enableCrossOrigin,
+						fromInitialUrl: true,
+						fromServer: true,
+					}
+				: undefined,
 		refetchOnWindowFocus: false,
 		staleTime: Number.POSITIVE_INFINITY,
 		retry: false,
@@ -275,11 +346,18 @@ export function CapVideoPlayer({
 		setShowPlayButton(false);
 		setPreferredSource("mp4");
 		setHasTriedRawFallback(false);
+		hasRetriedInitialPlaybackSource.current = false;
+		initialPlaybackSourceRetryPending.current = false;
+		playbackToRestore.current = null;
+		releaseHeldTime(heldTime);
+		signedSourceRefreshes.current = createSourceRefreshBudget();
+		setIsRefreshingInitialPlaybackSource(false);
 	}, [videoSrc, rawFallbackSrc]);
 
 	useEffect(() => {
 		const resolvedUrl = resolvedSrc.data?.url;
 		const resolvedType = resolvedSrc.data?.type;
+		sourceObtainedAt.current = Date.now();
 
 		setIosLevelPatchedUrl((previous) => {
 			if (previous) URL.revokeObjectURL(previous);
@@ -302,13 +380,12 @@ export function CapVideoPlayer({
 		let createdUrl: string | null = null;
 
 		(async () => {
-			const observedLevel = await probeAvcLevelFromUrl(resolvedUrl, {
+			const probe = await probeAvcFromUrl(resolvedUrl, {
 				signal: controller.signal,
 			});
 
 			if (cancelled) return;
-			if (observedLevel === null) return;
-			if (observedLevel <= AVC_LEVEL_IOS_HARDWARE_CEILING) return;
+			if (!shouldPatchAvcLevelForIos(probe)) return;
 
 			const patched = await createLevelPatchedMp4ObjectUrl(resolvedUrl, {
 				signal: controller.signal,
@@ -335,8 +412,86 @@ export function CapVideoPlayer({
 		};
 	}, [resolvedSrc.data?.url, resolvedSrc.data?.type]);
 
+	const currentSourceUrl = resolvedSrc.data?.url;
+	const currentSourceType = resolvedSrc.data?.type;
+	useEffect(() => {
+		const video = videoRef.current;
+		if (
+			!video ||
+			!currentSourceUrl ||
+			!currentSourceType ||
+			iosLevelPatchedUrl ||
+			!isSignedMediaUrl(currentSourceUrl)
+		)
+			return;
+		const dueAt = signedUrlRefreshDueAt(currentSourceUrl);
+		if (dueAt === null) return;
+		const intent = trackPlaybackIntent(video);
+		const stopDueCheck = whenSourceRefreshDue(video, dueAt, async () => {
+			if (initialPlaybackSourceRetryPending.current) return false;
+			const fresh = await resolvePlaybackSource({
+				videoSrc,
+				rawFallbackSrc,
+				enableCrossOrigin,
+				preferredSource,
+			});
+			if (
+				!fresh ||
+				fresh.type !== currentSourceType ||
+				fresh.url === currentSourceUrl ||
+				videoRef.current !== video ||
+				initialPlaybackSourceRetryPending.current ||
+				playbackToRestore.current
+			)
+				return false;
+			// Safari can take a frame or two to show a newly drawn canvas, so the
+			// still goes up before the source is swapped out from under it.
+			replaceHeldTime(heldTime, video, video.currentTime);
+			const coverHold = heldTime.current;
+			await new Promise((resolve) => setTimeout(resolve, FRAME_COVER_LEAD_MS));
+			if (
+				videoRef.current !== video ||
+				initialPlaybackSourceRetryPending.current
+			) {
+				if (heldTime.current === coverHold) releaseHeldTime(heldTime);
+				return false;
+			}
+			replaceHeldTime(heldTime, video, video.currentTime);
+			const snapshot = capturePlayback(video, intent.isPlaying());
+			playbackToRestore.current = { ...snapshot, sourceUrl: currentSourceUrl };
+			if (!snapshot.wasPlaying) video.autoplay = false;
+			setIsRefreshingInitialPlaybackSource(true);
+			queryClient.setQueryData(
+				[
+					"resolvedSrc",
+					videoSrc,
+					rawFallbackSrc,
+					enableCrossOrigin,
+					preferredSource,
+				],
+				fresh,
+			);
+			return true;
+		});
+		return () => {
+			stopDueCheck();
+			intent.stop();
+		};
+	}, [
+		currentSourceType,
+		currentSourceUrl,
+		enableCrossOrigin,
+		iosLevelPatchedUrl,
+		preferredSource,
+		queryClient,
+		rawFallbackSrc,
+		videoRef,
+		videoSrc,
+	]);
+
 	useEffect(() => {
 		return () => {
+			releaseHeldTime(heldTime);
 			setIosLevelPatchedUrl((previous) => {
 				if (previous) URL.revokeObjectURL(previous);
 				return null;
@@ -422,6 +577,21 @@ export function CapVideoPlayer({
 		if (!video || resolvedSrc.isPending) return;
 
 		const handleLoadedData = () => {
+			if (resolvedSrc.data?.url !== playbackToRestore.current?.sourceUrl) {
+				signedSourceRefreshes.current.markLoaded();
+			}
+			if (isRefreshingInitialPlaybackSource) {
+				const restore = playbackToRestore.current;
+				if (
+					restore &&
+					resolvedSrc.data?.url !== restore.sourceUrl &&
+					!video.seeking &&
+					Math.abs(video.currentTime - restore.time) < 0.25
+				) {
+					finishPlaybackSourceRestore();
+				}
+				return;
+			}
 			setVideoLoaded(true);
 			setHasError(false);
 			if (!hasPlayedOnce) {
@@ -430,6 +600,10 @@ export function CapVideoPlayer({
 		};
 
 		const handleCanPlay = () => {
+			if (isRefreshingInitialPlaybackSource) {
+				handleLoadedData();
+				return;
+			}
 			setVideoLoaded(true);
 			setHasError(false);
 			if (!hasPlayedOnce) {
@@ -441,7 +615,92 @@ export function CapVideoPlayer({
 			setHasPlayedOnce(true);
 		};
 
+		const refreshPlaybackSource = (
+			sourceUrl: string,
+			sourceType: ResolvedPlaybackSource["type"],
+			keepPlayerVisible: boolean,
+		) => {
+			initialPlaybackSourceRetryPending.current = true;
+			const snapshot = capturePlayback(video, playbackIntent.isPlaying());
+			playbackToRestore.current = { ...snapshot, sourceUrl };
+			replaceHeldTime(heldTime, video, snapshot.time);
+			// A viewer who paused stays paused; the autoplay attribute would start
+			// the new source on its own.
+			if (keepPlayerVisible && !snapshot.wasPlaying) video.autoplay = false;
+			setIsRefreshingInitialPlaybackSource(true);
+			setHasError(false);
+			if (!keepPlayerVisible) {
+				setVideoLoaded(false);
+				setShowPlayButton(false);
+			}
+			// The playlist route can sign the same URL again within a second, so a
+			// retry that changes nothing moves on to the raw upload.
+			const stopRetrying = () => {
+				playbackToRestore.current = null;
+				releaseHeldTime(heldTime);
+				setIsRefreshingInitialPlaybackSource(false);
+				if (
+					shouldFallbackToRawPlaybackSource(
+						sourceType,
+						rawFallbackSrc,
+						hasTriedRawFallback,
+					)
+				) {
+					setHasTriedRawFallback(true);
+					setPreferredSource("raw");
+					setVideoLoaded(false);
+					setHasError(false);
+					setShowPlayButton(false);
+					return;
+				}
+				setHasError(true);
+			};
+			void resolvedSrc
+				.refetch()
+				.then((result) => {
+					if (
+						!result.data ||
+						result.data.url === playbackToRestore.current?.sourceUrl
+					) {
+						stopRetrying();
+					}
+				})
+				.catch(stopRetrying)
+				.finally(() => {
+					initialPlaybackSourceRetryPending.current = false;
+				});
+		};
+
 		const handleError = () => {
+			if (initialPlaybackSourceRetryPending.current) return;
+			const sourceUrl = resolvedSrc.data?.url;
+			const sourceType = resolvedSrc.data?.type;
+			// A signed URL refused after the page sat open has expired; signing it
+			// again resumes where the viewer was.
+			if (
+				sourceUrl &&
+				sourceType &&
+				!video.currentSrc.startsWith("blob:") &&
+				isSignedMediaUrl(sourceUrl) &&
+				isMediaLoadError(video.error) &&
+				sourceMayHaveExpired(sourceObtainedAt.current) &&
+				signedSourceRefreshes.current.tryStart()
+			) {
+				refreshPlaybackSource(sourceUrl, sourceType, hasPlayedOnce);
+				return;
+			}
+			// A server-rendered source never ran the client probe, so its failure
+			// takes the path a failed probe would: playlist route, then raw.
+			if (
+				(!rawFallbackSrc || resolvedSrc.data?.fromServer) &&
+				resolvedSrc.data?.fromInitialUrl &&
+				sourceUrl &&
+				!hasRetriedInitialPlaybackSource.current
+			) {
+				hasRetriedInitialPlaybackSource.current = true;
+				refreshPlaybackSource(sourceUrl, "mp4", false);
+				return;
+			}
 			if (
 				shouldFallbackToRawPlaybackSource(
 					resolvedSrc.data?.type,
@@ -457,24 +716,89 @@ export function CapVideoPlayer({
 				return;
 			}
 
+			playbackToRestore.current = null;
+			releaseHeldTime(heldTime);
+			setIsRefreshingInitialPlaybackSource(false);
 			setHasError(true);
 		};
 
 		const cleanupCaptionTracks = bindCaptionTrackCueText(video, setCurrentCue);
+		const playbackIntent = trackPlaybackIntent(video);
+		const finishPlaybackSourceRestore = () => {
+			const restore = playbackToRestore.current;
+			if (!restore) return;
+			playbackToRestore.current = null;
+			setIsRefreshingInitialPlaybackSource(false);
+			setVideoLoaded(true);
+			setHasError(false);
+			video.playbackRate = restore.playbackRate;
+			if (restore.wasPlaying) void video.play().catch(() => undefined);
+			releaseHeldTime(heldTime);
+		};
 
 		const handleLoadedMetadataWithTracks = () => {
+			const restore = playbackToRestore.current;
+			if (
+				isRefreshingInitialPlaybackSource &&
+				restore &&
+				resolvedSrc.data?.url !== restore.sourceUrl
+			) {
+				const duration = video.duration;
+				const time = Number.isFinite(duration)
+					? Math.min(restore.time, Math.max(0, duration - 0.1))
+					: restore.time;
+				restore.time = time;
+				if (time > 0) {
+					try {
+						video.currentTime = time;
+						return;
+					} catch {
+						finishPlaybackSourceRestore();
+						return;
+					}
+				}
+				finishPlaybackSourceRestore();
+				return;
+			}
+			if (isRefreshingInitialPlaybackSource) return;
 			setVideoLoaded(true);
 			setHasError(false);
 			if (!hasPlayedOnce) {
 				setShowPlayButton(true);
 			}
 		};
+		const handleSeeked = () => {
+			const restore = playbackToRestore.current;
+			if (
+				isRefreshingInitialPlaybackSource &&
+				restore &&
+				resolvedSrc.data?.url !== restore.sourceUrl
+			) {
+				finishPlaybackSourceRestore();
+			}
+		};
+
+		// A pause once the new source starts loading is the viewer or another
+		// player stopping this one, so the restore must not resume it; the
+		// browser's own pause for a failed load arrives before that.
+		const handleRestoreLoadStart = () => {
+			const restore = playbackToRestore.current;
+			if (restore && video.currentSrc !== restore.sourceUrl)
+				restore.loadStarted = true;
+		};
+		const handleRestorePause = () => {
+			const restore = playbackToRestore.current;
+			if (restore?.loadStarted) restore.wasPlaying = false;
+		};
 
 		video.addEventListener("loadeddata", handleLoadedData);
 		video.addEventListener("canplay", handleCanPlay);
 		video.addEventListener("loadedmetadata", handleLoadedMetadataWithTracks);
+		video.addEventListener("seeked", handleSeeked);
 		video.addEventListener("play", handlePlay);
 		video.addEventListener("error", handleError as EventListener);
+		video.addEventListener("loadstart", handleRestoreLoadStart);
+		video.addEventListener("pause", handleRestorePause);
 
 		if (video.readyState === 4) {
 			handleLoadedData();
@@ -485,20 +809,36 @@ export function CapVideoPlayer({
 			video.removeEventListener("canplay", handleCanPlay);
 			video.removeEventListener("play", handlePlay);
 			video.removeEventListener("error", handleError as EventListener);
+			video.removeEventListener("seeked", handleSeeked);
+			video.removeEventListener("loadstart", handleRestoreLoadStart);
+			video.removeEventListener("pause", handleRestorePause);
 			video.removeEventListener(
 				"loadedmetadata",
 				handleLoadedMetadataWithTracks,
 			);
 			cleanupCaptionTracks();
+			playbackIntent.stop();
 		};
 	}, [
 		hasPlayedOnce,
 		hasTriedRawFallback,
+		isRefreshingInitialPlaybackSource,
 		rawFallbackSrc,
+		resolvedSrc.data?.fromInitialUrl,
+		resolvedSrc.data?.fromServer,
 		resolvedSrc.data?.type,
+		resolvedSrc.data?.url,
+		resolvedSrc.refetch,
 		resolvedSrc.isPending,
 		videoRef.current,
 	]);
+
+	const isServerRenderedSource = Boolean(resolvedSrc.data?.fromServer);
+	useEffect(() => {
+		const video = videoRef.current;
+		if (!video || !isServerRenderedSource) return;
+		return replayMissedMediaEvents(video);
+	}, [isServerRenderedSource, videoRef]);
 
 	// The seek tooltip asks for a thumbnail on every render while the pointer is
 	// over the bar (per animation frame). The capture snapshots the *displayed*
@@ -711,30 +1051,41 @@ export function CapVideoPlayer({
 					</TooltipContent>
 				</Tooltip>
 			)}
-			<VideoPreviewGif
-				videoId={videoId}
-				preload={
-					!disablePreviewGif &&
-					!hasActiveUpload &&
-					!hasPlayedOnce &&
-					!showUploadFailureOverlay &&
-					!showPlaybackResolutionError
-				}
-				visible={
-					!disablePreviewGif &&
-					videoLoaded &&
-					!hasPlayedOnce &&
-					!showUploadFailureOverlay &&
-					!showPlaybackResolutionError &&
-					Boolean(resolvedSrc.data)
-				}
-			/>
+			{posterUrl ? (
+				<VideoPoster
+					src={posterUrl}
+					visible={
+						!hasPlayedOnce &&
+						!showUploadFailureOverlay &&
+						!showPlaybackResolutionError
+					}
+				/>
+			) : (
+				<VideoPreviewGif
+					videoId={videoId}
+					preload={
+						!disablePreviewGif &&
+						!hasActiveUpload &&
+						!hasPlayedOnce &&
+						!showUploadFailureOverlay &&
+						!showPlaybackResolutionError
+					}
+					visible={
+						!disablePreviewGif &&
+						videoLoaded &&
+						!hasPlayedOnce &&
+						!showUploadFailureOverlay &&
+						!showPlaybackResolutionError &&
+						Boolean(resolvedSrc.data)
+					}
+				/>
+			)}
 			{resolvedSrc.data && (
 				<MediaPlayerVideo
 					src={iosLevelPatchedUrl ?? resolvedSrc.data.url}
 					ref={videoRef}
 					onLoadedData={() => {
-						setVideoLoaded(true);
+						if (!isRefreshingInitialPlaybackSource) setVideoLoaded(true);
 					}}
 					onPlay={() => {
 						setShowPlayButton(false);
@@ -745,14 +1096,25 @@ export function CapVideoPlayer({
 					}
 					playsInline
 					autoPlay={autoplay}
+					muted={muted || undefined}
 				>
 					{chaptersSrc && <track default kind="chapters" src={chaptersSrc} />}
 					{captionsSrc && (
 						<track
 							key={captionsSrc}
-							label="English"
+							label={
+								availableCaptions.find(
+									(caption) => caption.code === captionLanguage,
+								)?.name ?? "Original"
+							}
 							kind="captions"
-							srcLang="en"
+							srcLang={
+								captionLanguage &&
+								captionLanguage !== "original" &&
+								captionLanguage !== "off"
+									? captionLanguage
+									: "en"
+							}
 							src={captionsSrc}
 						/>
 					)}
@@ -834,7 +1196,7 @@ export function CapVideoPlayer({
 							exit={{ opacity: 0, y: 10 }}
 							transition={{ duration: 0.2 }}
 							onClick={() => videoRef.current?.play()}
-							className="flex absolute inset-0 z-10 justify-center items-center m-auto bg-blue-500 rounded-full transition-colors transform cursor-pointer hover:bg-blue-600 size-12 xs:size-20 md:size-32"
+							className="player-brand-play flex absolute inset-0 z-10 justify-center items-center m-auto bg-blue-500 rounded-full transition-colors transform cursor-pointer hover:bg-blue-600 size-12 xs:size-20 md:size-32"
 						>
 							<FontAwesomeIcon
 								icon={faPlay}
@@ -870,9 +1232,21 @@ export function CapVideoPlayer({
 			)}
 			<MediaPlayerLoading />
 			{!isUploading &&
+				!isRefreshingInitialPlaybackSource &&
 				!showUploadFailureOverlay &&
 				!showPlaybackResolutionError && <MediaPlayerError />}
 			<MediaPlayerVolumeIndicator />
+			{callToAction &&
+				videoLoaded &&
+				!hasActiveProgress &&
+				!showUploadFailureOverlay &&
+				!showPlaybackResolutionError && (
+					<CallToActionOverlay
+						cta={callToAction}
+						videoId={videoId}
+						controlsDocked={externalTimeline && controlsPortalEl !== null}
+					/>
+				)}
 			{showFloatingVolumeControl &&
 				videoLoaded &&
 				!showUploadFailureOverlay &&

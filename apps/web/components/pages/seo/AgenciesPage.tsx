@@ -203,11 +203,7 @@ export const agenciesContent: SeoPageContent = {
 			},
 		],
 	},
-	video: {
-		url: "/videos/agencies-demo.mp4",
-		thumbnail: "/videos/agencies-thumbnail.png",
-		alt: "Cap screen recorder demonstration for agencies",
-	},
+	video: {},
 
 	useCasesTitle: "How Agencies Use Cap for Client Success",
 	useCasesDescription:

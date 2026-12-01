@@ -51,6 +51,8 @@ function makeDeps(config: {
 	orgMembership?: boolean;
 	spaceMembership?: boolean;
 	allowedEmailDomain?: Option.Option<string>;
+	viewerGrantEmail?: string;
+	linkOpenToAnyone?: boolean;
 }): VideosPolicyDeps {
 	const {
 		video,
@@ -59,6 +61,8 @@ function makeDeps(config: {
 		orgMembership = false,
 		spaceMembership = false,
 		allowedEmailDomain = Option.none<string>(),
+		viewerGrantEmail,
+		linkOpenToAnyone = false,
 	} = config;
 
 	return {
@@ -67,6 +71,8 @@ function makeDeps(config: {
 				Effect.succeed(
 					video ? Option.some([video, password] as const) : Option.none(),
 				),
+			hasViewerGrant: (_, email) => Effect.succeed(email === viewerGrantEmail),
+			isLinkOpenToAnyone: () => Effect.succeed(linkOpenToAnyone),
 		},
 		orgsRepo: {
 			membershipForVideo: () =>
@@ -483,6 +489,42 @@ describe("VideosPolicy.canView", () => {
 	});
 
 	describe("the contractor scenario", () => {
+		it("allows a named external viewer to watch a private video", async () => {
+			const deps = makeDeps({
+				video: makeVideo({ public: false }),
+				viewerGrantEmail: "guest@partner.com",
+			});
+			expect(await runCanView(deps, makeUser("guest@partner.com"))).toBe(
+				"allowed",
+			);
+			expect(await runCanView(deps, makeUser("other@partner.com"))).toBe(
+				"denied",
+			);
+			expect(await runCanView(deps, noUser)).toBe("denied");
+		});
+
+		it("lets a named viewer bypass the public link domain restriction", async () => {
+			const deps = makeDeps({
+				video: makeVideo({ public: true }),
+				viewerGrantEmail: "guest@partner.com",
+				allowedEmailDomain: Option.some("mycompany.com"),
+			});
+			expect(await runCanView(deps, makeUser("guest@partner.com"))).toBe(
+				"allowed",
+			);
+		});
+
+		it("still requires the recording password from an invited viewer", async () => {
+			const deps = makeDeps({
+				video: makeVideo({ public: false }),
+				password: Option.some("video-hash"),
+				viewerGrantEmail: "guest@partner.com",
+			});
+			expect(await runCanView(deps, makeUser("guest@partner.com"))).toBe(
+				"password",
+			);
+		});
+
 		it("contractor in space can access private video despite domain restriction", async () => {
 			const deps = makeDeps({
 				video: makeVideo({ public: false }),
@@ -654,6 +696,14 @@ describe("VideosPolicy.canViewLoaded", () => {
 			user: makeUser("bob@gmail.com"),
 		},
 		{
+			name: "named external viewer on a private video",
+			config: {
+				video: makeVideo({ public: false }),
+				viewerGrantEmail: "guest@partner.com",
+			},
+			user: makeUser("guest@partner.com"),
+		},
+		{
 			name: "anonymous viewer with a video password and no attachment",
 			config: { video: makeVideo(), password: Option.some("video-hash") },
 			user: noUser,
@@ -722,6 +772,7 @@ describe("VideosPolicy.canViewLoaded", () => {
 		const countingDeps: VideosPolicyDeps = {
 			...deps,
 			repo: {
+				...deps.repo,
 				getById: (id) => {
 					getByIdCalls += 1;
 					return deps.repo.getById(id);
@@ -738,5 +789,113 @@ describe("VideosPolicy.canViewLoaded", () => {
 			),
 		).toBe("denied");
 		expect(getByIdCalls).toBe(0);
+	});
+});
+
+describe("VideosPolicy.canView with a link opened to anyone", () => {
+	const restricted = Option.some("company.com");
+
+	it("lets an anonymous viewer through the email restriction", async () => {
+		const deps = makeDeps({
+			video: makeVideo({ public: true }),
+			allowedEmailDomain: restricted,
+			linkOpenToAnyone: true,
+		});
+
+		expect(await runCanView(deps, noUser)).toBe("allowed");
+	});
+
+	it("lets a signed-in viewer outside the restriction through", async () => {
+		const deps = makeDeps({
+			video: makeVideo({ public: true }),
+			allowedEmailDomain: restricted,
+			linkOpenToAnyone: true,
+		});
+
+		expect(await runCanView(deps, makeUser("alice@other.com"))).toBe("allowed");
+	});
+
+	it("still requires the password", async () => {
+		const deps = makeDeps({
+			video: makeVideo({ public: true }),
+			password: Option.some("video-hash"),
+			allowedEmailDomain: restricted,
+			linkOpenToAnyone: true,
+		});
+
+		expect(await runCanView(deps, noUser)).toBe("password");
+		expect(await runCanView(deps, noUser, ["video-hash"])).toBe("allowed");
+	});
+
+	it("never opens a private video", async () => {
+		const deps = makeDeps({
+			video: makeVideo({ public: false }),
+			allowedEmailDomain: restricted,
+			linkOpenToAnyone: true,
+		});
+
+		expect(await runCanView(deps, noUser)).toBe("denied");
+		expect(await runCanView(deps, makeUser("alice@other.com"))).toBe("denied");
+	});
+
+	it("keeps the restriction when the link is not opened", async () => {
+		const deps = makeDeps({
+			video: makeVideo({ public: true }),
+			allowedEmailDomain: restricted,
+		});
+
+		expect(await runCanView(deps, noUser)).toBe("denied");
+		expect(await runCanView(deps, makeUser("alice@other.com"))).toBe("denied");
+		expect(await runCanView(deps, makeUser("bob@company.com"))).toBe("allowed");
+	});
+
+	it("only looks the override up for viewers the restriction would turn away", async () => {
+		let lookups = 0;
+		const base = makeDeps({
+			video: makeVideo({ public: true }),
+			allowedEmailDomain: restricted,
+			viewerGrantEmail: "guest@other.com",
+		});
+		const deps: VideosPolicyDeps = {
+			...base,
+			repo: {
+				...base.repo,
+				isLinkOpenToAnyone: () => {
+					lookups += 1;
+					return Effect.succeed(false);
+				},
+			},
+		};
+		const unrestricted: VideosPolicyDeps = {
+			...deps,
+			orgsRepo: {
+				...deps.orgsRepo,
+				allowedEmailDomain: () => Effect.succeed(Option.none()),
+			},
+		};
+
+		await runCanView(deps, makeUser("bob@company.com"));
+		await runCanView(deps, makeUser("guest@other.com"));
+		await runCanView(deps, makeUser("owner@company.com", TEST_OWNER_ID));
+		await runCanView(unrestricted, noUser);
+		expect(lookups).toBe(0);
+
+		await runCanView(deps, noUser);
+		await runCanView(deps, makeUser("alice@other.com"));
+		expect(lookups).toBe(2);
+	});
+});
+
+describe("Video.isLinkOpenToAnyone", () => {
+	it.each([
+		[{ linkAccess: "anyone" }, { allowPublicLinkOverride: true }, true],
+		[{ linkAccess: "anyone" }, { allowPublicLinkOverride: false }, false],
+		[{ linkAccess: "anyone" }, {}, false],
+		[{ linkAccess: "anyone" }, null, false],
+		[{}, { allowPublicLinkOverride: true }, false],
+		[null, { allowPublicLinkOverride: true }, false],
+		[{ linkAccess: "restricted" }, { allowPublicLinkOverride: true }, false],
+	])("video %j in organization %j is %s", (video, organization, expected) => {
+		expect(Video.isLinkOpenToAnyone(video, organization)).toBe(expected);
 	});
 });

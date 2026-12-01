@@ -1,10 +1,15 @@
 use crate::{
     AudioFrame, AudioMuxer, Muxer, TaskPool, VideoFrame, VideoMuxer,
-    output_pipeline::{HealthSender, PipelineHealthEvent, emit_health},
+    output_pipeline::{
+        HealthSender, PipelineHealthEvent, emit_health,
+        frame_pacing::{FramePacer, Paced},
+        mjpeg::MjpegDecoder,
+    },
     screen_capture,
 };
 use anyhow::{Context, anyhow};
 use cap_enc_ffmpeg::aac::AACEncoder;
+use cap_enc_ffmpeg::hardware_crash::{HardwareEncoderSession, hardware_encoder_disabled};
 use cap_media_info::{AudioInfo, VideoInfo};
 use cap_timestamp::Timestamp;
 use futures::channel::oneshot;
@@ -12,14 +17,18 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{RecvTimeoutError, SyncSender, TrySendError, sync_channel},
+        atomic::AtomicBool,
+        mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::Duration,
 };
 use tracing::*;
 
 const DEFAULT_MUXER_BUFFER_SIZE: usize = 240;
+
+/// The direct Media Foundation encoder loads the same vendor transforms as
+/// FFmpeg's `h264_mf`, so it shares that name for crash recovery.
+const MEDIA_FOUNDATION_ENCODER: &str = "h264_mf";
 
 fn get_muxer_buffer_size() -> usize {
     std::env::var("CAP_MUXER_BUFFER_SIZE")
@@ -136,6 +145,7 @@ pub struct WindowsMuxerConfig {
     pub d3d_device: ID3D11Device,
     pub frame_rate: u32,
     pub bitrate_multiplier: f32,
+    pub video_bitrate: Option<u32>,
     pub output_size: Option<SizeInt32>,
     pub encoder_preferences: crate::capture_pipeline::EncoderPreferences,
     pub fragmented: bool,
@@ -227,6 +237,12 @@ impl Muxer for WindowsMuxer {
                         };
 
                         cap_enc_ffmpeg::h264::H264Encoder::builder(video_config)
+                            .with_bpp(cap_enc_ffmpeg::h264::H264EncoderBuilder::bpp_for_video_bitrate(
+                                cap_enc_ffmpeg::h264::H264EncoderBuilder::QUALITY_BPP,
+                                config.video_bitrate,
+                                &video_config,
+                                Some((fallback_width, fallback_height)),
+                            ))
                             .with_output_size(fallback_width, fallback_height)
                             .and_then(|builder| builder.build(&mut output_guard))
                             .map(either::Right)
@@ -242,13 +258,30 @@ impl Muxer for WindowsMuxer {
                         return fallback(None);
                     }
 
+                    if hardware_encoder_disabled(MEDIA_FOUNDATION_ENCODER) {
+                        return fallback(Some(
+                            "Media Foundation H264 disabled after it crashed Cap".to_string(),
+                        ));
+                    }
+
+                    let session = HardwareEncoderSession::begin(MEDIA_FOUNDATION_ENCODER);
                     match cap_enc_mediafoundation::H264Encoder::new_with_scaled_output(
                         &config.d3d_device,
                         config.pixel_format,
                         input_size,
                         output_size,
                         config.frame_rate,
-                        config.bitrate_multiplier,
+                        match config.video_bitrate {
+                            Some(video_bitrate) => {
+                                cap_enc_mediafoundation::video::bitrate_multiplier_for(
+                                    output_size.Width.max(0) as u32,
+                                    output_size.Height.max(0) as u32,
+                                    config.frame_rate,
+                                    video_bitrate,
+                                )
+                            }
+                            None => config.bitrate_multiplier,
+                        },
                     ) {
                         Ok(encoder) => {
                             if let Err(e) = encoder.validate() {
@@ -301,7 +334,7 @@ impl Muxer for WindowsMuxer {
                             };
 
                             match muxer {
-                                Ok(muxer) => Ok(either::Left((encoder, muxer))),
+                                Ok(muxer) => Ok(either::Left((encoder, muxer, session))),
                                 Err(err) => fallback(Some(err.to_string())),
                             }
                         }
@@ -334,73 +367,50 @@ impl Muxer for WindowsMuxer {
                     }
                 }
 
+                // Outlives the arm's encoder, so the encoder closes while it is
+                // still reported live.
+                let mut _media_foundation_session = None;
                 match encoder {
-                    either::Left((mut encoder, mut muxer)) => {
+                    either::Left((mut encoder, mut muxer, session)) => {
+                        _media_foundation_session = Some(session);
                         trace!("Running native encoder with frame pacing");
-                        let frame_interval = Duration::from_secs_f64(1.0 / config.frame_rate as f64);
+                        let mut pacer = FramePacer::new(config.frame_rate);
                         let mut last_texture: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> = None;
                         let mut first_timestamp: Option<Duration> = None;
-                        let mut last_timestamp: Option<Duration> = None;
                         let mut frame_count: u64 = 0;
                         let mut frames_reused: u64 = 0;
 
                         let result = encoder.run(
                             Arc::new(AtomicBool::default()),
-                            || {
-                                loop {
-                                    match video_rx.recv_timeout(frame_interval) {
-                                        Ok(Some((frame, timestamp))) => {
-                                            last_texture = Some(frame.texture().clone());
-                                            last_timestamp = Some(timestamp);
-                                        }
-                                        Ok(None) => {
-                                            trace!("End of stream signal received");
-                                            return Ok(None);
-                                        }
-                                        Err(RecvTimeoutError::Timeout) => {
-                                            if pause_flag.load(Ordering::Acquire) {
-                                                last_timestamp = None;
-                                                continue;
-                                            } else if let Some(last_ts) = last_timestamp {
-                                                let new_ts = last_ts.saturating_add(frame_interval);
-                                                last_timestamp = Some(new_ts);
-                                                frames_reused += 1;
-                                                if frames_reused.is_multiple_of(30) {
-                                                    debug!(
-                                                        frames_reused = frames_reused,
-                                                        frame_count = frame_count,
-                                                        "Frame pacing: reusing frames due to slow capture"
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        Err(RecvTimeoutError::Disconnected) => {
-                                            trace!("Channel disconnected");
-                                            return Ok(None);
-                                        }
+                            || loop {
+                                let (texture, timestamp) = match pacer.next(&video_rx, &pause_flag) {
+                                    Paced::Frame(frame, timestamp) => {
+                                        let texture = frame.texture().clone();
+                                        last_texture = Some(texture.clone());
+                                        (texture, timestamp)
                                     }
-
-                                    if let (Some(texture), Some(ts)) = (&last_texture, last_timestamp) {
-                                        let normalized_ts = normalize_timestamp(ts, &mut first_timestamp);
-                                        frame_count += 1;
-                                        let frame_time = duration_to_timespan(normalized_ts);
-                                        return Ok(Some((texture.clone(), frame_time)));
-                                    } else {
-                                        match video_rx.recv() {
-                                            Ok(Some((frame, timestamp))) => {
-                                                let texture = frame.texture().clone();
-                                                last_texture = Some(texture.clone());
-                                                last_timestamp = Some(timestamp);
-                                                let normalized_ts =
-                                                    normalize_timestamp(timestamp, &mut first_timestamp);
-                                                frame_count = 1;
-                                                let frame_time = duration_to_timespan(normalized_ts);
-                                                return Ok(Some((texture, frame_time)));
-                                            }
-                                            Ok(None) | Err(_) => return Ok(None),
+                                    Paced::Repeat(timestamp) => {
+                                        let Some(texture) = &last_texture else {
+                                            continue;
+                                        };
+                                        frames_reused += 1;
+                                        if frames_reused.is_multiple_of(30) {
+                                            debug!(
+                                                frames_reused = frames_reused,
+                                                frame_count = frame_count,
+                                                "Frame pacing: reusing frames due to slow capture"
+                                            );
                                         }
+                                        (texture.clone(), timestamp)
                                     }
-                                }
+                                    Paced::End => {
+                                        trace!("End of stream signal received");
+                                        return Ok(None);
+                                    }
+                                };
+                                let normalized_ts = normalize_timestamp(timestamp, &mut first_timestamp);
+                                frame_count += 1;
+                                return Ok(Some((texture, duration_to_timespan(normalized_ts))));
                             },
                             |output_sample| {
                                 let Ok(mut output) = output.lock() else {
@@ -438,63 +448,33 @@ impl Muxer for WindowsMuxer {
                     }
                     either::Right(mut encoder) => {
                         trace!("Running FFmpeg encoder with frame pacing");
-                        let frame_interval = Duration::from_secs_f64(1.0 / config.frame_rate as f64);
+                        let mut pacer = FramePacer::new(config.frame_rate);
                         let mut last_ffmpeg_frame: Option<ffmpeg::frame::Video> = None;
                         let mut first_timestamp: Option<Duration> = None;
-                        let mut last_timestamp: Option<Duration> = None;
 
                         loop {
-                            let (ffmpeg_frame, ts) = match video_rx.recv_timeout(frame_interval) {
-                                Ok(Some((frame, timestamp))) => {
-                                    last_timestamp = Some(timestamp);
-                                    match frame.as_ffmpeg() {
-                                        Ok(f) => {
-                                            last_ffmpeg_frame = Some(reference_video_frame(&f));
-                                            (Some(f), timestamp)
-                                        }
-                                        Err(e) => {
-                                            warn!("Failed to convert frame: {e:?}");
-                                            (
-                                                last_ffmpeg_frame
-                                                    .as_ref()
-                                                    .map(reference_video_frame),
-                                                timestamp,
-                                            )
-                                        }
+                            let (ffmpeg_frame, ts) = match pacer.next(&video_rx, &pause_flag) {
+                                Paced::Frame(frame, timestamp) => match frame.as_ffmpeg() {
+                                    Ok(f) => {
+                                        last_ffmpeg_frame = Some(reference_video_frame(&f));
+                                        (Some(f), timestamp)
                                     }
-                                }
-                                Ok(None) => break,
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if pause_flag.load(Ordering::Acquire) {
-                                        last_timestamp = None;
-                                        continue;
-                                    }
-                                    if let Some(last_ts) = last_timestamp {
-                                        let new_ts = last_ts.saturating_add(frame_interval);
-                                        last_timestamp = Some(new_ts);
+                                    Err(e) => {
+                                        warn!("Failed to convert frame: {e:?}");
                                         (
-                                            last_ffmpeg_frame
-                                                .as_ref()
-                                                .map(reference_video_frame),
-                                            new_ts,
+                                            last_ffmpeg_frame.as_ref().map(reference_video_frame),
+                                            timestamp,
                                         )
-                                    } else {
-                                        continue;
                                     }
-                                }
-                                Err(RecvTimeoutError::Disconnected) => break,
+                                },
+                                Paced::Repeat(timestamp) => (
+                                    last_ffmpeg_frame.as_ref().map(reference_video_frame),
+                                    timestamp,
+                                ),
+                                Paced::End => break,
                             };
 
                             let Some(ffmpeg_frame) = ffmpeg_frame else {
-                                match video_rx.recv() {
-                                    Ok(Some((frame, timestamp))) => {
-                                        last_timestamp = Some(timestamp);
-                                        if let Ok(f) = frame.as_ffmpeg() {
-                                            last_ffmpeg_frame = Some(f);
-                                        }
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
                                 continue;
                             };
 
@@ -843,6 +823,13 @@ impl Muxer for WindowsCameraMuxer {
                         return fallback(None);
                     }
 
+                    if hardware_encoder_disabled(MEDIA_FOUNDATION_ENCODER) {
+                        return fallback(Some(
+                            "Media Foundation H264 disabled after it crashed Cap".to_string(),
+                        ));
+                    }
+
+                    let session = HardwareEncoderSession::begin(MEDIA_FOUNDATION_ENCODER);
                     match cap_enc_mediafoundation::H264Encoder::new_with_scaled_output(
                         &d3d_device,
                         input_format,
@@ -882,7 +869,7 @@ impl Muxer for WindowsCameraMuxer {
                             };
 
                             match muxer {
-                                Ok(muxer) => Ok(either::Left((encoder, muxer))),
+                                Ok(muxer) => Ok(either::Left((encoder, muxer, session))),
                                 Err(err) => fallback(Some(err.to_string())),
                             }
                         }
@@ -915,8 +902,12 @@ impl Muxer for WindowsCameraMuxer {
                     }
                 }
 
+                // Outlives the arm's encoder, so the encoder closes while it is
+                // still reported live.
+                let mut _media_foundation_session = None;
                 match encoder {
-                    either::Left((mut encoder, mut muxer)) => {
+                    either::Left((mut encoder, mut muxer, session)) => {
+                        _media_foundation_session = Some(session);
                         info!(
                             "Windows camera encoder started (hardware) with frame pacing: {:?} {}x{} -> NV12 {}x{} @ {}fps",
                             input_format,
@@ -927,75 +918,38 @@ impl Muxer for WindowsCameraMuxer {
                             frame_rate
                         );
 
-                        let frame_interval = Duration::from_secs_f64(1.0 / frame_rate as f64);
+                        let mut pacer = FramePacer::new(frame_rate);
                         let mut last_frame: Option<NativeCameraFrame> = None;
                         let mut first_timestamp: Option<Duration> = None;
-                        let mut last_timestamp: Option<Duration> = None;
                         let mut frame_count = 0u64;
                         let mut camera_buffers = CameraBuffers::new();
 
                         let result = encoder.run(
                             Arc::new(AtomicBool::default()),
-                            || {
-                                loop {
-                                    match video_rx.recv_timeout(frame_interval) {
-                                        Ok(Some((frame, timestamp))) => {
-                                            last_frame = Some(frame);
-                                            last_timestamp = Some(timestamp);
-                                        }
-                                        Ok(None) => {
-                                            trace!("End of camera stream signal received");
-                                            return Ok(None);
-                                        }
-                                        Err(RecvTimeoutError::Timeout) => {
-                                            if pause_flag.load(Ordering::Acquire) {
-                                                last_timestamp = None;
-                                                continue;
-                                            } else if let Some(last_ts) = last_timestamp {
-                                                let new_ts = last_ts.saturating_add(frame_interval);
-                                                last_timestamp = Some(new_ts);
-                                            }
-                                        }
-                                        Err(RecvTimeoutError::Disconnected) => {
-                                            trace!("Camera channel disconnected");
-                                            return Ok(None);
-                                        }
+                            || loop {
+                                let timestamp = match pacer.next(&video_rx, &pause_flag) {
+                                    Paced::Frame(frame, timestamp) => {
+                                        last_frame = Some(frame);
+                                        timestamp
                                     }
-
-                                    if let (Some(frame), Some(ts)) = (&last_frame, last_timestamp) {
-                                        let normalized_ts =
-                                            normalize_camera_timestamp(ts, &mut first_timestamp);
-                                        frame_count += 1;
-                                        if frame_count.is_multiple_of(30) {
-                                            debug!(
-                                                "Windows camera encoder: processed {} frames",
-                                                frame_count
-                                            );
-                                        }
-                                        let texture =
-                                            upload_mf_buffer_to_texture(&d3d_device, frame, &mut camera_buffers)?;
-                                        return Ok(Some((texture, duration_to_timespan(normalized_ts))));
-                                    } else {
-                                        match video_rx.recv() {
-                                            Ok(Some((frame, timestamp))) => {
-                                                last_frame = Some(frame.clone());
-                                                last_timestamp = Some(timestamp);
-                                                let normalized_ts = normalize_camera_timestamp(
-                                                    timestamp,
-                                                    &mut first_timestamp,
-                                                );
-                                                frame_count = 1;
-                                                let texture = upload_mf_buffer_to_texture(
-                                                    &d3d_device,
-                                                    &frame,
-                                                    &mut camera_buffers,
-                                                )?;
-                                                return Ok(Some((texture, duration_to_timespan(normalized_ts))));
-                                            }
-                                            Ok(None) | Err(_) => return Ok(None),
-                                        }
+                                    Paced::Repeat(timestamp) => timestamp,
+                                    Paced::End => {
+                                        trace!("End of camera stream signal received");
+                                        return Ok(None);
                                     }
+                                };
+                                let Some(frame) = &last_frame else {
+                                    continue;
+                                };
+                                let normalized_ts =
+                                    normalize_camera_timestamp(timestamp, &mut first_timestamp);
+                                frame_count += 1;
+                                if frame_count.is_multiple_of(30) {
+                                    debug!("Windows camera encoder: processed {} frames", frame_count);
                                 }
+                                let texture =
+                                    upload_mf_buffer_to_texture(&d3d_device, frame, &mut camera_buffers)?;
+                                return Ok(Some((texture, duration_to_timespan(normalized_ts))));
                             },
                             |output_sample| {
                                 let mut output = match output.lock() {
@@ -1047,50 +1001,28 @@ impl Muxer for WindowsCameraMuxer {
                             frame_rate
                         );
 
-                        let frame_interval = Duration::from_secs_f64(1.0 / frame_rate as f64);
+                        let mut pacer = FramePacer::new(frame_rate);
                         let mut last_frame: Option<NativeCameraFrame> = None;
                         let mut first_timestamp: Option<Duration> = None;
-                        let mut last_timestamp: Option<Duration> = None;
                         let mut frame_count = 0u64;
+                        let mut mjpeg_decoder = MjpegDecoder::default();
 
                         loop {
-                            let (frame_to_encode, ts) = match video_rx.recv_timeout(frame_interval) {
-                                Ok(Some((frame, timestamp))) => {
-                                    last_frame = Some(frame.clone());
-                                    last_timestamp = Some(timestamp);
-                                    (Some(frame), timestamp)
+                            let ts = match pacer.next(&video_rx, &pause_flag) {
+                                Paced::Frame(frame, timestamp) => {
+                                    last_frame = Some(frame);
+                                    timestamp
                                 }
-                                Ok(None) => break,
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if pause_flag.load(Ordering::Acquire) {
-                                        last_timestamp = None;
-                                        continue;
-                                    }
-                                    if let Some(last_ts) = last_timestamp {
-                                        let new_ts = last_ts.saturating_add(frame_interval);
-                                        last_timestamp = Some(new_ts);
-                                        (last_frame.clone(), new_ts)
-                                    } else {
-                                        continue;
-                                    }
-                                }
-                                Err(RecvTimeoutError::Disconnected) => break,
+                                Paced::Repeat(timestamp) => timestamp,
+                                Paced::End => break,
                             };
-
-                            let Some(frame) = frame_to_encode else {
-                                match video_rx.recv() {
-                                    Ok(Some((frame, timestamp))) => {
-                                        last_frame = Some(frame.clone());
-                                        last_timestamp = Some(timestamp);
-                                    }
-                                    Ok(None) | Err(_) => break,
-                                }
+                            let Some(frame) = last_frame.clone() else {
                                 continue;
                             };
 
                             let normalized_ts = normalize_camera_timestamp(ts, &mut first_timestamp);
 
-                            let ffmpeg_frame = match camera_frame_to_ffmpeg(&frame) {
+                            let ffmpeg_frame = match camera_frame_to_ffmpeg(&frame, &mut mjpeg_decoder) {
                                 Ok(f) => f,
                                 Err(e) => {
                                     error!("Failed to convert camera frame: {e}");
@@ -1459,11 +1391,14 @@ fn convert_uyvy_to_yuyv(
     dst
 }
 
-pub fn camera_frame_to_ffmpeg(frame: &NativeCameraFrame) -> anyhow::Result<ffmpeg::frame::Video> {
+pub(crate) fn camera_frame_to_ffmpeg(
+    frame: &NativeCameraFrame,
+    mjpeg_decoder: &mut MjpegDecoder,
+) -> anyhow::Result<ffmpeg::frame::Video> {
     use cap_mediafoundation_utils::IMFMediaBufferExt;
 
     if frame.pixel_format == cap_camera_windows::PixelFormat::MJPEG {
-        return decode_mjpeg_frame(frame);
+        return decode_mjpeg_frame(frame, mjpeg_decoder);
     }
 
     let ffmpeg_format = match frame.pixel_format {
@@ -1739,7 +1674,10 @@ fn copy_plane(
     }
 }
 
-fn decode_mjpeg_frame(frame: &NativeCameraFrame) -> anyhow::Result<ffmpeg::frame::Video> {
+fn decode_mjpeg_frame(
+    frame: &NativeCameraFrame,
+    mjpeg_decoder: &mut MjpegDecoder,
+) -> anyhow::Result<ffmpeg::frame::Video> {
     use cap_mediafoundation_utils::IMFMediaBufferExt;
 
     let buffer_guard = frame
@@ -1751,26 +1689,7 @@ fn decode_mjpeg_frame(frame: &NativeCameraFrame) -> anyhow::Result<ffmpeg::frame
         .map_err(|e| anyhow!("Failed to lock MF buffer: {:?}", e))?;
     let data = &*lock;
 
-    let codec = ffmpeg::codec::decoder::find(ffmpeg::codec::Id::MJPEG)
-        .ok_or_else(|| anyhow!("MJPEG codec not found"))?;
-
-    let decoder_context = ffmpeg::codec::context::Context::new_with_codec(codec);
-    let mut decoder = decoder_context
-        .decoder()
-        .video()
-        .map_err(|e| anyhow!("Failed to create MJPEG decoder: {e}"))?;
-
-    let packet = ffmpeg::Packet::copy(data);
-    decoder
-        .send_packet(&packet)
-        .map_err(|e| anyhow!("Failed to send MJPEG packet: {e}"))?;
-
-    let mut decoded_frame = ffmpeg::frame::Video::empty();
-    decoder
-        .receive_frame(&mut decoded_frame)
-        .map_err(|e| anyhow!("Failed to decode MJPEG frame: {e}"))?;
-
-    Ok(decoded_frame)
+    mjpeg_decoder.decode(data)
 }
 
 fn flip_buffer_size(

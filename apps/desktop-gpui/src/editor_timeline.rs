@@ -31,7 +31,10 @@
 //!   A segment wider than the viewport has its true centre off screen, so
 //!   [`visible_box`] clamps it (`useSegmentVisibleBox`, `TL/Track.tsx:147-181`).
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 mod playback_follow;
 
@@ -39,7 +42,7 @@ pub use playback_follow::PlaybackFollow;
 
 use cap_project::{
     CaptionTrackSegment, MaskKind, OverlayTrack, OverlayTrackKind, ProjectConfiguration, SceneMode,
-    TextLayout, TimelineConfiguration, ZoomMode,
+    ShapeKind, TextLayout, TimelineConfiguration, ZoomMode,
 };
 use gpui::{
     AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Pixels,
@@ -48,6 +51,7 @@ use gpui::{
 
 use crate::{
     editor_edits::{Selection, clip_is_muted},
+    i18n::tr,
     theme::Theme,
 };
 
@@ -183,6 +187,7 @@ pub mod track_color {
     pub const IMAGE: u32 = 0xf59e0b;
     pub const TEXT: u32 = 0x14b8a6;
     pub const MASK: u32 = 0xef4444;
+    pub const SHAPE: u32 = 0xd946ef;
     pub const SCENE: u32 = 0x8b5cf6;
     pub const AUDIO: u32 = 0x22c55e;
     pub const THREE_D: u32 = 0x6366f1;
@@ -239,7 +244,7 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
 
 /// Times read as columns of digits, so every one of them is set in the font's
 /// tabular figures.
-fn tabular_numerals() -> gpui::FontFeatures {
+pub(crate) fn tabular_numerals() -> gpui::FontFeatures {
     gpui::FontFeatures(Arc::new(vec![("tnum".to_string(), 1)]))
 }
 
@@ -283,6 +288,16 @@ impl Transform {
         }
     }
 
+    pub fn restored(saved: Transform, total_duration: f64) -> Option<Self> {
+        if saved.zoom <= 0. {
+            return None;
+        }
+        let mut transform = Self::initial(total_duration);
+        transform.update_zoom(saved.zoom, 0., total_duration);
+        transform.set_position(saved.position, total_duration);
+        Some(transform)
+    }
+
     /// `secsPerPixel = transform.zoom / timelineBounds.width`
     /// (`TL/index.tsx:189`, `TL/context.ts:91-92`).
     /// Floored at the smallest positive double so a transform with no project
@@ -303,7 +318,8 @@ impl Transform {
 
     /// `updateZoom(newZoom, origin)` (`ED/context.ts:1389-1403, 1456-1472`):
     /// clamp the zoom into `[MAX_ZOOM_IN, zoomOutLimit]`, then move the
-    /// position so `origin` stays at the same fraction across the viewport.
+    /// position so `origin` stays at the same fraction across the viewport,
+    /// or at its nearest edge when it is outside the viewport.
     ///
     /// The clamp is `Math.max(Math.min(newZoom, zoomOutLimit()), MAX_ZOOM_IN)`
     /// in that order, so on a project shorter than 3 s the *floor* wins and the
@@ -314,7 +330,7 @@ impl Transform {
             .max(MAX_ZOOM_IN);
 
         let visible_origin = origin - self.position;
-        let origin_percentage = (visible_origin / self.zoom).min(1.);
+        let origin_percentage = (visible_origin / self.zoom).clamp(0., 1.);
         let new_visible_origin = zoom * origin_percentage;
         let new_position = origin - new_visible_origin;
 
@@ -458,12 +474,17 @@ pub fn marking_resolution(zoom: f64) -> f64 {
 }
 
 /// `formatTime` (`routes/editor/utils.ts:1-13`) -- `M:SS`, which is both the
-/// transport clock and the **ruler's** label (`TL/index.tsx:48, 1597`).
+/// transport clock and the **ruler's** label (`TL/index.tsx:48, 1597`). One
+/// deliberate deviation: from an hour on it prints `H:MM:SS`, where the source
+/// prints a minute count such as `65:05`.
 pub fn format_time(seconds: f64) -> String {
-    let seconds = seconds.max(0.0);
-    let minutes = (seconds / 60.0).floor() as u64;
-    let secs = (seconds % 60.0).floor() as u64;
-    format!("{minutes}:{secs:02}")
+    let total = seconds.max(0.0).floor() as u64;
+    let (hours, minutes, secs) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
 }
 
 /// The *other* `formatTime`, the clip track's own (`TL/ClipTrack.tsx:129-141`):
@@ -512,8 +533,8 @@ fn visible_box(start: f64, end: f64, transform: Transform, secs_per_pixel: f64) 
 // Waveform peaks
 // ---------------------------------------------------------------------------
 
-pub fn waveform_peaks<'a>(samples: impl IntoIterator<Item = &'a f32>, channels: u16) -> Vec<f32> {
-    cap_editor::waveform_peaks(samples.into_iter(), channels)
+pub fn waveform_peaks(blocks: &[&[f32]], channels: u16) -> Vec<f32> {
+    cap_gpui_kernels::waveform::peaks(blocks, channels)
 }
 
 /// `WAVEFORM_MIN_DB` / `WAVEFORM_SAMPLE_STEP` / `WAVEFORM_MUTE_DB`
@@ -563,27 +584,28 @@ fn waveform_amplitude(peaks: &[f32], source_time: Option<f64>) -> f64 {
 /// it by `(canvasWidth, canvasHeight * scale)` after translating down by
 /// `canvasHeight * (1 - scale)` (`:285-290`); gpui has no path transform on
 /// `paint_path`, so the same maths is applied to each point as it is emitted.
-#[allow(clippy::too_many_arguments)]
-pub fn waveform_path(
-    peaks: &[f32],
-    range: (f64, f64),
-    target_samples: usize,
-    holds: &[(f64, f64)],
-    segment_start: f64,
-    origin: gpui::Point<Pixels>,
-    size: gpui::Size<Pixels>,
-    scale: f64,
-    clip_bounds: gpui::Bounds<Pixels>,
-) -> Option<gpui::Path<Pixels>> {
+pub fn waveform_path(geometry: &WaveformGeometry) -> Option<gpui::Path<Pixels>> {
+    let &WaveformGeometry {
+        ref peaks,
+        range,
+        target_samples,
+        ref holds,
+        source_start: segment_start,
+        timescale,
+        origin,
+        size,
+        scale,
+        clip_bounds,
+    } = geometry;
     if peaks.is_empty() || scale <= 0. {
         return None;
     }
-    let duration = (range.1 - range.0).max(WAVEFORM_SAMPLE_STEP);
+    let duration = range.1 - range.0;
     if !duration.is_finite() || duration <= 0. {
         return None;
     }
 
-    let native_samples = (duration / WAVEFORM_SAMPLE_STEP).ceil() as usize + 1;
+    let native_samples = (duration * timescale / WAVEFORM_SAMPLE_STEP).ceil() as usize + 1;
     let num_samples = target_samples
         .clamp(50, MAX_WAVEFORM_SAMPLES)
         .min(native_samples);
@@ -606,7 +628,7 @@ pub fn waveform_path(
                 break;
             }
         }
-        Some(segment_start + output_time - held)
+        Some(segment_start + (output_time - held) * timescale)
     };
 
     let width = f32::from(size.width) as f64;
@@ -633,7 +655,7 @@ pub fn waveform_path(
     let mut builder = gpui::PathBuilder::fill();
     builder.move_to(map(0., 1.));
 
-    let control_step = (WAVEFORM_CONTROL_STEP / duration).min(0.25);
+    let control_step = (WAVEFORM_CONTROL_STEP / timescale / duration).min(0.25);
 
     for i in 0..=num_samples {
         let time = range.0 + i as f64 * time_step;
@@ -667,6 +689,253 @@ pub fn waveform_path(
     ));
     builder.close();
     builder.build().ok()
+}
+
+/// Everything [`waveform_path`] reads, and the [`WaveformPaths`] key. The peak
+/// table is compared by pointer: an entry keeps a strong reference, so the
+/// allocation can't be reused while it is cached.
+#[derive(Debug, Clone)]
+pub struct WaveformGeometry {
+    pub peaks: Arc<Vec<f32>>,
+    pub range: (f64, f64),
+    pub target_samples: usize,
+    pub holds: Vec<(f64, f64)>,
+    pub source_start: f64,
+    pub timescale: f64,
+    pub origin: gpui::Point<Pixels>,
+    pub size: gpui::Size<Pixels>,
+    pub scale: f64,
+    pub clip_bounds: gpui::Bounds<Pixels>,
+}
+
+impl PartialEq for WaveformGeometry {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.peaks, &other.peaks)
+            && self.range == other.range
+            && self.target_samples == other.target_samples
+            && self.holds == other.holds
+            && self.source_start == other.source_start
+            && self.timescale == other.timescale
+            && self.origin == other.origin
+            && self.size == other.size
+            && self.scale == other.scale
+            && self.clip_bounds == other.clip_bounds
+    }
+}
+
+/// The span of a segment (segment-local output seconds) its cached waveform
+/// path covers. The visible slice is grown to a window anchored on a grid of
+/// a quarter of the viewport, so a timeline that scrolls -- playback following
+/// the playhead while zoomed in -- reuses one path for a quarter-viewport of
+/// travel instead of rebuilding it every frame. A segment that is entirely
+/// visible covers exactly that, as before.
+pub fn waveform_window(visible: (f64, f64), zoom: f64, duration: f64) -> (f64, f64) {
+    if !zoom.is_finite() || zoom <= 0. || !duration.is_finite() || duration <= 0. {
+        return visible;
+    }
+    let grid = zoom / 4.;
+    let step = (visible.0 / grid).floor() - 1.;
+    let start = (step * grid).max(0.).min(visible.0);
+    let end = (start + zoom * 1.5).max(visible.1).min(duration);
+    (start, end)
+}
+
+/// Where a segment's waveform path sits inside its canvas. Everything is
+/// canvas-local, so a timeline that only scrolls keeps hitting the cache; the
+/// path is moved into place when painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WaveformLayout {
+    range: (f64, f64),
+    origin: gpui::Point<Pixels>,
+    size: gpui::Size<Pixels>,
+    samples: usize,
+    clip_bounds: gpui::Bounds<Pixels>,
+}
+
+/// `view` is the timeline's (position, zoom), `segment` its (start, output
+/// duration) and `canvas` the (canvas height, lane width, lane height, wave
+/// height). `None` when the segment is off screen.
+fn waveform_layout(
+    view: (f64, f64),
+    segment: (f64, f64),
+    full_width: f64,
+    canvas: (Pixels, Pixels, Pixels, Pixels),
+) -> Option<WaveformLayout> {
+    let (view_start, zoom) = view;
+    let (timeline_start, output_duration) = segment;
+    let (canvas_height, lane_width, lane_height, wave_height) = canvas;
+    // The visible slice, in segment-local output seconds
+    // (`TL/ClipTrack.tsx:202-245`).
+    let view_end = view_start + zoom;
+    let visible_start = view_start.max(timeline_start) - timeline_start;
+    let visible_end = view_end.min(timeline_start + output_duration) - timeline_start;
+    if visible_end <= visible_start {
+        return None;
+    }
+    let px_per_sec = full_width / output_duration;
+    let range = waveform_window((visible_start, visible_end), zoom, output_duration);
+    let window_width = (range.1 - range.0) * px_per_sec;
+    Some(WaveformLayout {
+        range,
+        origin: gpui::point(px((range.0 * px_per_sec) as f32), px(0.)),
+        size: gpui::size(px(window_width as f32), wave_height),
+        samples: waveform_window_sample_count(window_width, zoom * px_per_sec),
+        clip_bounds: gpui::Bounds {
+            origin: gpui::point(px(0.), canvas_height - lane_height),
+            size: gpui::size(lane_width, lane_height),
+        },
+    })
+}
+
+/// `waveform_sample_count` for a window wider than the viewport: the sample
+/// cap grows with the window, so the slice on screen keeps the density it had
+/// when only the visible slice was built.
+fn waveform_window_sample_count(window_width: f64, viewport_width: f64) -> usize {
+    let scale = if viewport_width.is_finite() && viewport_width > 0. {
+        (window_width / viewport_width).max(1.)
+    } else {
+        1.
+    };
+    let cap = (MAX_WAVEFORM_SAMPLES as f64 * scale).ceil() as usize;
+    ((window_width * WAVEFORM_SAMPLES_PER_PIXEL).ceil() as usize).min(cap)
+}
+
+/// `path` moved by `offset`: cached waveform paths are built relative to their
+/// segment and placed where the segment is drawn this frame.
+fn translated_path(
+    mut path: gpui::Path<Pixels>,
+    offset: gpui::Point<Pixels>,
+) -> gpui::Path<Pixels> {
+    for vertex in &mut path.vertices {
+        vertex.xy_position = vertex.xy_position + offset;
+    }
+    path.bounds.origin = path.bounds.origin + offset;
+    path
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WaveformTrack {
+    Mic,
+    System,
+    Imported,
+}
+
+/// An imported audio file's 10 Hz peak table, built from the samples playback
+/// already decoded. `peaks[0]` starts at source frame `source_start`, and the
+/// table is good for the 48 kHz frame range `source_start..source_end`, the
+/// span that decode covers.
+#[derive(Debug, Clone)]
+pub struct ImportedWaveform {
+    pub peaks: Arc<Vec<f32>>,
+    pub source_start: usize,
+    pub source_end: usize,
+}
+
+impl ImportedWaveform {
+    pub fn from_audio(audio: &cap_audio::AudioData) -> Self {
+        Self {
+            peaks: Arc::new(waveform_peaks(&[audio.samples()], audio.channels())),
+            source_start: audio.source_start_sample(),
+            source_end: audio.covered_source_end_sample(),
+        }
+    }
+
+    pub fn covers(&self, (start, end): (usize, usize)) -> bool {
+        start >= self.source_start && end <= self.source_end
+    }
+
+    /// The [`WaveformGeometry::source_start`] for a segment trimmed to
+    /// `trim_start`: the table's own index 0 is `source_start`, not source 0.
+    fn source_origin(&self, trim_start: f64) -> f64 {
+        trim_start - self.source_start as f64 / f64::from(cap_audio::AudioData::SAMPLE_RATE)
+    }
+}
+
+/// Shared by every clone of the model, so a drag preview reuses the committed
+/// paths and an edit keeps the paths whose slot and geometry it left alone.
+#[derive(Default)]
+pub struct WaveformPaths(Mutex<WaveformPathsInner>);
+
+#[derive(Default)]
+struct WaveformPathsInner {
+    entries: HashMap<(usize, WaveformTrack), WaveformEntry>,
+    builds: u64,
+    hits: u64,
+}
+
+struct WaveformEntry {
+    geometry: WaveformGeometry,
+    path: gpui::Path<Pixels>,
+    painted: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WaveformPathStats {
+    pub builds: u64,
+    pub hits: u64,
+}
+
+impl std::fmt::Debug for WaveformPaths {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.try_lock() {
+            Ok(inner) => f
+                .debug_struct("WaveformPaths")
+                .field("entries", &inner.entries.len())
+                .field("builds", &inner.builds)
+                .field("hits", &inner.hits)
+                .finish(),
+            Err(_) => f.write_str("WaveformPaths(<locked>)"),
+        }
+    }
+}
+
+impl WaveformPaths {
+    fn inner(&self) -> std::sync::MutexGuard<'_, WaveformPathsInner> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn get_or_build(
+        &self,
+        slot: (usize, WaveformTrack),
+        geometry: WaveformGeometry,
+    ) -> Option<gpui::Path<Pixels>> {
+        let mut inner = self.inner();
+        if let Some(entry) = inner.entries.get_mut(&slot)
+            && entry.geometry == geometry
+        {
+            entry.painted = true;
+            let path = entry.path.clone();
+            inner.hits += 1;
+            return Some(path);
+        }
+        let path = waveform_path(&geometry)?;
+        inner.builds += 1;
+        inner.entries.insert(
+            slot,
+            WaveformEntry {
+                geometry,
+                path: path.clone(),
+                painted: true,
+            },
+        );
+        Some(path)
+    }
+
+    pub fn sweep(&self) {
+        self.inner()
+            .entries
+            .retain(|_, entry| std::mem::take(&mut entry.painted));
+    }
+
+    pub fn stats(&self) -> WaveformPathStats {
+        let inner = self.inner();
+        WaveformPathStats {
+            builds: inner.builds,
+            hits: inner.hits,
+        }
+    }
 }
 
 fn rounded_corner_inset(x: f64, width: f64, radius: f64) -> f64 {
@@ -705,6 +974,7 @@ pub enum TrackKind {
     Caption,
     Keyboard,
     Text,
+    Shape,
     Mask,
     Audio,
     Zoom,
@@ -718,17 +988,18 @@ impl TrackKind {
         match self {
             // The clip row's gutter label is "Video", not the definition's
             // "Clip" (`TL/index.tsx:1334`).
-            Self::Clip => "Video",
-            Self::Style => "Style",
-            Self::Image => "Image",
-            Self::Caption => "Captions",
-            Self::Keyboard => "Keyboard",
-            Self::Text => "Text",
-            Self::Mask => "Mask",
-            Self::Audio => "Audio",
-            Self::Zoom => "Zoom",
+            Self::Clip => tr::editor::timeline::track::video(),
+            Self::Style => tr::editor::timeline::track::style(),
+            Self::Image => tr::editor::timeline::track::image(),
+            Self::Caption => tr::editor::timeline::track::captions(),
+            Self::Keyboard => tr::editor::timeline::track::keyboard(),
+            Self::Text => tr::editor::timeline::track::text_track(),
+            Self::Shape => tr::editor::timeline::track::shape(),
+            Self::Mask => tr::editor::timeline::track::mask(),
+            Self::Audio => tr::editor::timeline::track::audio(),
+            Self::Zoom => tr::editor::timeline::track::zoom(),
             Self::ThreeD => "3D",
-            Self::Scene => "Scene",
+            Self::Scene => tr::editor::timeline::track::scene(),
         }
     }
 
@@ -740,6 +1011,7 @@ impl TrackKind {
             Self::Caption => "icons/captions.svg",
             Self::Keyboard => "icons/keyboard.svg",
             Self::Text => "icons/type.svg",
+            Self::Shape => "icons/shapes.svg",
             Self::Mask => "icons/box-select.svg",
             Self::Audio => "icons/music.svg",
             Self::Zoom => "icons/search.svg",
@@ -756,6 +1028,7 @@ impl TrackKind {
             Self::Caption => track_color::CAPTION,
             Self::Keyboard => track_color::KEYBOARD,
             Self::Text => track_color::TEXT,
+            Self::Shape => track_color::SHAPE,
             Self::Mask => track_color::MASK,
             Self::Audio => track_color::AUDIO,
             Self::Zoom => track_color::ZOOM,
@@ -767,30 +1040,50 @@ impl TrackKind {
 
     pub fn picker_label(self) -> &'static str {
         match self {
-            Self::Clip => "Clip",
+            Self::Clip => tr::editor::timeline::track::clip(),
             other => other.label(),
         }
     }
 
     pub fn picker_description(self) -> &'static str {
         match self {
-            Self::Clip => "Your recorded screen footage.",
-            Self::Style => "Change background, camera and cursor settings over time.",
-            Self::Image => "Add an image to your recording.",
-            Self::Zoom => "Smooth zoom-ins that follow the action.",
-            Self::Caption => "Auto-transcribe your recording into on-screen subtitles.",
-            Self::Keyboard => "Display key presses on screen as you type.",
-            Self::Text => "Add custom text overlays and titles to the canvas.",
-            Self::Mask => "Blur or black out private areas of the screen.",
-            Self::Audio => "Add background music or import your own audio.",
-            Self::Scene => "Switch layouts between your screen and camera.",
-            Self::ThreeD => "Tilt the scene in 3D perspective.",
+            Self::Clip => tr::editor::timeline::picker::clip(),
+            Self::Style => tr::editor::timeline::picker::style(),
+            Self::Image => tr::editor::timeline::picker::image(),
+            Self::Zoom => tr::editor::timeline::picker::zoom(),
+            Self::Caption => tr::editor::timeline::picker::caption(),
+            Self::Keyboard => tr::editor::timeline::picker::keyboard(),
+            Self::Text => tr::editor::timeline::picker::text_overlay(),
+            Self::Shape => tr::editor::timeline::picker::shape(),
+            Self::Mask => tr::editor::timeline::picker::mask(),
+            Self::Audio => tr::editor::timeline::picker::audio(),
+            Self::Scene => tr::editor::timeline::picker::scene(),
+            Self::ThreeD => tr::editor::timeline::picker::three_d(),
+        }
+    }
+
+    /// What the add-track hint says over the tile of a single-lane track
+    /// that is already on the timeline.
+    pub fn picker_remove(self) -> &'static str {
+        match self {
+            Self::Clip => tr::editor::timeline::remove::clip(),
+            Self::Style => tr::editor::timeline::remove::style(),
+            Self::Image => tr::editor::timeline::remove::image(),
+            Self::Caption => tr::editor::timeline::remove::captions(),
+            Self::Keyboard => tr::editor::timeline::remove::keyboard(),
+            Self::Text => tr::editor::timeline::remove::text_track(),
+            Self::Shape => tr::editor::timeline::remove::shape(),
+            Self::Mask => tr::editor::timeline::remove::mask(),
+            Self::Audio => tr::editor::timeline::remove::audio(),
+            Self::Zoom => tr::editor::timeline::remove::zoom(),
+            Self::ThreeD => tr::editor::timeline::remove::three_d(),
+            Self::Scene => tr::editor::timeline::remove::scene(),
         }
     }
 
     pub fn picker_unavailable(self) -> &'static str {
         match self {
-            Self::Scene => "Record with a camera to use scenes.",
+            Self::Scene => tr::editor::timeline::picker::scene_unavailable(),
             _ => "",
         }
     }
@@ -798,7 +1091,7 @@ impl TrackKind {
     pub fn supports_multiple(self) -> bool {
         matches!(
             self,
-            Self::Text | Self::Mask | Self::Audio | Self::Style | Self::Image
+            Self::Text | Self::Shape | Self::Mask | Self::Audio | Self::Style | Self::Image
         )
     }
 
@@ -807,6 +1100,7 @@ impl TrackKind {
             Self::Mask => OverlayTrackKind::Mask,
             Self::Image => OverlayTrackKind::Image,
             Self::Text => OverlayTrackKind::Text,
+            Self::Shape => OverlayTrackKind::Shape,
             _ => return None,
         };
         Some(OverlayTrack { kind, track })
@@ -819,6 +1113,7 @@ pub const ADD_TRACK_OPTIONS: &[TrackKind] = &[
     TrackKind::Caption,
     TrackKind::Keyboard,
     TrackKind::Text,
+    TrackKind::Shape,
     TrackKind::Mask,
     TrackKind::Audio,
     TrackKind::Scene,
@@ -834,12 +1129,13 @@ pub struct TrackLanes {
     pub scene: bool,
     pub three_d: bool,
     pub text: u32,
+    pub shape: u32,
     pub mask: u32,
     pub audio: u32,
 }
 
 pub(crate) fn scene_available(config: &ProjectConfiguration, has_camera: bool) -> bool {
-    has_camera
+    (has_camera || config.camera_picture.is_some())
         && (config.requires_camera()
             || config
                 .timeline
@@ -873,6 +1169,9 @@ impl TrackLanes {
             text: timeline.map_or(0, |timeline| {
                 used_config_lane_count(timeline.text_segments.iter().map(|segment| segment.track))
             }),
+            shape: timeline.map_or(0, |timeline| {
+                used_config_lane_count(timeline.shape_segments.iter().map(|segment| segment.track))
+            }),
             mask: timeline.map_or(0, |timeline| {
                 used_config_lane_count(timeline.mask_segments.iter().map(|segment| segment.track))
             }),
@@ -891,6 +1190,7 @@ impl TrackLanes {
             TrackKind::Style => self.style > 0,
             TrackKind::Image => self.image > 0,
             TrackKind::Text => self.text > 0,
+            TrackKind::Shape => self.shape > 0,
             TrackKind::Mask => self.mask > 0,
             TrackKind::Audio => self.audio > 0,
             TrackKind::Clip | TrackKind::Zoom => true,
@@ -902,6 +1202,7 @@ impl TrackLanes {
             TrackKind::Style => self.style,
             TrackKind::Image => self.image,
             TrackKind::Text => self.text,
+            TrackKind::Shape => self.shape,
             TrackKind::Mask => self.mask,
             TrackKind::Audio => self.audio,
             _ => 0,
@@ -953,11 +1254,16 @@ pub enum SegmentDetail {
         muted: bool,
         /// `hideCursor`: the cursor (and its ripples) fade out for this clip.
         cursor_hidden: bool,
+        voice_eq: bool,
         volume: f64,
         recording_clip: u32,
         /// Held (paused) windows inside this clip's on-screen box, in output
         /// time (`TL/ClipTrack.tsx:658-666`).
         holds: Arc<[(f64, f64)]>,
+        /// The transition into this clip from the one before it: how long
+        /// its overlap is on screen, in output seconds (holds inside it
+        /// stretch it), and its kind.
+        transition_in: Option<(f64, cap_project::ClipTransitionType)>,
     },
     /// `TL/ZoomTrack.tsx:343-349`.
     Zoom {
@@ -985,12 +1291,21 @@ pub enum SegmentDetail {
     Mask {
         label: &'static str,
     },
+    /// The shape's kind, and its stroke (or fill) colour as a swatch.
+    Shape {
+        kind: ShapeKind,
+        color: Hsla,
+        enabled: bool,
+    },
     /// `TL/AudioTrack.tsx:449-540`.
     Audio {
         name: SharedString,
         enabled: bool,
         fade_in: f64,
         fade_out: f64,
+        path: SharedString,
+        trim_start: f64,
+        volume_db: f64,
     },
     /// `TL/CaptionsTrack.tsx:176-273`.
     Caption {
@@ -1004,14 +1319,7 @@ pub enum SegmentDetail {
 
 impl SegmentDetail {
     fn shows_waveform(&self) -> bool {
-        matches!(
-            self,
-            Self::Clip {
-                timescale,
-                muted: false,
-                ..
-            } if *timescale == 1.0
-        )
+        matches!(self, Self::Clip { muted: false, .. })
     }
 }
 
@@ -1028,6 +1336,7 @@ impl TrackRow {
             OverlayTrackKind::Mask => TrackKind::Mask,
             OverlayTrackKind::Image => TrackKind::Image,
             OverlayTrackKind::Text => TrackKind::Text,
+            OverlayTrackKind::Shape => TrackKind::Shape,
         };
         Self {
             kind,
@@ -1047,6 +1356,7 @@ pub struct TimelineModel {
     pub scene: Vec<Segment>,
     pub three_d: Vec<Segment>,
     pub text: Vec<Segment>,
+    pub shape: Vec<Segment>,
     pub mask: Vec<Segment>,
     pub audio: Vec<Segment>,
     pub caption: Vec<Segment>,
@@ -1063,6 +1373,9 @@ pub struct TimelineModel {
     /// (`TL/ClipTrack.tsx:713-730`).
     pub mic_waveforms: Vec<Arc<Vec<f32>>>,
     pub system_waveforms: Vec<Arc<Vec<f32>>>,
+    /// Imported audio peak tables, keyed by the segment's config `path`.
+    pub imported_waveforms: Arc<HashMap<String, ImportedWaveform>>,
+    pub waveform_paths: Arc<WaveformPaths>,
     /// The span a live ghost trim is removing, in output time. Drawn as a gap
     /// with a red duration badge, the way Blip's ghost resize marks the cut.
     pub clip_ghost_gap: Option<(f64, f64)>,
@@ -1088,6 +1401,7 @@ impl TimelineModel {
             TrackKind::Caption => &self.caption,
             TrackKind::Keyboard => &self.keyboard,
             TrackKind::Text => &self.text,
+            TrackKind::Shape => &self.shape,
             TrackKind::Mask => &self.mask,
             TrackKind::Audio => &self.audio,
             TrackKind::Zoom => &self.zoom,
@@ -1159,7 +1473,7 @@ impl TimelineModel {
                 lane: segment.track,
                 detail: SegmentDetail::Text {
                     content: if segment.content.is_empty() {
-                        SharedString::new_static("Label")
+                        SharedString::new_static(tr::editor::timeline::segment::label())
                     } else {
                         SharedString::from(segment.content.clone())
                     },
@@ -1175,6 +1489,21 @@ impl TimelineModel {
             })
             .collect();
 
+        let shape = timeline
+            .shape_segments
+            .iter()
+            .map(|segment| Segment {
+                start: segment.start,
+                end: segment.end,
+                lane: segment.track,
+                detail: SegmentDetail::Shape {
+                    kind: segment.kind,
+                    color: shape_swatch(segment),
+                    enabled: segment.enabled,
+                },
+            })
+            .collect();
+
         let mask = timeline
             .mask_segments
             .iter()
@@ -1184,8 +1513,8 @@ impl TimelineModel {
                 lane: segment.track,
                 detail: SegmentDetail::Mask {
                     label: match segment.mask_type {
-                        MaskKind::Sensitive => "Sensitive",
-                        MaskKind::Highlight => "Highlight",
+                        MaskKind::Sensitive => tr::editor::timeline::segment::sensitive(),
+                        MaskKind::Highlight => tr::editor::timeline::segment::highlight(),
                     },
                 },
             })
@@ -1203,10 +1532,16 @@ impl TimelineModel {
                         .name
                         .clone()
                         .filter(|name| !name.is_empty())
-                        .map_or_else(|| SharedString::new_static("Audio"), SharedString::from),
+                        .map_or_else(
+                            || SharedString::new_static(tr::editor::timeline::segment::audio()),
+                            SharedString::from,
+                        ),
                     enabled: segment.enabled,
                     fade_in: segment.fade_in,
                     fade_out: segment.fade_out,
+                    path: SharedString::from(segment.path.clone()),
+                    trim_start: segment.trim_start,
+                    volume_db: f64::from(segment.volume_db),
                 },
             })
             .collect();
@@ -1222,7 +1557,7 @@ impl TimelineModel {
                 lane: 0,
                 detail: SegmentDetail::Caption {
                     text: if segment.text.is_empty() {
-                        SharedString::new_static("Caption")
+                        SharedString::new_static(tr::editor::timeline::segment::caption())
                     } else {
                         SharedString::from(segment.text.clone())
                     },
@@ -1282,6 +1617,7 @@ impl TimelineModel {
             scene,
             three_d,
             text,
+            shape,
             mask,
             audio,
             caption,
@@ -1292,6 +1628,8 @@ impl TimelineModel {
             system_volume_db: config.audio.system_volume_db as f64,
             mic_waveforms: Vec::new(),
             system_waveforms: Vec::new(),
+            imported_waveforms: Arc::default(),
+            waveform_paths: Arc::default(),
             clip_ghost_gap: None,
         };
         model.rows = build_rows(
@@ -1356,6 +1694,7 @@ fn build_rows(
     let mut overlay_tracks = Vec::new();
     for (kind, segments, count) in [
         (TrackKind::Text, &model.text, lanes.text),
+        (TrackKind::Shape, &model.shape, lanes.shape),
         (TrackKind::Image, &model.image, lanes.image),
         (TrackKind::Mask, &model.mask, lanes.mask),
     ] {
@@ -1473,9 +1812,11 @@ fn clip_rows(
                     name: match segment.name.as_deref().map(str::trim) {
                         Some(name) if !name.is_empty() => SharedString::from(name.to_string()),
                         _ if multiple_clips => {
-                            SharedString::from(format!("Clip {}", segment.recording_clip))
+                            SharedString::from(tr::editor::timeline::segment::numbered_clip(
+                                segment.recording_clip.saturating_add(1),
+                            ))
                         }
-                        _ => SharedString::new_static("Clip"),
+                        _ => SharedString::new_static(tr::editor::timeline::segment::clip()),
                     },
                     source_start: segment.start,
                     // The label shows `formatTime(seg.end - seg.start)` -- the
@@ -1484,9 +1825,16 @@ fn clip_rows(
                     timescale: segment.timescale,
                     muted: clip_is_muted(segment) || segment.volume() == 0.0,
                     cursor_hidden: segment.hides_cursor(),
+                    voice_eq: segment.active_voice_eq().is_some(),
                     volume: segment.volume(),
                     recording_clip: segment.recording_clip,
                     holds: inner_holds,
+                    transition_in: timeline.effective_transition(index).map(|transition| {
+                        (
+                            effective_to_output(holds, previous + transition.duration) - start,
+                            transition.kind,
+                        )
+                    }),
                 },
             }
         })
@@ -1513,11 +1861,11 @@ fn parse_hex_color(value: &str) -> Option<Hsla> {
 /// `getSceneLabel` / `getSceneIcon` (`TL/SceneTrack.tsx:80-102`).
 fn scene_label(mode: SceneMode) -> &'static str {
     match mode {
-        SceneMode::CameraOnly => "Camera Only",
-        SceneMode::HideCamera => "Hide Camera",
-        SceneMode::SplitScreen => "Split Screen",
-        SceneMode::Floating => "Floating",
-        SceneMode::Default => "Default",
+        SceneMode::CameraOnly => tr::editor::timeline::scene::camera_only(),
+        SceneMode::HideCamera => tr::editor::timeline::scene::hide_camera(),
+        SceneMode::SplitScreen => tr::editor::timeline::scene::split_screen(),
+        SceneMode::Floating => tr::editor::timeline::scene::floating(),
+        SceneMode::Default => tr::editor::timeline::scene::default(),
     }
 }
 
@@ -1587,6 +1935,7 @@ pub struct SegmentUi<'a> {
     pub audio_picker_lane: Option<u32>,
     /// `isHoveringGenerateZoomButton` (`TL/ZoomTrack.tsx:308-309, 784`).
     pub hovering_generate_zoom: bool,
+    pub keyboard_generate_prompt: bool,
     pub scene_preview_time: Option<f64>,
     /// The shots a hovered Auto scene pill would lay down, drawn as ghosts so
     /// a count can be judged against the footage before it is committed.
@@ -1722,8 +2071,8 @@ pub fn render_ruler(theme: &Theme, view: TimelineView, viewport_width: f32) -> A
                             // overhang into the icon gutter
                             // (`TL/index.tsx:1591-1594`). gpui has no
                             // transform, so the label sits in a fixed box wide
-                            // enough for `M:SS` at any minute count and is
-                            // centred inside it.
+                            // enough for `M:SS`, or `H:MM:SS` below ten hours,
+                            // and is centred inside it.
                             .when(second != 0., |this| this.left(px(-22.)))
                             .w(px(44.))
                             .flex()
@@ -1999,6 +2348,7 @@ fn render_track_content(
     let mut content = div().relative().size_full();
 
     if !segments.iter().any(|segment| segment.lane == row.lane)
+        && !(row.kind == TrackKind::Keyboard && ui.keyboard_generate_prompt)
         && let Some(empty) = render_empty_track(
             theme,
             row.kind,
@@ -2025,6 +2375,7 @@ fn render_track_content(
             theme,
             model,
             row.kind,
+            index,
             segment,
             view,
             secs_per_pixel,
@@ -2191,6 +2542,13 @@ pub fn new_gap_segment(
     preview: f64,
     secs_per_pixel: f64,
 ) -> Option<(f64, f64)> {
+    if !preview.is_finite()
+        || preview < 0.0
+        || !model.total_duration.is_finite()
+        || preview >= model.total_duration
+    {
+        return None;
+    }
     let min_duration = new_segment_min_duration(secs_per_pixel);
     let segments = model.segments(kind);
 
@@ -2200,25 +2558,15 @@ pub fn new_gap_segment(
         .rev()
         .find(|segment| preview >= segment.start);
 
-    if let Some(previous) = previous
-        && preview > previous.start
-        && preview < previous.end
-    {
+    let gap_start = previous.map_or(0.0, |segment| segment.end);
+    let gap_end = next
+        .map_or(model.total_duration, |segment| segment.start)
+        .min(model.total_duration);
+    if preview < gap_start || gap_end - gap_start < min_duration {
         return None;
     }
-
-    if let Some(next) = next {
-        if let Some(previous) = previous
-            && next.start - previous.end < min_duration
-        {
-            return None;
-        }
-        if next.start - preview < 1. {
-            return Some((next.start - min_duration, next.start));
-        }
-    }
-
-    Some((preview, preview + min_duration))
+    let start = preview.min(gap_end - min_duration);
+    Some((start, start + min_duration))
 }
 
 /// The 3D lane's create ghost: where a click would put a shot, and what it
@@ -2250,12 +2598,12 @@ pub fn new_camera3d_ghost(model: &TimelineModel, preview: f64) -> Option<(f64, f
 /// nothing but the plus.
 fn camera3d_ghost_label(width: f32, duration: f64) -> Option<String> {
     if width >= 208. {
-        Some(format!(
-            "Add shot \u{b7} {} \u{b7} {duration:.1}s",
-            crate::editor_panels::CAMERA3D_DEFAULT_LOOK_NAME
+        Some(tr::editor::timeline::add_shot_with_look(
+            tr::editor::panel::camera3d::look::glide_across(),
+            crate::i18n::decimal(format!("{duration:.1}")),
         ))
     } else if width >= 84. {
-        Some("Add shot".to_string())
+        Some(tr::editor::timeline::add_shot().to_string())
     } else {
         None
     }
@@ -2411,18 +2759,18 @@ fn render_empty_track(
 ) -> Option<AnyElement> {
     let (copy, action) = match kind {
         // `TL/CaptionsTrack.tsx:146-160`.
-        TrackKind::Caption => ("No captions", None),
+        TrackKind::Caption => (tr::editor::timeline::empty::captions(), None),
         // `TL/KeyboardTrack.tsx:146-153`.
-        TrackKind::Keyboard => ("No keyboard events", None),
+        TrackKind::Keyboard => (tr::editor::timeline::empty::keyboard(), None),
         // `TL/AudioTrack.tsx:400-427`, `TL/ThreeDTrack.tsx:319-337`, and the
         // scene lane, which had no empty state at all.
         TrackKind::Audio => (
-            kind.picker_description().trim_end_matches('.'),
-            Some("Add audio"),
+            tr::editor::timeline::empty::audio(),
+            Some(tr::editor::timeline::empty::add_audio()),
         ),
         TrackKind::Scene => (
-            kind.picker_description().trim_end_matches('.'),
-            Some("Add scene"),
+            tr::editor::timeline::empty::scene(),
+            Some(tr::editor::timeline::empty::add_scene()),
         ),
         _ => return None,
     };
@@ -2436,6 +2784,26 @@ fn render_empty_track(
     ))
 }
 
+fn render_transition_in(theme: &Theme, overlap_width: f32, clip_width: f32) -> AnyElement {
+    let accent = Hsla::from(theme.editor.accent);
+    let band_width = overlap_width.min(clip_width).max(3.);
+    let hatch = gpui::linear_gradient(
+        135.,
+        gpui::linear_color_stop(accent.opacity(0.18), 0.42),
+        gpui::linear_color_stop(accent.opacity(0.55), 0.5),
+    );
+    div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .w(px(band_width))
+        .bg(hatch)
+        .border_x_1()
+        .border_color(accent.opacity(0.7))
+        .into_any_element()
+}
+
 /// `SegmentRoot` (`TL/Track.tsx:100-137`): the positioned box, its tinted fill
 /// and inset ring, the accent bar flush against its left edge, the label at
 /// whatever tier its visible width allows, and the two trim handles.
@@ -2444,6 +2812,7 @@ fn render_segment(
     theme: &Theme,
     model: &TimelineModel,
     kind: TrackKind,
+    index: usize,
     segment: &Segment,
     view: TimelineView,
     secs_per_pixel: f64,
@@ -2467,6 +2836,7 @@ fn render_segment(
     // `"opacity-50"` (audio, `TL/AudioTrack.tsx:457`).
     let dim = match &segment.detail {
         SegmentDetail::Text { enabled, .. }
+        | SegmentDetail::Shape { enabled, .. }
         | SegmentDetail::Style { enabled, .. }
         | SegmentDetail::Image { enabled, .. }
             if !enabled =>
@@ -2508,6 +2878,7 @@ fn render_segment(
         if segment.detail.shows_waveform() {
             fill = fill.child(render_waveform(
                 model,
+                index,
                 segment,
                 *recording_clip,
                 holds,
@@ -2531,6 +2902,37 @@ fn render_segment(
             let hold_width = ((hold_end - hold_start) / secs_per_pixel) as f32;
             fill = fill.child(render_hold(theme, color, hold_x, hold_width, width, height));
         }
+    }
+
+    if let SegmentDetail::Clip {
+        transition_in: Some((seconds, _)),
+        ..
+    } = &segment.detail
+    {
+        fill = fill.child(render_transition_in(
+            theme,
+            (*seconds / secs_per_pixel) as f32,
+            width,
+        ));
+    }
+
+    if let SegmentDetail::Audio {
+        path,
+        trim_start,
+        volume_db,
+        ..
+    } = &segment.detail
+    {
+        fill = fill.child(render_imported_waveform(
+            model,
+            index,
+            segment,
+            (path, *trim_start, *volume_db),
+            view,
+            width,
+            height,
+            color,
+        ));
     }
 
     fill = fill.child(render_label(
@@ -2688,6 +3090,48 @@ fn render_handle(theme: &Theme, color: Hsla, start: bool, opacity: f32) -> impl 
 /// stretched box inserts before it. The gradient is a three-stop fade with the
 /// mid colour at the centre -- gpui takes two stops, so it is drawn as two
 /// stacked halves.
+/// Where a clip's ruler hairlines fall, in pixels from its left edge.
+fn clip_marking_xs(
+    segment_start: f64,
+    source_start: f64,
+    holds: &[(f64, f64)],
+    position: f64,
+    zoom: f64,
+    secs_per_pixel: f64,
+    width: f32,
+) -> Vec<f32> {
+    let resolution = marking_resolution(zoom);
+    // `visibleMin = transform.position - props.prevDuration + props.segment.start`
+    // (`TL/ClipTrack.tsx:1437-1439`): `prevDuration` is the box's output start
+    // and `segment.start` its recording-domain start, so the grid is walked in
+    // recording time and mapped back through the holds below.
+    let visible_min = position - segment_start + source_start;
+    let visible_max = visible_min + zoom;
+    let first = (visible_min / resolution).floor();
+    let count = ((visible_max / resolution).ceil() - first).max(0.) as usize;
+    let holds_relative: Vec<(f64, f64)> = holds
+        .iter()
+        .map(|(start, end)| (start - segment_start, end - segment_start))
+        .collect();
+
+    let mut xs = Vec::new();
+    for index in 0..count.min(512) {
+        let marking = (first + index as f64) * resolution;
+        let effective = marking - source_start;
+        if effective < 0. {
+            continue;
+        }
+        let x = (effective_to_output(&holds_relative, effective) / secs_per_pixel) as f32;
+        // The grid spans the whole viewport, but the clip clips everything
+        // past its own right edge.
+        if x > width {
+            break;
+        }
+        xs.push(x);
+    }
+    xs
+}
+
 fn render_clip_markings(
     color: Hsla,
     segment: &Segment,
@@ -2700,32 +3144,19 @@ fn render_clip_markings(
     let SegmentDetail::Clip { source_start, .. } = segment.detail else {
         return div();
     };
-    let resolution = marking_resolution(view.transform.zoom);
-    // `visibleMin = transform.position - props.prevDuration + props.segment.start`
-    // (`TL/ClipTrack.tsx:1437-1439`): `prevDuration` is the box's output start
-    // and `segment.start` its recording-domain start, so the grid is walked in
-    // recording time and mapped back through the holds below.
-    let visible_min = view.transform.position - segment.start + source_start;
-    let visible_max = visible_min + view.transform.zoom;
-    let first = (visible_min / resolution).floor();
-    let count = ((visible_max / resolution).ceil() - first).max(0.) as usize;
-
     let via = with_alpha(color, 0.14);
     let transparent = with_alpha(color, 0.);
 
     let mut root = div();
-    let holds_relative: Vec<(f64, f64)> = holds
-        .iter()
-        .map(|(start, end)| (start - segment.start, end - segment.start))
-        .collect();
-
-    for index in 0..count.min(512) {
-        let marking = (first + index as f64) * resolution;
-        let effective = marking - source_start;
-        if effective < 0. {
-            continue;
-        }
-        let x = (effective_to_output(&holds_relative, effective) / secs_per_pixel) as f32;
+    for x in clip_marking_xs(
+        segment.start,
+        source_start,
+        holds,
+        view.transform.position,
+        view.transform.zoom,
+        secs_per_pixel,
+        width,
+    ) {
         let radius = SEGMENT_RADIUS.min(width / 2.).min(height / 2.);
         let inset = rounded_corner_inset(f64::from(x), f64::from(width), f64::from(radius)).max(
             rounded_corner_inset(f64::from(x + 1.), f64::from(width), f64::from(radius)),
@@ -2985,7 +3416,7 @@ fn render_hold(
                     .text_size(px(10.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink)
-                    .child("Paused"),
+                    .child(tr::editor::timeline::paused()),
             )
         })
 }
@@ -2999,6 +3430,7 @@ fn render_hold(
 #[allow(clippy::too_many_arguments)]
 fn render_waveform(
     model: &TimelineModel,
+    index: usize,
     segment: &Segment,
     recording_clip: u32,
     holds: &[(f64, f64)],
@@ -3023,6 +3455,7 @@ fn render_waveform(
 
     let SegmentDetail::Clip {
         source_start: segment_start,
+        timescale,
         volume,
         ..
     } = segment.detail
@@ -3031,53 +3464,128 @@ fn render_waveform(
     };
     let mic_scale = gain_to_scale(model.mic_volume_db) * volume;
     let system_scale = gain_to_scale(model.system_volume_db) * volume;
-    let timeline_start = segment.start;
-    let output_duration = (segment.end - segment.start).max(0.0001);
     let holds: Vec<(f64, f64)> = holds
         .iter()
         .map(|(start, end)| (start - segment.start, end - segment.start))
         .collect();
+    waveform_canvas(
+        model,
+        segment,
+        [
+            (WaveformTrack::Mic, mic, mic_scale),
+            (WaveformTrack::System, system, system_scale),
+        ]
+        .into_iter()
+        .map(|(track, peaks, scale)| WaveformSource {
+            slot: (index, track),
+            peaks,
+            scale,
+            source_start: segment_start,
+            timescale,
+        })
+        .collect(),
+        holds,
+        view,
+        width,
+        height,
+        color,
+    )
+}
+
+/// An imported audio segment's waveform. Same painter and path cache as the
+/// clip track's, so a timeline that only scrolls or plays reuses the built
+/// path; the peak table is the one [`ImportedWaveform`] already derived.
+#[allow(clippy::too_many_arguments)]
+fn render_imported_waveform(
+    model: &TimelineModel,
+    index: usize,
+    segment: &Segment,
+    (path, trim_start, volume_db): (&SharedString, f64, f64),
+    view: TimelineView,
+    width: f32,
+    height: f32,
+    color: Hsla,
+) -> AnyElement {
+    let scale = gain_to_scale(volume_db);
+    let Some(waveform) = model
+        .imported_waveforms
+        .get(path.as_ref())
+        .filter(|waveform| scale > 0. && !waveform.peaks.is_empty())
+    else {
+        return div().into_any_element();
+    };
+    waveform_canvas(
+        model,
+        segment,
+        vec![WaveformSource {
+            slot: (index, WaveformTrack::Imported),
+            peaks: waveform.peaks.clone(),
+            scale,
+            source_start: waveform.source_origin(trim_start),
+            timescale: 1.,
+        }],
+        Vec::new(),
+        view,
+        width,
+        height,
+        color,
+    )
+}
+
+struct WaveformSource {
+    slot: (usize, WaveformTrack),
+    peaks: Arc<Vec<f32>>,
+    scale: f64,
+    source_start: f64,
+    timescale: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn waveform_canvas(
+    model: &TimelineModel,
+    segment: &Segment,
+    sources: Vec<WaveformSource>,
+    holds: Vec<(f64, f64)>,
+    view: TimelineView,
+    width: f32,
+    height: f32,
+    color: Hsla,
+) -> AnyElement {
+    let timeline_start = segment.start;
+    let output_duration = (segment.end - segment.start).max(0.0001);
     let transform = view.transform;
     let full_width = width.max(1.) as f64;
     let wave_height = height.min(WAVEFORM_MAX_HEIGHT);
     let wave_color = waveform_color(color);
+    let paths = model.waveform_paths.clone();
 
     gpui::canvas(
         |bounds, _window, _cx| bounds,
         move |_, bounds, window, _cx| {
-            // The visible slice, in segment-local output seconds
-            // (`TL/ClipTrack.tsx:202-245`). Off screen entirely: nothing.
-            let view_start = transform.position;
-            let view_end = view_start + transform.zoom;
-            let visible_start = view_start.max(timeline_start) - timeline_start;
-            let visible_end = view_end.min(timeline_start + output_duration) - timeline_start;
-            if visible_end <= visible_start {
+            let Some(layout) = waveform_layout(
+                (transform.position, transform.zoom),
+                (timeline_start, output_duration),
+                full_width,
+                (bounds.size.height, px(width), px(height), px(wave_height)),
+            ) else {
                 return;
-            }
-            let px_per_sec = full_width / output_duration;
-            let origin = gpui::point(
-                bounds.origin.x + px((visible_start * px_per_sec) as f32),
-                bounds.origin.y,
-            );
-            let slice_width = ((visible_end - visible_start) * px_per_sec) as f32;
-            let size = gpui::size(px(slice_width), px(wave_height));
-            let samples = waveform_sample_count(slice_width as f64);
+            };
 
-            for (peaks, scale) in [(&mic, mic_scale), (&system, system_scale)] {
-                if let Some(path) = waveform_path(
-                    peaks,
-                    (visible_start, visible_end),
-                    samples,
-                    &holds,
-                    segment_start,
-                    origin,
-                    size,
-                    scale,
-                    gpui::Bounds {
-                        origin: gpui::point(bounds.origin.x, bounds.bottom() - px(height)),
-                        size: gpui::size(px(width), px(height)),
-                    },
-                ) {
+            for source in &sources {
+                let geometry = WaveformGeometry {
+                    peaks: source.peaks.clone(),
+                    range: layout.range,
+                    target_samples: layout.samples,
+                    holds: holds.clone(),
+                    source_start: source.source_start,
+                    timescale: source.timescale,
+                    origin: layout.origin,
+                    size: layout.size,
+                    scale: source.scale,
+                    clip_bounds: layout.clip_bounds,
+                };
+                if let Some(path) = paths.get_or_build(source.slot, geometry) {
+                    let path = translated_path(path, bounds.origin);
                     window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
                         window.paint_path(path, wave_color)
                     });
@@ -3226,20 +3734,34 @@ fn label_body(
                 source_duration,
                 muted,
                 cursor_hidden,
+                voice_eq,
                 ..
             },
             LabelTier::Full,
         ) => label_row()
             .child(label_primary(theme, color).child(name.clone()))
             .when(*muted, |this| {
-                this.child(clip_badge(theme, color, "icons/volume-x.svg", "Muted"))
+                this.child(clip_badge(
+                    theme,
+                    color,
+                    "icons/volume-x.svg",
+                    tr::editor::timeline::segment::muted(),
+                ))
             })
             .when(*cursor_hidden, |this| {
                 this.child(clip_badge(
                     theme,
                     color,
                     "icons/mouse-pointer-ban.svg",
-                    "Cursor hidden",
+                    tr::editor::timeline::segment::cursor_hidden(),
+                ))
+            })
+            .when(*voice_eq, |this| {
+                this.child(clip_badge(
+                    theme,
+                    color,
+                    "icons/sliders-horizontal.svg",
+                    tr::editor::timeline::segment::voice_eq(),
                 ))
             })
             .child(label_secondary(theme, color).child(format_clip_time(*source_duration)))
@@ -3249,6 +3771,7 @@ fn label_body(
                 source_duration,
                 muted,
                 cursor_hidden,
+                voice_eq,
                 ..
             },
             LabelTier::Compact,
@@ -3267,6 +3790,15 @@ fn label_body(
                 this.child(
                     svg()
                         .path("icons/mouse-pointer-ban.svg")
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(seg_label(theme, color)),
+                )
+            })
+            .when(*voice_eq, |this| {
+                this.child(
+                    svg()
+                        .path("icons/sliders-horizontal.svg")
                         .size(px(12.))
                         .flex_none()
                         .text_color(seg_label(theme, color)),
@@ -3291,12 +3823,12 @@ fn label_body(
                 // least 140px wide (`TL/ZoomTrack.tsx:700-704`).
                 if visible_width >= 140. {
                     if *automatic {
-                        "Automatic Zoom"
+                        tr::editor::timeline::segment::automatic_zoom()
                     } else {
-                        "Manual Zoom"
+                        tr::editor::timeline::segment::manual_zoom()
                     }
                 } else {
-                    "Zoom"
+                    tr::editor::timeline::track::zoom()
                 },
             )))
             .child(label_secondary(theme, color).child(format!("{amount:.1}x")))
@@ -3310,7 +3842,7 @@ fn label_body(
 
         // -- Scene (`TL/SceneTrack.tsx:543-566`) --------------------------
         (SegmentDetail::Scene { mode }, LabelTier::Full) => label_row()
-            .child(label_primary(theme, color).child("Scene"))
+            .child(label_primary(theme, color).child(tr::editor::timeline::track::scene()))
             .child(label_secondary(theme, color).child(scene_label(*mode)))
             .into_any_element(),
         (SegmentDetail::Scene { mode }, LabelTier::Compact) => label_row()
@@ -3382,7 +3914,7 @@ fn label_body(
 
         // -- Mask (`TL/MaskTrack.tsx:481-495`) ----------------------------
         (SegmentDetail::Mask { label }, LabelTier::Full) => label_row()
-            .child(label_primary(theme, color).child("Mask"))
+            .child(label_primary(theme, color).child(tr::editor::timeline::track::mask()))
             .child(label_secondary(theme, color).child(*label))
             .into_any_element(),
         (SegmentDetail::Mask { label }, LabelTier::Compact) => label_row()
@@ -3390,6 +3922,31 @@ fn label_body(
             .into_any_element(),
         // The mask track passes no `glyph`.
         (SegmentDetail::Mask { .. }, LabelTier::Glyph) => return None,
+
+        (
+            SegmentDetail::Shape {
+                kind,
+                color: swatch,
+                ..
+            },
+            LabelTier::Full | LabelTier::Compact,
+        ) => label_row()
+            .gap(px(6.))
+            .child(
+                svg()
+                    .path(shape_kind_icon(*kind))
+                    .size(px(12.))
+                    .flex_none()
+                    .text_color(*swatch),
+            )
+            .child(label_primary(theme, color).child(shape_kind_label(*kind)))
+            .into_any_element(),
+        (SegmentDetail::Shape { kind, .. }, LabelTier::Glyph) => label_glyph(
+            theme,
+            color,
+            shape_kind_icon(*kind),
+            (visible_width - 8.).clamp(8., 12.) as f32,
+        ),
 
         // -- Audio (`TL/AudioTrack.tsx:532-549`) --------------------------
         (SegmentDetail::Audio { name, .. }, LabelTier::Full) => label_row()
@@ -3423,6 +3980,41 @@ fn label_body(
             .child("\u{2328}")
             .into_any_element(),
     })
+}
+
+pub fn shape_kind_icon(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Arrow => "icons/arrow-up-right.svg",
+        ShapeKind::Line => "icons/slash.svg",
+        ShapeKind::Rectangle => "icons/square.svg",
+        ShapeKind::Ellipse => "icons/circle.svg",
+        ShapeKind::Highlight => "icons/highlighter.svg",
+        ShapeKind::Badge => "icons/circle-number.svg",
+    }
+}
+
+pub fn shape_kind_label(kind: ShapeKind) -> &'static str {
+    match kind {
+        ShapeKind::Arrow => tr::editor::shape::kinds::arrow(),
+        ShapeKind::Line => tr::editor::shape::kinds::line(),
+        ShapeKind::Rectangle => tr::editor::shape::kinds::rectangle(),
+        ShapeKind::Ellipse => tr::editor::shape::kinds::ellipse(),
+        ShapeKind::Highlight => tr::editor::shape::kinds::highlight(),
+        ShapeKind::Badge => tr::editor::shape::kinds::badge(),
+    }
+}
+
+fn shape_swatch(segment: &cap_project::ShapeSegment) -> Hsla {
+    let fill_first = match segment.kind {
+        ShapeKind::Highlight | ShapeKind::Badge => segment.fill,
+        _ => segment.fill && segment.stroke_width <= 0.,
+    };
+    let color = if fill_first {
+        &segment.fill_color
+    } else {
+        &segment.stroke_color
+    };
+    parse_hex_color(color).unwrap_or_else(gpui::white)
 }
 
 /// The clip's state badges -- muted, cursor hidden (`TL/ClipTrack.tsx`).
@@ -3542,6 +4134,36 @@ mod tests {
     // -- The ruler ----------------------------------------------------------
 
     #[test]
+    fn the_clock_and_ruler_show_hours_from_an_hour_on() {
+        assert_eq!(format_time(0.), "0:00");
+        assert_eq!(format_time(95.7), "1:35");
+        assert_eq!(format_time(3599.9), "59:59");
+        assert_eq!(format_time(3600.), "1:00:00");
+        assert_eq!(format_time(3905.), "1:05:05");
+        assert_eq!(format_time(5400.), "1:30:00");
+        assert_eq!(format_time(36000.), "10:00:00");
+        assert_eq!(format_time(-3.), "0:00");
+    }
+
+    #[test]
+    fn clip_markings_stop_at_the_clip_edge() {
+        // A 30s clip 10 minutes into a fully zoomed-out 30-minute timeline:
+        // the 30s grid spans the viewport, only the clip's own hairlines draw.
+        let secs_per_pixel = 1800. / 1400.;
+        let width = (30. / secs_per_pixel) as f32;
+        let xs = clip_marking_xs(600., 600., &[], 0., 1800., secs_per_pixel, width);
+        assert!(xs.iter().all(|x| (0. ..=width).contains(x)));
+        assert_eq!(xs.len(), 2);
+
+        // With a hold the grid is still mapped through it, and still clipped.
+        let holds = [(605., 610.)];
+        let xs = clip_marking_xs(600., 0., &holds, 590., 20., 0.02, 500.);
+        assert!(xs.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(xs.iter().all(|x| (0. ..=500.).contains(x)));
+        assert_eq!(xs.len(), 6);
+    }
+
+    #[test]
     fn marking_resolution_walks_the_ladder() {
         assert_eq!(marking_resolution(5.0), 0.5);
         assert_eq!(marking_resolution(10.0), 0.5);
@@ -3585,6 +4207,19 @@ mod tests {
         assert_eq!(Transform::initial(0.0).position, 0.0);
         // `Math.min(totalDuration(), 60 * 10)`.
         assert_eq!(Transform::initial(3_600.0).zoom, 600.0);
+    }
+
+    #[test]
+    fn restored_transform_keeps_the_saved_view_and_clamps_to_the_timeline() {
+        let saved = Transform {
+            zoom: 17.05,
+            position: 12.5,
+        };
+        assert_eq!(Transform::restored(saved, 61.0), Some(saved));
+        let shorter = Transform::restored(saved, 10.0).unwrap();
+        assert_eq!(shorter.zoom, 10.0);
+        assert_eq!(shorter.position, 4.0);
+        assert_eq!(Transform::restored(Transform::default(), 61.0), None);
     }
 
     #[test]
@@ -3640,6 +4275,19 @@ mod tests {
             "{}",
             transform.position
         );
+    }
+
+    #[test]
+    fn an_origin_before_the_viewport_pins_to_its_left_edge() {
+        let mut transform = Transform {
+            zoom: 10.,
+            position: 20.,
+        };
+
+        transform.update_zoom(20., 5., 100.);
+
+        assert_eq!(transform.zoom, 20.);
+        assert_eq!(transform.position, 5.);
     }
 
     #[test]
@@ -4059,7 +4707,40 @@ mod tests {
         let SegmentDetail::Clip { name, .. } = &model.clips[1].detail else {
             panic!("not a clip")
         };
-        assert_eq!(name.as_ref(), "Clip 1");
+        assert_eq!(name.as_ref(), "Clip 2");
+    }
+
+    #[test]
+    fn numbered_clip_labels_match_the_clips_panel() {
+        let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [
+                    { "recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 4.0 },
+                    { "recordingSegment": 2, "timescale": 1.0, "start": 0.0, "end": 4.0 },
+                    { "recordingSegment": 1, "timescale": 1.0, "start": 0.0, "end": 4.0 },
+                    { "recordingSegment": 1, "timescale": 1.0, "start": 4.0, "end": 6.0, "name": "Intro" }
+                ],
+                "zoomSegments": []
+            }
+        }))
+        .unwrap();
+
+        let model = TimelineModel::build(&config, false, true);
+        let names: Vec<String> = model
+            .clips
+            .iter()
+            .map(|clip| {
+                let SegmentDetail::Clip { name, .. } = &clip.detail else {
+                    panic!("not a clip")
+                };
+                name.to_string()
+            })
+            .collect();
+        assert_eq!(names, ["Clip 1", "Clip 3", "Clip 2", "Intro"]);
+        let segments = &config.timeline.as_ref().unwrap().segments;
+        for (index, name) in names.iter().enumerate().take(3) {
+            assert_eq!(*name, crate::editor_clips::segment_label(segments, index));
+        }
     }
 
     #[test]
@@ -4158,7 +4839,7 @@ mod tests {
     }
 
     #[test]
-    fn clip_mute_indicators_follow_speed_audio_modes() {
+    fn clip_waveforms_and_mute_indicators_follow_speed_audio_modes() {
         let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
             "timeline": {
                 "segments": [
@@ -4177,7 +4858,7 @@ mod tests {
                 clip.detail,
                 SegmentDetail::Clip { muted, .. } if muted == expected_muted
             ));
-            assert!(!clip.detail.shows_waveform());
+            assert_eq!(clip.detail.shows_waveform(), !expected_muted);
         }
     }
 
@@ -4282,6 +4963,55 @@ mod tests {
     }
 
     #[test]
+    fn zoom_creation_respects_gap_edges_at_zoomed_out_scales() {
+        let model = TimelineModel {
+            zoom: vec![Segment {
+                start: 20.0,
+                end: 24.0,
+                lane: 0,
+                detail: SegmentDetail::Zoom {
+                    amount: 1.5,
+                    automatic: true,
+                },
+            }],
+            total_duration: 30.0,
+            ..TimelineModel::default()
+        };
+        assert_eq!(new_zoom_segment(&model, 18.0, 0.05), Some((16.0, 20.0)));
+        assert_eq!(new_zoom_segment(&model, 29.5, 0.05), Some((26.0, 30.0)));
+    }
+
+    #[test]
+    fn zoom_creation_requires_a_full_gap_inside_the_timeline() {
+        let model = TimelineModel {
+            zoom: vec![Segment {
+                start: 2.0,
+                end: 8.0,
+                lane: 0,
+                detail: SegmentDetail::Zoom {
+                    amount: 1.5,
+                    automatic: true,
+                },
+            }],
+            total_duration: 10.0,
+            ..TimelineModel::default()
+        };
+        assert_eq!(new_zoom_segment(&model, 1.5, 0.05), None);
+        assert_eq!(new_zoom_segment(&model, 9.0, 0.05), None);
+        assert_eq!(new_zoom_segment(&model, 1.5, 0.025), Some((0.0, 2.0)));
+        assert_eq!(new_zoom_segment(&model, 9.0, 0.025), Some((8.0, 10.0)));
+        assert_eq!(new_zoom_segment(&model, 10.0, 0.01), None);
+        assert_eq!(new_zoom_segment(&model, 11.0, 0.01), None);
+        assert_eq!(new_zoom_segment(&model, -0.5, 0.01), None);
+        assert_eq!(new_zoom_segment(&model, f64::NAN, 0.01), None);
+        let empty = TimelineModel {
+            total_duration: 0.5,
+            ..TimelineModel::default()
+        };
+        assert_eq!(new_zoom_segment(&empty, 0.0, 0.01), None);
+    }
+
+    #[test]
     fn scene_preview_and_creation_share_non_overlapping_placement() {
         let scene = |start, end| Segment {
             start,
@@ -4336,21 +5066,23 @@ mod tests {
         };
         let mut peaks = vec![-60.; 220];
         peaks[200..].fill(-30.);
+        let peaks = Arc::new(peaks);
+        let geometry = |scale| WaveformGeometry {
+            peaks: peaks.clone(),
+            range: (0., 2.),
+            target_samples: 400,
+            holds: Vec::new(),
+            source_start: 20.,
+            timescale: 1.,
+            origin: gpui::point(px(0.), px(26.)),
+            size: gpui::size(px(200.), px(18.)),
+            scale,
+            clip_bounds: bounds,
+        };
         for volume in [0.25, 0.5, 1.0, 2.0] {
             for gain in [-15., 0.] {
                 let scale = gain_to_scale(gain) * volume;
-                let path = waveform_path(
-                    &peaks,
-                    (0., 2.),
-                    400,
-                    &[],
-                    20.,
-                    gpui::point(px(0.), px(26.)),
-                    gpui::size(px(200.), px(18.)),
-                    scale,
-                    bounds,
-                )
-                .unwrap();
+                let path = waveform_path(&geometry(scale)).unwrap();
                 let top = path
                     .vertices
                     .iter()
@@ -4364,20 +5096,7 @@ mod tests {
                 assert!((top - expected_top).abs() < 0.01, "{top} != {expected_top}");
             }
         }
-        assert!(
-            waveform_path(
-                &peaks,
-                (0., 2.),
-                400,
-                &[],
-                20.,
-                gpui::point(px(0.), px(26.)),
-                gpui::size(px(200.), px(18.)),
-                0.,
-                bounds,
-            )
-            .is_none()
-        );
+        assert!(waveform_path(&geometry(0.)).is_none());
     }
 
     #[test]
@@ -4408,21 +5127,589 @@ mod tests {
     fn peak_extraction_is_one_value_per_hundred_milliseconds() {
         // Two chunks of full-scale mono at the crate's own sample rate.
         let samples = vec![1.0f32; AUDIO_SAMPLE_RATE / 5];
-        let peaks = waveform_peaks(&samples, 1);
+        let peaks = waveform_peaks(&[&samples], 1);
         assert_eq!(peaks.len(), 2);
         // 20 * log10(1.0) = 0 dBFS.
         assert!(peaks.iter().all(|value| value.abs() < 1e-4), "{peaks:?}");
 
         // Stereo halves the chunk count for the same sample buffer: the chunk
         // is `CHUNK_SIZE * channels` wide.
-        assert_eq!(waveform_peaks(&samples, 2).len(), 1);
+        assert_eq!(waveform_peaks(&[&samples], 2).len(), 1);
 
         // Digital silence is pinned to -60 rather than -inf.
         let silent = vec![0.0f32; AUDIO_SAMPLE_RATE / 10];
-        assert_eq!(waveform_peaks(&silent, 1), vec![-60.0]);
+        assert_eq!(waveform_peaks(&[&silent], 1), vec![-60.0]);
 
         // An empty track is an empty table, not a panic.
         assert!(waveform_peaks(&[], 1).is_empty());
+    }
+
+    fn waveform_vertices(path: &gpui::Path<Pixels>) -> Vec<(f32, f32)> {
+        path.vertices
+            .iter()
+            .map(|vertex| {
+                (
+                    f32::from(vertex.xy_position.x),
+                    f32::from(vertex.xy_position.y),
+                )
+            })
+            .collect()
+    }
+
+    fn speech_like_peaks(len: usize, period: f32) -> Arc<Vec<f32>> {
+        Arc::new(
+            (0..len)
+                .map(|i| -40. + 30. * ((i as f32 / period).sin().abs()))
+                .collect(),
+        )
+    }
+
+    fn waveform_geometry(peaks: Arc<Vec<f32>>) -> WaveformGeometry {
+        WaveformGeometry {
+            peaks,
+            range: (0., 20.),
+            target_samples: 400,
+            holds: Vec::new(),
+            source_start: 5.,
+            timescale: 1.,
+            origin: gpui::point(px(10.), px(26.)),
+            size: gpui::size(px(300.), px(18.)),
+            scale: 0.8,
+            clip_bounds: gpui::Bounds {
+                origin: gpui::point(px(10.), px(0.)),
+                size: gpui::size(px(300.), px(44.)),
+            },
+        }
+    }
+
+    #[test]
+    fn waveform_path_retimes_trimmed_source_around_holds() {
+        let mut peaks = vec![-60.; 200];
+        peaks[140..160].fill(-6.);
+        let peaks = Arc::new(peaks);
+        for timescale in [0.25, 0.5, 2.0, 8.0] {
+            for holds in [vec![], vec![(1. / timescale, 1. / timescale + 1.)]] {
+                let held = if holds.is_empty() { 0. } else { 1. };
+                let duration = 8. / timescale + held;
+                for range in [(0., duration), (duration / 4., duration * 0.9)] {
+                    let path = waveform_path(&WaveformGeometry {
+                        peaks: peaks.clone(),
+                        range,
+                        target_samples: 1200,
+                        holds: holds.clone(),
+                        source_start: 10.,
+                        timescale,
+                        origin: gpui::point(px(0.), px(26.)),
+                        size: gpui::size(px(600.), px(18.)),
+                        scale: 1.,
+                        clip_bounds: gpui::Bounds {
+                            origin: gpui::point(px(0.), px(0.)),
+                            size: gpui::size(px(600.), px(44.)),
+                        },
+                    })
+                    .unwrap();
+                    let (first, last) = path
+                        .vertices
+                        .iter()
+                        .filter(|vertex| f32::from(vertex.xy_position.y) < 35.)
+                        .map(|vertex| {
+                            range.0
+                                + f64::from(f32::from(vertex.xy_position.x)) / 600.
+                                    * (range.1 - range.0)
+                        })
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), time| {
+                            (first.min(time), last.max(time))
+                        });
+                    let expected_start = 4. / timescale + held;
+                    let expected_end = 6. / timescale + held;
+                    assert!(
+                        (first - expected_start).abs() < 0.2 / timescale,
+                        "{timescale}x, {holds:?}, {range:?}: first {first}, expected {expected_start}"
+                    );
+                    assert!(
+                        (last - expected_end).abs() < 0.2 / timescale,
+                        "{timescale}x, {holds:?}, {range:?}: last {last}, expected {expected_end}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_retimed_waveform_does_not_read_past_the_trim_end() {
+        let mut peaks = vec![-60.; 200];
+        peaks[103..105].fill(0.);
+        let geometry = WaveformGeometry {
+            range: (0., 0.025),
+            source_start: 10.,
+            timescale: 8.,
+            ..waveform_geometry(Arc::new(peaks))
+        };
+        let path = waveform_path(&geometry).unwrap();
+        let silent = waveform_path(&WaveformGeometry {
+            peaks: Arc::new(vec![-60.; 200]),
+            ..geometry
+        })
+        .unwrap();
+        assert_eq!(waveform_vertices(&path), waveform_vertices(&silent));
+    }
+
+    #[test]
+    fn the_waveform_window_always_covers_the_visible_slice() {
+        let duration = 120.;
+        let zoom = 20.;
+        let mut start = 0.;
+        while start + zoom <= duration {
+            let visible = (start, start + zoom);
+            let window = waveform_window(visible, zoom, duration);
+            assert!(
+                window.0 <= visible.0 && window.1 >= visible.1,
+                "{window:?} {visible:?}"
+            );
+            assert!(window.1 - window.0 <= zoom * 1.5 + 1e-9);
+            start += 0.37;
+        }
+    }
+
+    #[test]
+    fn a_fully_visible_segment_covers_exactly_its_visible_slice() {
+        assert_eq!(waveform_window((0., 8.), 30., 8.), (0., 8.));
+        assert_eq!(waveform_window((0., 30.), 30., 30.), (0., 30.));
+    }
+
+    #[test]
+    fn scrolling_reuses_the_window_for_a_quarter_viewport() {
+        let zoom = 20.;
+        let duration = 600.;
+        let mut windows = std::collections::HashSet::new();
+        // 60 s of follow-mode playback at 60 fps.
+        for frame in 0..3600 {
+            let start = 100. + frame as f64 / 60.;
+            let window = waveform_window((start, start + zoom), zoom, duration);
+            windows.insert((window.0.to_bits(), window.1.to_bits()));
+        }
+        assert!(windows.len() <= 13, "{} distinct windows", windows.len());
+    }
+
+    #[test]
+    fn a_translated_relative_path_matches_one_built_in_place() {
+        let peaks = speech_like_peaks(400, 7.);
+        let offset = gpui::point(px(250.5), px(312.25));
+        let relative = waveform_geometry(peaks.clone());
+        let path = waveform_path(&relative).unwrap();
+        let moved = translated_path(path.clone(), offset);
+        for (before, after) in path.vertices.iter().zip(&moved.vertices) {
+            assert_eq!(after.xy_position, before.xy_position + offset);
+        }
+        assert_eq!(moved.bounds.origin, path.bounds.origin + offset);
+        assert_eq!(moved.bounds.size, path.bounds.size);
+
+        // Building at the absolute position gives the same shape; the
+        // tessellator's triangle order can differ with float rounding, so the
+        // comparison is on the vertex count and the bounds.
+        let absolute = WaveformGeometry {
+            origin: relative.origin + offset,
+            clip_bounds: gpui::Bounds {
+                origin: relative.clip_bounds.origin + offset,
+                size: relative.clip_bounds.size,
+            },
+            ..relative.clone()
+        };
+        let built = waveform_path(&absolute).unwrap();
+        assert_eq!(built.vertices.len(), moved.vertices.len());
+        let close = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() < 0.01;
+        assert!(close(built.bounds.origin.x, moved.bounds.origin.x));
+        assert!(close(built.bounds.origin.y, moved.bounds.origin.y));
+        assert!(close(built.bounds.size.width, moved.bounds.size.width));
+        assert!(close(built.bounds.size.height, moved.bounds.size.height));
+    }
+
+    #[test]
+    fn follow_mode_paths_are_built_once_per_window() {
+        let paths = WaveformPaths::default();
+        let slot = (0, WaveformTrack::Mic);
+        let peaks = speech_like_peaks(2000, 9.);
+        let zoom = 20.;
+        let segment = (12., 190.);
+        let full_width = 190. * 60.;
+        let canvas = (px(44.), px(full_width as f32), px(44.), px(18.));
+        for frame in 0..600 {
+            let position = 40. + frame as f64 / 60.;
+            let layout = waveform_layout((position, zoom), segment, full_width, canvas).unwrap();
+            let geometry = WaveformGeometry {
+                range: layout.range,
+                target_samples: layout.samples,
+                origin: layout.origin,
+                size: layout.size,
+                clip_bounds: layout.clip_bounds,
+                ..waveform_geometry(peaks.clone())
+            };
+            paths.get_or_build(slot, geometry).unwrap();
+        }
+        let stats = paths.stats();
+        assert!(stats.builds <= 3, "{stats:?}");
+        assert_eq!(stats.builds + stats.hits, 600);
+    }
+
+    #[test]
+    fn retimed_waveforms_stay_in_place_across_scrolled_windows() {
+        // A 2x clip from source 10 s with a 1 s hold at output 2..3 s: the
+        // loud source 30..32 s lands at segment-local output 11..12 s.
+        let mut peaks = vec![-60.; 600];
+        peaks[300..320].fill(-6.);
+        let peaks = Arc::new(peaks);
+        let zoom = 6.;
+        let segment = (12., 21.);
+        let full_width = 21. * 60.;
+        let canvas = (px(44.), px(full_width as f32), px(44.), px(18.));
+        let offset = gpui::point(px(100.), px(50.));
+        for visible_start in [6.5, 8., 9.5] {
+            let layout = waveform_layout(
+                (segment.0 + visible_start, zoom),
+                segment,
+                full_width,
+                canvas,
+            )
+            .unwrap();
+            assert!(layout.range.0 > 0. && layout.range.0 < visible_start);
+            let path = waveform_path(&WaveformGeometry {
+                peaks: peaks.clone(),
+                range: layout.range,
+                target_samples: layout.samples,
+                holds: vec![(2., 3.)],
+                source_start: 10.,
+                timescale: 2.,
+                origin: layout.origin,
+                size: layout.size,
+                scale: 1.,
+                clip_bounds: layout.clip_bounds,
+            })
+            .unwrap();
+            let path = translated_path(path, offset);
+            let (first, last) = path
+                .vertices
+                .iter()
+                .filter(|vertex| f32::from(vertex.xy_position.y) < 59.)
+                .map(|vertex| f64::from(f32::from(vertex.xy_position.x) - 100.) / 60.)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(first, last), time| {
+                    (first.min(time), last.max(time))
+                });
+            assert!(
+                (first - 11.).abs() < 0.1,
+                "{visible_start}: {layout:?} first {first}"
+            );
+            assert!(
+                (last - 12.).abs() < 0.1,
+                "{visible_start}: {layout:?} last {last}"
+            );
+        }
+    }
+
+    fn imported_audio(silent_secs: usize, loud_secs: usize) -> cap_audio::AudioData {
+        let mut samples = vec![0.0_f32; silent_secs * AUDIO_SAMPLE_RATE * 2];
+        samples.resize((silent_secs + loud_secs) * AUDIO_SAMPLE_RATE * 2, 0.5);
+        cap_audio::AudioData::from_samples(samples, 2)
+    }
+
+    #[test]
+    fn an_imported_waveform_follows_the_segments_trim() {
+        let waveform = ImportedWaveform::from_audio(&imported_audio(5, 1));
+        assert_eq!(waveform.peaks.len(), 60);
+        assert!(waveform.covers((0, 6 * AUDIO_SAMPLE_RATE)));
+
+        let untrimmed = waveform.source_origin(0.);
+        assert_eq!(
+            waveform_amplitude(&waveform.peaks, Some(untrimmed + 0.5)),
+            0.
+        );
+        assert!(waveform_amplitude(&waveform.peaks, Some(untrimmed + 5.5)) > 0.8);
+
+        let trimmed = waveform.source_origin(5.);
+        assert!(waveform_amplitude(&waveform.peaks, Some(trimmed + 0.5)) > 0.8);
+        assert_eq!(waveform_amplitude(&waveform.peaks, Some(trimmed + 1.5)), 0.);
+    }
+
+    #[test]
+    fn a_range_decoded_waveform_is_indexed_from_its_first_decoded_frame() {
+        let loud = ImportedWaveform::from_audio(&imported_audio(0, 1));
+        let waveform = ImportedWaveform {
+            peaks: loud.peaks,
+            source_start: 5 * AUDIO_SAMPLE_RATE,
+            source_end: 6 * AUDIO_SAMPLE_RATE,
+        };
+        let origin = waveform.source_origin(5.);
+        assert!(waveform_amplitude(&waveform.peaks, Some(origin + 0.05)) > 0.8);
+        assert!(waveform_amplitude(&waveform.peaks, Some(origin + 0.95)) > 0.8);
+        assert_eq!(waveform_amplitude(&waveform.peaks, Some(origin + 1.05)), 0.);
+        assert_eq!(waveform_amplitude(&waveform.peaks, Some(origin - 0.05)), 0.);
+
+        assert!(waveform.covers((5 * AUDIO_SAMPLE_RATE, 6 * AUDIO_SAMPLE_RATE)));
+        assert!(!waveform.covers((4 * AUDIO_SAMPLE_RATE, 6 * AUDIO_SAMPLE_RATE)));
+        assert!(!waveform.covers((5 * AUDIO_SAMPLE_RATE, 7 * AUDIO_SAMPLE_RATE)));
+    }
+
+    #[test]
+    fn audio_segments_carry_the_source_mapping_their_waveform_reads() {
+        let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [{ "recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 20.0 }],
+                "zoomSegments": [],
+                "audioSegments": [
+                    { "start": 2.0, "end": 6.0, "track": 0, "path": "audio/song.mp3",
+                      "trimStart": 1.5, "volumeDb": -6.0 }
+                ]
+            }
+        }))
+        .expect("the fixture parses");
+        let model = TimelineModel::build(&config, false, false);
+        let SegmentDetail::Audio {
+            path,
+            trim_start,
+            volume_db,
+            ..
+        } = &model.audio[0].detail
+        else {
+            panic!("{:?}", model.audio[0].detail);
+        };
+        assert_eq!(path.as_ref(), "audio/song.mp3");
+        assert_eq!(*trim_start, 1.5);
+        assert_eq!(*volume_db, -6.);
+    }
+
+    #[test]
+    fn imported_and_clip_waveforms_cache_in_separate_slots() {
+        let canvas = (px(44.), px(600.), px(44.), px(18.));
+        let layout = waveform_layout((0., 20.), (0., 10.), 600., canvas).unwrap();
+        let geometry = |peaks: Arc<Vec<f32>>| WaveformGeometry {
+            peaks,
+            range: layout.range,
+            target_samples: layout.samples,
+            holds: Vec::new(),
+            source_start: 0.,
+            timescale: 1.,
+            origin: layout.origin,
+            size: layout.size,
+            scale: 1.,
+            clip_bounds: layout.clip_bounds,
+        };
+        let clip = Arc::new(vec![-12.0_f32; 100]);
+        let imported = ImportedWaveform::from_audio(&imported_audio(5, 5)).peaks;
+        let paths = WaveformPaths::default();
+        for _ in 0..3 {
+            paths
+                .get_or_build((0, WaveformTrack::Mic), geometry(clip.clone()))
+                .unwrap();
+            paths
+                .get_or_build((0, WaveformTrack::Imported), geometry(imported.clone()))
+                .unwrap();
+        }
+        let stats = paths.stats();
+        assert_eq!((stats.builds, stats.hits), (2, 4));
+    }
+
+    #[test]
+    fn an_off_screen_segment_has_no_waveform_layout() {
+        let canvas = (px(44.), px(600.), px(44.), px(18.));
+        assert!(waveform_layout((0., 20.), (30., 10.), 600., canvas).is_none());
+        assert!(waveform_layout((50., 20.), (30., 10.), 600., canvas).is_none());
+    }
+
+    #[test]
+    fn the_wider_window_keeps_the_on_screen_sample_density_at_the_cap() {
+        for (window, viewport) in [(15_000., 10_000.), (4_500., 3_000.), (900., 600.)] {
+            let samples = waveform_window_sample_count(window, viewport);
+            let window_density = samples as f64 / window;
+            let visible_density = waveform_sample_count(viewport) as f64 / viewport;
+            assert!(
+                (window_density - visible_density).abs() < 1e-3,
+                "{window} {viewport}: {window_density} vs {visible_density}"
+            );
+        }
+        assert_eq!(waveform_window_sample_count(300., 600.), 600);
+        assert_eq!(waveform_window_sample_count(300., 0.), 600);
+    }
+
+    #[test]
+    fn cached_waveform_matches_an_uncached_build_after_every_input_change() {
+        let paths = WaveformPaths::default();
+        let slot = (0, WaveformTrack::Mic);
+        let base = waveform_geometry(speech_like_peaks(300, 7.));
+        let first = paths.get_or_build(slot, base.clone()).unwrap();
+        let again = paths.get_or_build(slot, base.clone()).unwrap();
+        assert_eq!(waveform_vertices(&first), waveform_vertices(&again));
+        assert_eq!(paths.stats().builds, 1);
+        assert_eq!(paths.stats().hits, 1);
+
+        let same_contents_new_table = Arc::new((*base.peaks).clone());
+        let mutations: Vec<(&str, WaveformGeometry)> = vec![
+            (
+                "range",
+                WaveformGeometry {
+                    range: (2., 20.),
+                    ..base.clone()
+                },
+            ),
+            (
+                "samples",
+                WaveformGeometry {
+                    target_samples: 200,
+                    ..base.clone()
+                },
+            ),
+            (
+                "hold added",
+                WaveformGeometry {
+                    holds: vec![(4., 6.)],
+                    ..base.clone()
+                },
+            ),
+            (
+                "speed",
+                WaveformGeometry {
+                    timescale: 2.,
+                    ..base.clone()
+                },
+            ),
+            (
+                "source start",
+                WaveformGeometry {
+                    source_start: 6.,
+                    ..base.clone()
+                },
+            ),
+            (
+                "origin",
+                WaveformGeometry {
+                    origin: gpui::point(px(12.), px(26.)),
+                    ..base.clone()
+                },
+            ),
+            (
+                "size",
+                WaveformGeometry {
+                    size: gpui::size(px(280.), px(18.)),
+                    ..base.clone()
+                },
+            ),
+            (
+                "scale",
+                WaveformGeometry {
+                    scale: 0.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                "clip bounds",
+                WaveformGeometry {
+                    clip_bounds: gpui::Bounds {
+                        origin: gpui::point(px(10.), px(0.)),
+                        size: gpui::size(px(40.), px(44.)),
+                    },
+                    ..base.clone()
+                },
+            ),
+            (
+                "new table, new contents",
+                WaveformGeometry {
+                    peaks: speech_like_peaks(300, 3.),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (label, mutated) in mutations {
+            let paths = WaveformPaths::default();
+            paths.get_or_build(slot, base.clone()).unwrap();
+            let cached = paths.get_or_build(slot, mutated.clone()).unwrap();
+            let uncached = waveform_path(&mutated).unwrap();
+            assert_eq!(
+                waveform_vertices(&cached),
+                waveform_vertices(&uncached),
+                "{label}"
+            );
+            assert_eq!(paths.stats().builds, 2, "{label} must rebuild");
+            assert_ne!(
+                waveform_vertices(&cached),
+                waveform_vertices(&first),
+                "{label} must change the mesh"
+            );
+        }
+
+        let paths = WaveformPaths::default();
+        paths.get_or_build(slot, base.clone()).unwrap();
+        let rebuilt = paths
+            .get_or_build(
+                slot,
+                WaveformGeometry {
+                    peaks: same_contents_new_table,
+                    ..base
+                },
+            )
+            .unwrap();
+        assert_eq!(waveform_vertices(&rebuilt), waveform_vertices(&first));
+        assert_eq!(paths.stats().builds, 2);
+    }
+
+    #[test]
+    fn split_segments_from_one_recording_clip_keep_their_own_paths() {
+        let paths = WaveformPaths::default();
+        let peaks = speech_like_peaks(300, 7.);
+        let first_half = WaveformGeometry {
+            range: (0., 10.),
+            ..waveform_geometry(peaks.clone())
+        };
+        let second_half = WaveformGeometry {
+            source_start: 15.,
+            origin: gpui::point(px(320.), px(26.)),
+            ..waveform_geometry(peaks)
+        };
+        for _ in 0..4 {
+            let a = paths
+                .get_or_build((0, WaveformTrack::Mic), first_half.clone())
+                .unwrap();
+            let b = paths
+                .get_or_build((1, WaveformTrack::Mic), second_half.clone())
+                .unwrap();
+            assert_eq!(
+                waveform_vertices(&a),
+                waveform_vertices(&waveform_path(&first_half).unwrap())
+            );
+            assert_eq!(
+                waveform_vertices(&b),
+                waveform_vertices(&waveform_path(&second_half).unwrap())
+            );
+        }
+        assert_eq!(paths.stats().builds, 2);
+        assert_eq!(paths.stats().hits, 6);
+    }
+
+    #[test]
+    fn waveform_cache_keeps_only_paths_painted_last_frame() {
+        let paths = WaveformPaths::default();
+        let geometry = waveform_geometry(speech_like_peaks(300, 7.));
+        for index in 0..4 {
+            paths
+                .get_or_build((index, WaveformTrack::Mic), geometry.clone())
+                .unwrap();
+            paths
+                .get_or_build((index, WaveformTrack::System), geometry.clone())
+                .unwrap();
+        }
+        paths.sweep();
+        paths
+            .get_or_build((1, WaveformTrack::Mic), geometry.clone())
+            .unwrap();
+        paths.sweep();
+        let stats = paths.stats();
+        assert_eq!((stats.builds, stats.hits), (8, 1));
+
+        paths
+            .get_or_build((1, WaveformTrack::Mic), geometry.clone())
+            .unwrap();
+        paths
+            .get_or_build((0, WaveformTrack::Mic), geometry)
+            .unwrap();
+        let stats = paths.stats();
+        assert_eq!((stats.builds, stats.hits), (9, 2));
     }
 
     #[test]
@@ -4436,17 +5723,18 @@ mod tests {
                 for gain in [0.1, 0.5, 1., 2.] {
                     let x = start / 10. * width as f64;
                     let span = (end - start) / 10. * width as f64;
-                    let path = waveform_path(
-                        &[-6.; 200],
-                        (start, end),
-                        200,
-                        &[],
-                        0.,
-                        gpui::point(px(50. + x as f32), px(56.)),
-                        gpui::size(px(span as f32), px(18.)),
-                        gain,
-                        bounds,
-                    )
+                    let path = waveform_path(&WaveformGeometry {
+                        peaks: Arc::new(vec![-6.; 200]),
+                        range: (start, end),
+                        target_samples: 200,
+                        holds: Vec::new(),
+                        source_start: 0.,
+                        timescale: 1.,
+                        origin: gpui::point(px(50. + x as f32), px(56.)),
+                        size: gpui::size(px(span as f32), px(18.)),
+                        scale: gain,
+                        clip_bounds: bounds,
+                    })
                     .unwrap();
                     assert!(!path.vertices.is_empty());
                     for vertex in &path.vertices {
@@ -4629,6 +5917,57 @@ mod style_image_tests {
     }
 
     #[test]
+    fn shape_lanes_build_rows_and_segments_in_the_overlay_stack() {
+        let project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [{"start": 0, "end": 20, "timescale": 1}],
+                "zoomSegments": [],
+                "textSegments": [{"start": 0.0, "end": 2.0}],
+                "shapeSegments": [
+                    {"start": 1.0, "end": 3.0, "kind": "badge", "fill": true, "fillColor": "#00FF00"},
+                    {"start": 2.0, "end": 4.0, "track": 1, "kind": "rectangle", "enabled": false}
+                ]
+            }
+        }))
+        .unwrap();
+        let model = TimelineModel::build(&project, false, false);
+        let lanes = TrackLanes::from_project(&project, false);
+        assert_eq!(lanes.shape, 2);
+        assert!(lanes.is_active(TrackKind::Shape));
+        assert_eq!(lanes.count(TrackKind::Shape), 2);
+        let overlays = model
+            .rows
+            .iter()
+            .filter(|row| row.kind.overlay_track(row.lane).is_some())
+            .map(|row| (row.kind, row.lane))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            overlays,
+            [
+                (TrackKind::Text, 0),
+                (TrackKind::Shape, 1),
+                (TrackKind::Shape, 0)
+            ]
+        );
+        let shapes = model.segments(TrackKind::Shape);
+        assert_eq!(shapes.len(), 2);
+        assert!(matches!(
+            shapes[0].detail,
+            SegmentDetail::Shape {
+                kind: ShapeKind::Badge,
+                enabled: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            shapes[1].detail,
+            SegmentDetail::Shape { enabled: false, .. }
+        ));
+        assert!(TrackKind::Shape.supports_multiple());
+        assert!(ADD_TRACK_OPTIONS.contains(&TrackKind::Shape));
+    }
+
+    #[test]
     fn style_image_scene_availability_uses_source_camera_and_stable_style_requirement() {
         let mut project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
             "camera":{"hide":true}, "timeline":{"zoomSegments":[],"segments":[{"start":0,"end":20,"timescale":1}],
@@ -4715,7 +6054,7 @@ pub(crate) fn render_preparing_timeline(
                         .items_center()
                         .pl(px(10.))
                         .text_size(px(12.))
-                        .child("Clip"),
+                        .child(tr::editor::timeline::track::clip()),
                 )
                 .child(
                     div()
@@ -4756,7 +6095,7 @@ pub(crate) fn render_preparing_timeline(
                         .bottom_0()
                         .text_size(px(12.))
                         .text_color(Hsla::from(theme.editor.text_3))
-                        .child("Timeline"),
+                        .child(tr::editor::timeline::title()),
                 ),
         )
         .child(

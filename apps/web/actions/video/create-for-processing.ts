@@ -4,7 +4,7 @@ import { db } from "@cap/database";
 import { getCurrentUser } from "@cap/database/auth/session";
 import { nanoId } from "@cap/database/helpers";
 import { videos, videoUploads } from "@cap/database/schema";
-import { serverEnv } from "@cap/env";
+import { getNewVideoPublic } from "@cap/database/video-sharing-default";
 import { userIsPro } from "@cap/utils";
 import { Storage as StorageService } from "@cap/web-backend";
 import {
@@ -15,6 +15,7 @@ import {
 } from "@cap/web-domain";
 import { Option } from "effect";
 import { revalidatePath } from "next/cache";
+import { requirePersonalFolder } from "@/actions/folders/require-personal-folder";
 import { requireOrganizationAccess } from "@/actions/organization/authorization";
 import { runPromise } from "@/lib/server";
 
@@ -45,22 +46,10 @@ export async function createVideoForServerProcessing({
 
 	if (!user) throw new Error("Unauthorized");
 
-	// Free-tier length cap. `duration` here is client-supplied metadata sent at
-	// upload-start, so it is only authoritative when a positive value is given
-	// (instant recordings legitimately start with 0/unknown duration). A
-	// positive declared duration over the cap is rejected up-front; the real
-	// duration is only known at finalize, which is where the cap must ultimately
-	// be enforced.
-	if (
-		!userIsPro(user) &&
-		typeof duration === "number" &&
-		Number.isFinite(duration) &&
-		duration > 300
-	) {
-		throw new Error("upgrade_required");
-	}
+	if (!userIsPro(user)) throw new Error("upgrade_required");
 
 	await requireOrganizationAccess(user.id, orgId);
+	if (folderId) await requirePersonalFolder(user.id, orgId, folderId);
 
 	const videoId = Video.VideoId.make(nanoId());
 
@@ -88,9 +77,8 @@ export async function createVideoForServerProcessing({
 		orgId,
 	).pipe(runPromise);
 
-	await db()
-		.insert(videos)
-		.values({
+	await db().transaction(async (tx) => {
+		await tx.insert(videos).values({
 			id: videoId,
 			name: videoTitle,
 			ownerId: user.id,
@@ -98,16 +86,17 @@ export async function createVideoForServerProcessing({
 			source: { type: "webMP4" as const },
 			bucket: Option.getOrNull(uploadResult.bucketId),
 			storageIntegrationId: Option.getOrNull(uploadResult.storageIntegrationId),
-			public: serverEnv().CAP_VIDEOS_DEFAULT_PUBLIC,
+			public: await getNewVideoPublic(orgId),
 			...(folderId ? { folderId } : {}),
 		});
 
-	await db().insert(videoUploads).values({
-		videoId,
-		mode: "singlepart",
-		phase: "uploading",
-		processingProgress: 0,
-		rawFileKey,
+		await tx.insert(videoUploads).values({
+			videoId,
+			mode: "singlepart",
+			phase: "uploading",
+			processingProgress: 0,
+			rawFileKey,
+		});
 	});
 
 	revalidatePath("/dashboard/caps");

@@ -10,13 +10,15 @@ pub struct RawCursorPosition {
 
 impl RawCursorPosition {
     pub fn get() -> Self {
+        #[cfg(target_os = "macos")]
+        let device_state = DeviceState;
+        #[cfg(not(target_os = "macos"))]
         let device_state = DeviceState::new();
-        let position = device_state.get_mouse().coords;
+        Self::from_coords(device_state.get_mouse().coords)
+    }
 
-        Self {
-            x: position.0,
-            y: position.1,
-        }
+    pub fn from_coords((x, y): (i32, i32)) -> Self {
+        Self { x, y }
     }
 
     pub fn relative_to_display(&self, display: Display) -> Option<RelativeCursorPosition> {
@@ -138,7 +140,7 @@ impl std::fmt::Debug for RelativeCursorPosition {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 /// Needs to be logical coordinates on macOS and physical on Windows
 /// This type is opqaue on purpose as the logical/physical invariants need to hold
 pub struct CursorCropBounds {

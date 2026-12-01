@@ -101,11 +101,7 @@ export const screenRecordMacContent = {
 		},
 	],
 
-	video: {
-		url: "/videos/cap-mac-screen-recorder-demo.mp4",
-		thumbnail: "/videos/cap-mac-screen-recorder-thumbnail.png",
-		alt: "Cap screen recorder demo on macOS showing high-quality recording",
-	},
+	video: {},
 
 	cta: {
 		title: "Get Started with Cap – The Best Screen Recorder for Mac",

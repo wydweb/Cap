@@ -3,7 +3,7 @@ import { db } from "@cap/database";
 import { videos, videoUploads } from "@cap/database/schema";
 import { serverEnv } from "@cap/env";
 import type { Video } from "@cap/web-domain";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { handleAudioLevelPublication } from "@/lib/audio-level-publication";
 import { SourceCommitPendingError } from "@/lib/desktop-recording-jobs";
@@ -14,7 +14,23 @@ import {
 	recordingVerificationSchema,
 } from "@/lib/desktop-recording-verification";
 import { queueDesktopSegmentsFinalization } from "@/lib/desktop-segments-finalization";
+import { applyDeveloperVideoProgress } from "@/lib/developer-video-processing";
+import {
+	exceedsFreePlanMeasuredDuration,
+	FREE_PLAN_DURATION_WEBHOOK_PARAM,
+	MEDIA_LENGTH_LIMIT_ERROR_PREFIX,
+	measuredMediaSeconds,
+} from "@/lib/free-plan-duration";
+import { rejectFreePlanOverLimitVideo } from "@/lib/free-plan-duration-rejection";
+import { recordFreePlanMeasure } from "@/lib/free-plan-measure";
 import { invalidateGoogleDriveStorageQuotaCache } from "@/lib/google-drive-storage-quota";
+import { signalLoomImportFinished } from "@/lib/loom-import-signal";
+import { MEDIA_SERVER_SHUTDOWN_MESSAGE } from "@/lib/media-client";
+import { recordMediaInputPolicyStrike } from "@/lib/media-input-policy-strikes";
+import {
+	MEDIA_INPUT_POLICY_ERROR_CODE,
+	MEDIA_INPUT_REJECTED_ERROR_PREFIX,
+} from "@/lib/media-processing-policy";
 import {
 	queueVideoTranscription,
 	shouldQueueTranscriptionAfterMediaComplete,
@@ -44,6 +60,7 @@ interface ProgressWebhookPayload {
 	progress: number;
 	message?: string;
 	error?: string;
+	errorCode?: string;
 	metadata?: {
 		duration: number;
 		width: number;
@@ -55,7 +72,9 @@ interface ProgressWebhookPayload {
 		sampleRate: number | null;
 		bitrate: number;
 		fileSize: number;
+		timestampSpan?: number | null;
 	};
+	deferredSourceKey?: string;
 }
 
 function getValidDuration(duration: number) {
@@ -110,7 +129,32 @@ export async function POST(request: NextRequest) {
 			body.kind === "audio-levels"
 		)
 			return NextResponse.json(await handleAudioLevelPublication(body));
+		const developerVideoPart =
+			request.nextUrl.searchParams.get("developerVideo");
+		if (developerVideoPart && body && typeof body === "object")
+			return NextResponse.json(
+				await applyDeveloperVideoProgress(
+					body,
+					developerVideoPart,
+					request.nextUrl.searchParams.get("token"),
+				),
+			);
 		const payload = body as ProgressWebhookPayload;
+		const isInputPolicyViolation =
+			payload.phase === "error" &&
+			payload.errorCode === MEDIA_INPUT_POLICY_ERROR_CODE;
+		if (isInputPolicyViolation && typeof payload.videoId === "string") {
+			try {
+				await recordMediaInputPolicyStrike({
+					videoId: payload.videoId as Video.VideoId,
+				});
+			} catch (error) {
+				console.error("[media-server-webhook] Failed to record input policy", {
+					videoId: payload.videoId,
+					error,
+				});
+			}
+		}
 		if (
 			await applyEditProgress(
 				payload,
@@ -146,7 +190,9 @@ export async function POST(request: NextRequest) {
 		}
 		const isRetryableWorkflowError =
 			request.nextUrl.searchParams.get("retryable") === "true" &&
-			payload.phase === "error";
+			(payload.phase === "error" ||
+				(payload.phase === "cancelled" &&
+					payload.message === MEDIA_SERVER_SHUTDOWN_MESSAGE));
 
 		console.log(
 			"[media-server-webhook] Received progress update for video %s: %s (%d%%)",
@@ -156,6 +202,41 @@ export async function POST(request: NextRequest) {
 		);
 
 		const dbPhase = mapPhaseToDbPhase(payload.phase);
+		// The limit applies only to the upload this job was started for: a
+		// late callback from an earlier upload is handled like any other.
+		const limitedUpload = request.nextUrl.searchParams.get(
+			FREE_PLAN_DURATION_WEBHOOK_PARAM,
+		);
+		const freePlanLimited = limitedUpload !== null;
+		const isLimitedUpload = (upload: { startedAt: Date | null } | undefined) =>
+			freePlanLimited &&
+			upload?.startedAt?.getTime().toString() === limitedUpload;
+
+		if (
+			freePlanLimited &&
+			payload.phase === "error" &&
+			payload.error?.startsWith(`${MEDIA_LENGTH_LIMIT_ERROR_PREFIX}:`)
+		) {
+			const [currentVideo] = await db()
+				.select()
+				.from(videos)
+				.where(eq(videos.id, payload.videoId as Video.VideoId));
+			const [currentUpload] = await db()
+				.select({
+					rawFileKey: videoUploads.rawFileKey,
+					startedAt: videoUploads.startedAt,
+				})
+				.from(videoUploads)
+				.where(eq(videoUploads.videoId, payload.videoId as Video.VideoId));
+			const status =
+				!currentVideo || !currentUpload
+					? "no-upload"
+					: isLimitedUpload(currentUpload)
+						? await rejectFreePlanOverLimitVideo(currentVideo, currentUpload)
+						: "not-limited";
+			if (status !== "not-limited")
+				return NextResponse.json({ success: true, status });
+		}
 
 		if (dbPhase === "complete") {
 			const [currentVideo] = await db()
@@ -163,7 +244,10 @@ export async function POST(request: NextRequest) {
 				.from(videos)
 				.where(eq(videos.id, payload.videoId as Video.VideoId));
 			const [currentUpload] = await db()
-				.select({ rawFileKey: videoUploads.rawFileKey })
+				.select({
+					rawFileKey: videoUploads.rawFileKey,
+					startedAt: videoUploads.startedAt,
+				})
 				.from(videoUploads)
 				.where(eq(videoUploads.videoId, payload.videoId as Video.VideoId));
 			const isEditUpload =
@@ -196,6 +280,40 @@ export async function POST(request: NextRequest) {
 					status: "queued-for-verification",
 				});
 			}
+			if (
+				currentVideo &&
+				!isEditUpload &&
+				isLimitedUpload(currentUpload) &&
+				exceedsFreePlanMeasuredDuration(
+					measuredMediaSeconds(payload.metadata),
+				) &&
+				(await rejectFreePlanOverLimitVideo(
+					currentVideo,
+					currentUpload,
+					measuredMediaSeconds(payload.metadata),
+				)) === "rejected"
+			) {
+				return NextResponse.json({ success: true, status: "rejected" });
+			}
+			const processedSeconds = measuredMediaSeconds(payload.metadata);
+			if (
+				currentVideo &&
+				currentUpload &&
+				!isEditUpload &&
+				freePlanLimited &&
+				processedSeconds !== null
+			)
+				await recordFreePlanMeasure(
+					currentVideo.id,
+					`${currentVideo.ownerId}/${currentVideo.id}/result.mp4`,
+					processedSeconds,
+				).catch((error) =>
+					console.error(
+						"[media-server-webhook] Could not record the length of %s:",
+						currentVideo.id,
+						error,
+					),
+				);
 			const receipt = proof
 				? currentVideo && payload.metadata
 					? await createVerifiedRecordingReceipt(
@@ -228,6 +346,48 @@ export async function POST(request: NextRequest) {
 					.where(eq(videos.id, payload.videoId as Video.VideoId));
 			}
 
+			const transcribeOnView =
+				request.nextUrl.searchParams.get("transcription") === "on-view";
+			const previewOnView =
+				request.nextUrl.searchParams.get("preview") === "on-view";
+			const deferredSourceKey =
+				currentVideo &&
+				typeof payload.deferredSourceKey === "string" &&
+				payload.deferredSourceKey.startsWith(
+					`${currentVideo.ownerId}/${currentVideo.id}/`,
+				) &&
+				payload.deferredSourceKey.endsWith(".webm")
+					? payload.deferredSourceKey
+					: undefined;
+			const metadataUpdates = [
+				...(transcribeOnView
+					? [sql`'$.transcribeOnView', JSON_EXTRACT('true', '$')`]
+					: []),
+				...(previewOnView && !payload.deferredSourceKey
+					? [
+							sql`'$.loomPreviewGif', COALESCE(JSON_EXTRACT(${videos.metadata}, '$.loomPreviewGif'), JSON_OBJECT('status', 'pending'))`,
+						]
+					: []),
+				...(currentVideo?.metadata?.loomDeferredProcessing &&
+				currentUpload?.rawFileKey ===
+					currentVideo.metadata.loomDeferredProcessing.rawFileKey
+					? [sql`'$.loomDeferredProcessing.status', 'complete'`]
+					: []),
+				...(deferredSourceKey
+					? [
+							sql`'$.loomDeferredProcessing', IF(JSON_EXTRACT(${videos.metadata}, '$.loomDeferredProcessing') IS NULL, JSON_OBJECT('rawFileKey', ${deferredSourceKey}, 'status', 'pending'), JSON_EXTRACT(${videos.metadata}, '$.loomDeferredProcessing'))`,
+						]
+					: []),
+			];
+			if (currentVideo && metadataUpdates.length > 0) {
+				await db()
+					.update(videos)
+					.set({
+						metadata: sql`JSON_SET(COALESCE(${videos.metadata}, JSON_OBJECT()), ${sql.join(metadataUpdates, sql`, `)})`,
+					})
+					.where(eq(videos.id, currentVideo.id));
+			}
+
 			if (receipt) {
 				await db()
 					.update(videos)
@@ -256,13 +416,24 @@ export async function POST(request: NextRequest) {
 			} else {
 				await db()
 					.delete(videoUploads)
-					.where(eq(videoUploads.videoId, payload.videoId as Video.VideoId));
+					.where(
+						and(
+							eq(videoUploads.videoId, payload.videoId as Video.VideoId),
+							deferredSourceKey
+								? or(
+										isNull(videoUploads.rawFileKey),
+										ne(videoUploads.rawFileKey, deferredSourceKey),
+									)
+								: undefined,
+						),
+					);
 			}
 			await invalidateGoogleDriveStorageQuotaCache(
 				currentVideo?.storageIntegrationId,
 			);
 
 			if (
+				!transcribeOnView &&
 				shouldQueueTranscriptionAfterMediaComplete(
 					currentVideo?.source.type,
 					Boolean(isEditUpload),
@@ -286,9 +457,11 @@ export async function POST(request: NextRequest) {
 				}
 			}
 		} else if (dbPhase === "error") {
-			const processingError =
-				payload.error || payload.message || "Unknown error";
-			if (isRetryableWorkflowError) {
+			const detail = payload.error || payload.message || "Unknown error";
+			const processingError = isInputPolicyViolation
+				? `${MEDIA_INPUT_REJECTED_ERROR_PREFIX}: ${detail}`
+				: detail;
+			if (isRetryableWorkflowError && !isInputPolicyViolation) {
 				await db()
 					.update(videoUploads)
 					.set({
@@ -322,6 +495,13 @@ export async function POST(request: NextRequest) {
 				})
 				.where(eq(videoUploads.videoId, payload.videoId as Video.VideoId));
 		}
+
+		if (dbPhase === "complete" || dbPhase === "error")
+			await signalLoomImportFinished(
+				request.nextUrl.searchParams.get("signal"),
+				payload.videoId,
+				payload.phase,
+			);
 
 		return NextResponse.json({ success: true });
 	} catch (error) {

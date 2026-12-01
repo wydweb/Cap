@@ -55,8 +55,15 @@ describe("HipaaCompliantScreenRecordingPage component content", () => {
 		expect(componentSource.toLowerCase()).toContain("hipaa");
 	});
 
-	it("includes comparison table", () => {
-		expect(componentSource).toContain("comparisonTable");
+	it("does not include a comparison table with other products", () => {
+		expect(componentSource).not.toContain("comparisonTable");
+	});
+
+	it("describes the license split", () => {
+		expect(componentSource).toContain(
+			"most code under AGPLv3 and specified Rust crates under MIT",
+		);
+		expect(componentSource).not.toContain('{ text: "Yes — MIT"');
 	});
 
 	it("includes recording modes section", () => {
@@ -83,8 +90,10 @@ describe("HipaaCompliantScreenRecordingPage component content", () => {
 		expect(componentSource).toContain("badge");
 	});
 
-	it("references the loom-alternative internal link", () => {
-		expect(componentSource).toContain("/loom-alternative");
+	it("does not name other products", () => {
+		for (const product of ["Loom", "Zoom"]) {
+			expect(componentSource).not.toContain(product);
+		}
 	});
 
 	it("mentions PHI (protected health information)", () => {
@@ -107,7 +116,8 @@ describe("HipaaCompliantScreenRecordingPage FAQ schema", () => {
 		{
 			question:
 				"Is Cap open source and auditable for HIPAA vendor assessments?",
-			answer: "Yes. Cap is MIT-licensed and fully open source on GitHub.",
+			answer:
+				"Yes. Most Cap code is under AGPLv3, with specified Rust crates under MIT. The source is available on GitHub.",
 		},
 		{
 			question: "Can I disable AI transcription in Cap for HIPAA compliance?",

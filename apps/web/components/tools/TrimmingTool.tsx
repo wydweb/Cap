@@ -3,6 +3,7 @@
 import { Button } from "@cap/ui";
 import { useEffect, useRef, useState } from "react";
 import { trackEvent } from "@/app/utils/analytics";
+import { formatClock } from "@/lib/player-time";
 
 const SUPPORTED_VIDEO_FORMATS = ["mp4", "webm", "mov", "avi", "mkv"];
 
@@ -55,6 +56,10 @@ export const TrimmingTool = () => {
 	const videoPreviewRef = useRef<HTMLVideoElement>(null);
 	const outputVideoRef = useRef<HTMLVideoElement | null>(null);
 	const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+	const previewAudioRef = useRef<{
+		video: HTMLVideoElement;
+		destination: MediaStreamAudioDestinationNode;
+	} | null>(null);
 	const recordedChunksRef = useRef<Blob[]>([]);
 
 	const isVideoFile = (file: File): boolean => {
@@ -262,12 +267,6 @@ export const TrimmingTool = () => {
 		}));
 	};
 
-	const formatTime = (seconds: number) => {
-		const minutes = Math.floor(seconds / 60);
-		const remainingSeconds = Math.floor(seconds % 60);
-		return `${minutes}:${remainingSeconds.toString().padStart(2, "0")}`;
-	};
-
 	const trimVideo = async () => {
 		if (!fileState.file || !videoState.info) return;
 
@@ -415,16 +414,24 @@ export const TrimmingTool = () => {
 							Boolean((video as any).webkitAudioDecodedByteCount) ||
 							Boolean((video as any).audioTracks?.length)
 						) {
-							const audioContext = new (
-								window.AudioContext || (window as any).webkitAudioContext
-							)();
-							const source = audioContext.createMediaElementSource(video);
-							const destination = audioContext.createMediaStreamDestination();
+							// A media element can only ever feed one MediaElementAudioSourceNode,
+							// so later trims of the preview reuse the first one.
+							let previewAudio = previewAudioRef.current;
+							if (previewAudio?.video !== video) {
+								const audioContext = new (
+									window.AudioContext || (window as any).webkitAudioContext
+								)();
+								const source = audioContext.createMediaElementSource(video);
+								const destination = audioContext.createMediaStreamDestination();
 
-							source.connect(destination);
-							source.connect(audioContext.destination);
+								source.connect(destination);
+								source.connect(audioContext.destination);
+								previewAudio = { video, destination };
+								previewAudioRef.current = previewAudio;
+							}
 
-							const audioTracks = destination.stream.getAudioTracks();
+							const audioTracks =
+								previewAudio.destination.stream.getAudioTracks();
 
 							if (audioTracks.length > 0) {
 								audioTracks.forEach((track) => {
@@ -715,14 +722,30 @@ export const TrimmingTool = () => {
 		window.addEventListener("drop", preventDefaults);
 
 		return () => {
-			cleanupResources();
-			if (processingState.outputUrl) {
-				URL.revokeObjectURL(processingState.outputUrl);
-			}
 			window.removeEventListener("dragover", preventDefaults);
 			window.removeEventListener("drop", preventDefaults);
 		};
-	}, [cleanupResources, processingState.outputUrl]);
+	}, []);
+
+	const latestVideoSrcRef = useRef<string | null>(null);
+	latestVideoSrcRef.current = fileState.videoSrc;
+
+	useEffect(() => {
+		return () => {
+			if (latestVideoSrcRef.current) {
+				URL.revokeObjectURL(latestVideoSrcRef.current);
+			}
+		};
+	}, []);
+
+	useEffect(() => {
+		const outputUrl = processingState.outputUrl;
+		return () => {
+			if (outputUrl) {
+				URL.revokeObjectURL(outputUrl);
+			}
+		};
+	}, [processingState.outputUrl]);
 
 	return (
 		<div className="w-full">
@@ -824,12 +847,12 @@ export const TrimmingTool = () => {
 						<div className="mb-4">
 							<div className="flex items-center justify-between mb-2">
 								<div className="text-sm font-medium text-gray-700">
-									Current: {formatTime(videoState.currentTime)}
+									Current: {formatClock(videoState.currentTime)}
 								</div>
 								<div className="text-sm font-medium text-gray-700">
 									Duration:{" "}
 									{videoState.info
-										? formatTime(videoState.info.duration)
+										? formatClock(videoState.info.duration)
 										: "--:--"}
 								</div>
 							</div>
@@ -837,7 +860,7 @@ export const TrimmingTool = () => {
 							<div className="flex items-center space-x-4 mb-4">
 								<div className="flex-1">
 									<label className="block text-sm font-medium text-gray-700 mb-1">
-										Start Time: {formatTime(trimState.startTime)}
+										Start Time: {formatClock(trimState.startTime)}
 									</label>
 									<div className="flex items-center space-x-2">
 										<input
@@ -881,7 +904,7 @@ export const TrimmingTool = () => {
 
 								<div className="flex-1">
 									<label className="block text-sm font-medium text-gray-700 mb-1">
-										End Time: {formatTime(trimState.endTime)}
+										End Time: {formatClock(trimState.endTime)}
 									</label>
 									<div className="flex items-center space-x-2">
 										<input
@@ -926,9 +949,9 @@ export const TrimmingTool = () => {
 
 							<div className="text-sm text-gray-600">
 								<span className="font-medium">Selected segment:</span>{" "}
-								{formatTime(trimState.startTime)} to{" "}
-								{formatTime(trimState.endTime)} (
-								{formatTime(trimState.endTime - trimState.startTime)} duration)
+								{formatClock(trimState.startTime)} to{" "}
+								{formatClock(trimState.endTime)} (
+								{formatClock(trimState.endTime - trimState.startTime)} duration)
 							</div>
 						</div>
 

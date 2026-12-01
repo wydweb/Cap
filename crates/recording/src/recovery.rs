@@ -5,12 +5,13 @@ use std::{
 };
 
 use cap_enc_ffmpeg::RelocatableSource;
-use cap_enc_ffmpeg::fragmented_mp4::tail_is_complete;
+use cap_enc_ffmpeg::fragmented_mp4::{read_fragment_prefix, tail_is_complete};
 use cap_enc_ffmpeg::remux::{
     concatenate_audio_to_ogg, concatenate_m4s_segments_with_init,
-    concatenate_m4s_segments_with_init_validated, concatenate_video_fragments, get_media_duration,
-    get_video_fps, merge_video_audio, probe_media_valid, probe_video_can_decode,
-    probe_video_seek_points, remux_file,
+    concatenate_m4s_segments_with_init_validated, concatenate_video_fragments,
+    concatenate_video_fragments_on_timeline, get_media_duration, get_video_base_fps,
+    merge_video_audio, probe_media_valid, probe_video_can_decode, probe_video_seek_points,
+    remux_file,
 };
 use cap_project::{
     AudioMeta, Cursors, MultipleSegment, MultipleSegments, ProjectConfiguration, RecordingMeta,
@@ -23,15 +24,13 @@ use tracing::{debug, warn};
 use crate::output_pipeline::{HealthSender, PipelineHealthEvent, emit_health};
 use crate::studio_recording::CompletedRecording;
 
+mod prefix;
 mod preparing_observer;
 mod preparing_projection;
-#[cfg(unix)]
+mod recording_lock;
 mod retirement;
 
-#[cfg(unix)]
 type PreparingRecoveryLock = retirement::RecoveryLease;
-#[cfg(not(unix))]
-type PreparingRecoveryLock = RecoveryLock;
 
 pub use preparing_observer::{
     LivePreparingStudioSources, PreparingAudioLease, PreparingAudioTrack, PreparingSidecarKind,
@@ -41,6 +40,71 @@ pub use preparing_observer::{
 pub use preparing_projection::{
     PreparingAudioInput, PreparingCursorImage, PreparingStudioSegment, PreparingVideoInput,
 };
+pub use recording_lock::{RecordingLock, RecordingLockHolder, is_recording_elsewhere};
+
+/// Studio projects whose stop returned while their tracks were still
+/// writing. Recovery leaves them alone until the stop completes, since it
+/// would otherwise publish media that is still being written.
+#[cfg(windows)]
+pub mod finishing {
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Mutex, MutexGuard, PoisonError},
+    };
+
+    static PROJECTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn projects() -> MutexGuard<'static, Vec<PathBuf>> {
+        PROJECTS.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn key(project_path: &Path) -> PathBuf {
+        project_path
+            .canonicalize()
+            .unwrap_or_else(|_| project_path.to_path_buf())
+    }
+
+    #[must_use]
+    pub struct FinishingProject {
+        key: PathBuf,
+        path: PathBuf,
+    }
+
+    impl FinishingProject {
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for FinishingProject {
+        fn drop(&mut self) {
+            let mut projects = projects();
+            if let Some(index) = projects.iter().position(|key| *key == self.key) {
+                projects.swap_remove(index);
+            }
+        }
+    }
+
+    pub fn register(project_path: &Path) -> FinishingProject {
+        let key = key(project_path);
+        projects().push(key.clone());
+        FinishingProject {
+            key,
+            path: project_path.to_path_buf(),
+        }
+    }
+
+    pub fn contains(project_path: &Path) -> bool {
+        let key = key(project_path);
+        projects().contains(&key)
+    }
+
+    pub(super) fn busy() -> super::RecoveryError {
+        super::RecoveryError::Io(std::io::Error::other(
+            "The recording is still finishing in this app; recovery waits until it completes",
+        ))
+    }
+}
 
 macro_rules! finalization_info {
     ($($arg:tt)*) => {
@@ -84,6 +148,7 @@ struct FragmentsInfo {
 enum RecoveryPurpose {
     Recover,
     Finalize,
+    Salvage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,16 +171,22 @@ impl RecoveryPurpose {
         }
     }
 
+    fn keeps_failed_tracks_out(self) -> bool {
+        !matches!(self, Self::Salvage)
+    }
+
     fn success_message(self) -> &'static str {
         match self {
-            Self::Recover => "Successfully recovered recording",
+            Self::Recover | Self::Salvage => "Successfully recovered recording",
             Self::Finalize => "Successfully finalized fragmented recording",
         }
     }
 
     fn timeline_message(self) -> &'static str {
         match self {
-            Self::Recover => "Created project configuration with timeline for recovered recording",
+            Self::Recover | Self::Salvage => {
+                "Created project configuration with timeline for recovered recording"
+            }
             Self::Finalize => "Created project configuration with timeline for finalized recording",
         }
     }
@@ -135,17 +206,50 @@ pub enum RecoveryError {
     Serialize(#[from] serde_json::Error),
     #[error("No recoverable segments found")]
     NoRecoverableSegments,
-    #[error("Meta save failed")]
-    MetaSave,
+    #[error("Meta save failed at {}: {source}", path.display())]
+    MetaSave {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("Requested recording track failed; partial media preserved: {0}")]
     RequiredTrackFailure(String),
     #[error("Recovery validation failed; original recording preserved: {0}")]
     Validation(String),
     #[error("Recovered video is not playable: {0}")]
     UnplayableVideo(String),
+    #[error("This recording is still being recorded by another Cap process")]
+    RecordingInProgress,
+}
+
+impl RecoveryError {
+    fn meta_save(
+        project_path: &Path,
+        error: either::Either<serde_json::Error, std::io::Error>,
+    ) -> Self {
+        Self::MetaSave {
+            path: project_path.join("recording-meta.json"),
+            source: error.either_into(),
+        }
+    }
 }
 
 pub struct RecoveryManager;
+
+/// Track start times the recorder writes beside an in-progress segment
+/// (`crate::studio_recording::SegmentStartTimes`); the in-progress meta has
+/// no segments, so this is what recovery aligns the tracks with.
+pub const SEGMENT_START_TIMES_FILE: &str = "start-times.json";
+
+/// Where [`RecoveryManager::salvage`] keeps a recovered recording's track
+/// failure evidence, so it no longer blocks opening the recovered project.
+pub const RECOVERED_DIAGNOSTICS_FILE: &str = "recording-diagnostics.recovered.json";
+
+fn persisted_start_times(segment_dir: &Path) -> Option<crate::studio_recording::SegmentStartTimes> {
+    let raw = std::fs::read(segment_dir.join(SEGMENT_START_TIMES_FILE)).ok()?;
+    serde_json::from_slice(&raw)
+        .inspect_err(|error| warn!(%error, "Ignoring unreadable segment start times"))
+        .ok()
+}
 
 const EXPORT_SEEK_PROBE_SAMPLE_COUNT: usize = 8;
 
@@ -188,6 +292,10 @@ impl RecoveryManager {
         if !project_path.is_dir() {
             return None;
         }
+        #[cfg(windows)]
+        if finishing::contains(project_path) {
+            return None;
+        }
 
         let _lock = RecoveryLock::acquire(project_path).ok()?;
 
@@ -202,6 +310,10 @@ impl RecoveryManager {
 
     pub fn find_incomplete_single(project_path: &Path) -> Option<IncompleteRecording> {
         if !project_path.is_dir() {
+            return None;
+        }
+        #[cfg(windows)]
+        if finishing::contains(project_path) {
             return None;
         }
 
@@ -242,6 +354,60 @@ impl RecoveryManager {
         Self::remux_with_preparing(&completed.project_path, Some(job))
     }
 
+    /// Whether a fragmented Studio recording holds footage that reading its
+    /// track directories directly (the editor reads `init.mp4` and the
+    /// top-level `segment_*.m4s`) would leave out: the restart groups a
+    /// respawned display muxer wrote under `display/respawn-*`, or a pending
+    /// `segment_*.m4s.tmp` that recovery rescues. Such a recording has to go
+    /// through recovery, which joins all of it.
+    pub fn has_media_beyond_direct_read(project_path: &Path, meta: &StudioRecordingMeta) -> bool {
+        let StudioRecordingMeta::MultipleSegments { inner } = meta else {
+            return false;
+        };
+        let pending = |dir: &Path| {
+            fragment_entries(dir).any(|(path, name)| {
+                fragment_index_with_suffix(&name, ".m4s.tmp").is_some()
+                    && is_salvageable_pending(dir, &path, true)
+            })
+        };
+        inner.segments.iter().any(|segment| {
+            let display = segment.display.path.to_path(project_path);
+            let restarted = display.is_dir()
+                && Self::respawn_directories(&display)
+                    .iter()
+                    .any(|(_, respawn)| {
+                        fragment_entries(respawn).any(|(_, name)| {
+                            fragment_index_with_suffix(&name, ".m4s").is_some()
+                                || fragment_index_with_suffix(&name, ".m4s.tmp").is_some()
+                        })
+                    });
+            restarted
+                || std::iter::once(display)
+                    .chain(
+                        segment
+                            .camera
+                            .as_ref()
+                            .map(|camera| camera.path.to_path(project_path)),
+                    )
+                    .any(|dir| dir.is_dir() && pending(&dir))
+        })
+    }
+
+    /// Settles any recovery an earlier run left part way: an interrupted
+    /// publication rolls back to the original layout, and original media an
+    /// older build left in a `.recovery-*` backup moves back into the
+    /// project. Call before deciding how to open a recording.
+    pub fn restore_interrupted_recovery(project_path: &Path) -> Result<(), RecoveryError> {
+        if !project_path.join("recording-meta.json").is_file() {
+            return Ok(());
+        }
+        #[cfg(windows)]
+        if finishing::contains(project_path) {
+            return Ok(());
+        }
+        RecoveryLock::acquire(project_path).map(drop)
+    }
+
     pub fn remux_if_needed(project_path: &Path) -> Result<bool, RecoveryError> {
         Self::remux_with_preparing(project_path, None)
     }
@@ -253,6 +419,11 @@ impl RecoveryManager {
         if !project_path.is_dir() {
             return Ok(false);
         }
+        #[cfg(windows)]
+        if finishing::contains(project_path) {
+            return Err(finishing::busy());
+        }
+        let _release = recording_lock::ReleaseWhenDone(project_path);
         let incomplete = {
             let _lock = RecoveryLock::acquire(project_path)?;
             let Ok(meta) = RecordingMeta::load_for_project(project_path) else {
@@ -270,15 +441,39 @@ impl RecoveryManager {
             return Ok(false);
         }
 
+        // Unless a preparing editor was handed the originals, nothing reads
+        // them once they are published, so the backup goes with the stop
+        // instead of doubling the recording's size on disk for good -- unless
+        // it holds a legacy omitted track, which publication leaves out and
+        // only the backup keeps. A preparing job that declined (a stopped
+        // config with markers, for one) never shares the lease, so the lease
+        // can't retire the backup and this is the only path that does.
+        let keeps_no_omitted_track = legacy_omitted_tracks(&incomplete.meta, project_path)
+            .is_ok_and(|tracks| tracks.is_empty());
+        let preparing_identity = preparing.as_ref().map(|job| job.identity().clone());
+        let published_workspace = std::cell::RefCell::new(None);
         Self::finalize_with_publication(
             &incomplete,
             RecoveryPurpose::Finalize,
             copy_recovery_input_with_durability,
             |_, _| Ok(()),
-            publish_recovery,
+            |project, workspace| {
+                publish_recovery(project, workspace)?;
+                *published_workspace.borrow_mut() = Some(workspace.to_path_buf());
+                Ok(())
+            },
             RecoveryLock::acquire,
             preparing,
         )?;
+        let unread = keeps_no_omitted_track
+            && !preparing_identity.is_some_and(|identity| identity.publication_succeeded());
+        if unread && let Some(workspace) = published_workspace.into_inner() {
+            let retired = RecoveryLock::acquire(project_path)
+                .and_then(|_lock| retirement::retire_unread_originals(project_path, &workspace));
+            if let Err(error) = retired {
+                warn!(path = %workspace.display(), %error, "Original media backup retained");
+            }
+        }
         Ok(true)
     }
 
@@ -296,6 +491,10 @@ impl RecoveryManager {
             }
 
             if !path.join("recording-meta.json").exists() {
+                continue;
+            }
+            #[cfg(windows)]
+            if finishing::contains(&path) {
                 continue;
             }
 
@@ -345,6 +544,9 @@ impl RecoveryManager {
 
         let mut recoverable_segments = Vec::new();
         let mut total_duration = Duration::ZERO;
+        let audio_only = meta
+            .studio_meta()
+            .is_some_and(StudioRecordingMeta::is_audio_only);
 
         let mut segment_dirs: Vec<_> = std::fs::read_dir(&segments_dir)
             .ok()?
@@ -368,18 +570,13 @@ impl RecoveryManager {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
 
-            let display_dir = segment_path.join("display");
-            let display_info = Self::find_complete_fragments_with_init(&display_dir);
-            let mut display_fragments = display_info.fragments;
-            let mut display_init_segment = display_info.init_segment;
-
-            if display_fragments.is_empty()
-                && let Some(display_mp4) =
-                    Self::probe_single_file(&segment_path.join("display.mp4"))
-            {
-                display_fragments = vec![display_mp4];
-                display_init_segment = None;
+            if audio_only {
+                Self::restore_audio_only_standin(&segment_path);
             }
+
+            let display_info = Self::segment_track_fragments(&segment_path, "display", true);
+            let display_fragments = display_info.fragments;
+            let display_init_segment = display_info.init_segment;
 
             if display_fragments.is_empty() {
                 debug!(
@@ -389,18 +586,10 @@ impl RecoveryManager {
                 continue;
             }
 
-            let camera_dir = segment_path.join("camera");
-            let (camera_fragments, camera_init_segment) = {
-                let camera_info = Self::find_complete_fragments_with_init(&camera_dir);
-                if camera_info.fragments.is_empty() {
-                    (
-                        Self::probe_single_file(&segment_path.join("camera.mp4")).map(|p| vec![p]),
-                        None,
-                    )
-                } else {
-                    (Some(camera_info.fragments), camera_info.init_segment)
-                }
-            };
+            let camera_info = Self::segment_track_fragments(&segment_path, "camera", false);
+            let camera_init_segment = camera_info.init_segment;
+            let camera_fragments =
+                (!camera_info.fragments.is_empty()).then_some(camera_info.fragments);
 
             let mic_fragments = Self::find_audio_fragments(&segment_path.join("audio-input"));
             let system_audio_fragments =
@@ -442,6 +631,81 @@ impl RecoveryManager {
             recoverable_segments,
             estimated_duration: total_duration,
         })
+    }
+
+    /// An audio-only segment's display stand-in is written when the segment
+    /// finishes, so a recording that was killed has none. It is rebuilt here
+    /// as long as the audio the segment kept.
+    fn restore_audio_only_standin(segment_path: &Path) {
+        let standin = segment_path.join("display.mp4");
+        if standin.is_file() {
+            return;
+        }
+        let duration = ["audio-input", "system_audio"]
+            .iter()
+            .filter_map(|track| Self::find_audio_fragments(&segment_path.join(track)))
+            .filter_map(|fragments| Self::estimate_fragments_duration(&fragments))
+            .max();
+        let Some(duration) = duration else {
+            return;
+        };
+        if let Err(error) = crate::sources::standin_for_span(&standin, duration) {
+            warn!(%error, segment = %segment_path.display(), "Could not rebuild the audio-only display track");
+        }
+    }
+
+    fn find_studio_fragments_with_init(dir: &Path) -> FragmentsInfo {
+        let mut info = Self::find_complete_fragments_with_init(dir);
+        let Some(init) = info.init_segment.clone().or_else(|| {
+            let path = dir.join("init.mp4");
+            path.is_file().then_some(path)
+        }) else {
+            return info;
+        };
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(final_name) = name.strip_suffix(".tmp") else {
+                    continue;
+                };
+                if Self::m4s_fragment_index(&dir.join(final_name)).is_none()
+                    || dir.join(final_name).exists()
+                    || !entry.file_type().is_ok_and(|kind| kind.is_file())
+                {
+                    continue;
+                }
+                // A malformed or empty tail has nothing to recover. Any other
+                // read error keeps the fragment listed: staged finalization
+                // refuses to publish a recording with a pending `.tmp`, so
+                // the recording stays retryable instead of losing it.
+                match read_fragment_prefix(&init, &path) {
+                    Ok(_) => info.fragments.push(path),
+                    Err(error)
+                        if !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+                        ) =>
+                    {
+                        warn!(path = %path.display(), %error, "Fragment prefix unreadable; keeping it for a retry");
+                        info.fragments.push(path);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        info.fragments.sort_by_key(|path| {
+            let path = if path.extension().is_some_and(|extension| extension == "tmp") {
+                path.with_extension("")
+            } else {
+                path.clone()
+            };
+            Self::m4s_fragment_index(&path)
+        });
+        info.init_segment = Some(init);
+        info
     }
 
     fn find_complete_fragments(dir: &Path) -> Vec<PathBuf> {
@@ -570,6 +834,12 @@ impl RecoveryManager {
                 if manifest_type == "m4s_segments" && init_segment.is_some() {
                     let listed: std::collections::HashSet<_> = entries
                         .iter()
+                        .filter(|entry| {
+                            entry
+                                .get("is_complete")
+                                .and_then(|complete| complete.as_bool())
+                                .unwrap_or(false)
+                        })
                         .filter_map(|entry| entry.get("path").and_then(|path| path.as_str()))
                         .filter_map(|path| recovery_child_path(dir, path))
                         .collect();
@@ -617,10 +887,57 @@ impl RecoveryManager {
         }
     }
 
-    fn collect_respawn_groups(
-        dir: &Path,
-        health_tx: Option<&HealthSender>,
-    ) -> Vec<(u32, PathBuf, Vec<PathBuf>)> {
+    /// One track of a segment directory: its fragments, else the single-file
+    /// fallback, else (when `respawn` is set) the first respawned muxer
+    /// directory holding fragments. Shared by segment collection and by
+    /// recovery validation so neither can disagree about what a segment holds.
+    fn segment_track_fragments(segment_path: &Path, track: &str, respawn: bool) -> FragmentsInfo {
+        let dir = segment_path.join(track);
+        let info = Self::find_studio_fragments_with_init(&dir);
+        if !info.fragments.is_empty() {
+            return info;
+        }
+
+        if let Some(file) = Self::probe_single_file(&segment_path.join(format!("{track}.mp4"))) {
+            return FragmentsInfo {
+                fragments: vec![file],
+                init_segment: None,
+            };
+        }
+
+        if respawn
+            && let Some(info) = Self::respawn_directories(&dir)
+                .into_iter()
+                .map(|(_, directory)| Self::find_studio_fragments_with_init(&directory))
+                .find(|info| !info.fragments.is_empty())
+        {
+            return info;
+        }
+
+        FragmentsInfo {
+            fragments: Vec::new(),
+            init_segment: None,
+        }
+    }
+
+    /// Whether a segment directory holds any recoverable media at all.
+    ///
+    /// A directory with nothing in it is the residue of a resume that failed
+    /// before it wrote a frame, and recovery can ignore it. One holding any
+    /// track at all is a real inconsistency: skipping it would leave that
+    /// footage out of the recovered recording, so it has to be surfaced rather
+    /// than waved through.
+    fn segment_holds_recoverable_media(segment_path: &Path) -> bool {
+        ["display", "camera"].iter().any(|track| {
+            !Self::segment_track_fragments(segment_path, track, true)
+                .fragments
+                .is_empty()
+        }) || ["audio-input", "system_audio"]
+            .iter()
+            .any(|track| Self::find_audio_fragments(&segment_path.join(track)).is_some())
+    }
+
+    fn respawn_directories(dir: &Path) -> Vec<(u32, PathBuf)> {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return Vec::new();
         };
@@ -636,9 +953,16 @@ impl RecoveryManager {
             .collect();
 
         respawn_dirs.sort_by_key(|(n, _)| *n);
+        respawn_dirs
+    }
 
+    fn collect_respawn_groups(
+        dir: &Path,
+        health_tx: Option<&HealthSender>,
+        recover_complete_prefixes: bool,
+    ) -> Vec<(u32, PathBuf, Vec<PathBuf>)> {
         let mut groups = Vec::new();
-        for (n, respawn_dir) in respawn_dirs {
+        for (n, respawn_dir) in Self::respawn_directories(dir) {
             let init_path = respawn_dir.join("init.mp4");
             if !init_path.exists() {
                 debug!(
@@ -649,7 +973,7 @@ impl RecoveryManager {
                 continue;
             }
 
-            Self::rescue_pending_tmp_fragments(&respawn_dir, health_tx);
+            Self::rescue_pending_tmp_fragments(&respawn_dir, health_tx, recover_complete_prefixes);
 
             let Ok(dir_entries) = std::fs::read_dir(&respawn_dir) else {
                 debug!(
@@ -702,34 +1026,105 @@ impl RecoveryManager {
         groups
     }
 
-    fn rescue_pending_tmp_fragments(dir: &Path, health_tx: Option<&HealthSender>) {
+    fn rescue_pending_tmp_fragments(
+        dir: &Path,
+        health_tx: Option<&HealthSender>,
+        recover_complete_prefixes: bool,
+    ) {
+        Self::rescue_pending_tmp_fragments_with_copy(
+            dir,
+            health_tx,
+            recover_complete_prefixes,
+            Self::copy_recovered_prefix,
+        );
+    }
+
+    /// The pending `segment_*.m4s.tmp` files the rescue goes on to inspect.
+    /// Torn-tail validation shares it so both agree on which pending
+    /// fragments can still become media.
+    fn pending_fragment_to_rescue(
+        dir: &Path,
+        path: &Path,
+        recover_complete_prefixes: bool,
+    ) -> Option<PendingFragment> {
         const MIN_VALID_TMP_SIZE: u64 = 100;
 
+        let name = path.file_name()?.to_str()?;
+        if !name.starts_with("segment_") || !name.ends_with(".m4s.tmp") {
+            return None;
+        }
+        let length = std::fs::metadata(path).ok()?.len();
+        if length < MIN_VALID_TMP_SIZE {
+            return None;
+        }
+        let corrupt_marker = dir.join(format!("{name}.corrupt"));
+        if corrupt_marker.exists()
+            && (!recover_complete_prefixes
+                || std::fs::read_to_string(&corrupt_marker).ok().as_deref()
+                    != Some("truncated_fragment"))
+        {
+            return None;
+        }
+        let final_path = dir.join(name.trim_end_matches(".tmp"));
+        if final_path.exists() {
+            return None;
+        }
+        Some(PendingFragment {
+            final_path,
+            corrupt_marker,
+            length,
+        })
+    }
+
+    fn rescue_pending_tmp_fragments_with_copy(
+        dir: &Path,
+        health_tx: Option<&HealthSender>,
+        recover_complete_prefixes: bool,
+        copy: impl Fn(&Path, &Path, u64) -> std::io::Result<()>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
 
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            let Some(PendingFragment {
+                final_path,
+                corrupt_marker,
+                length,
+            }) = Self::pending_fragment_to_rescue(dir, &path, recover_complete_prefixes)
+            else {
                 continue;
             };
-            if !name.starts_with("segment_") || !name.ends_with(".m4s.tmp") {
-                continue;
-            }
-            let Ok(metadata) = std::fs::metadata(&path) else {
-                continue;
-            };
-            if metadata.len() < MIN_VALID_TMP_SIZE {
-                continue;
-            }
-            let corrupt_marker = dir.join(format!("{name}.corrupt"));
-            if corrupt_marker.exists() {
-                continue;
-            }
-            let final_name = name.trim_end_matches(".tmp");
-            let final_path = dir.join(final_name);
-            if final_path.exists() {
+            if recover_complete_prefixes && dir.join("init.mp4").is_file() {
+                match read_fragment_prefix(&dir.join("init.mp4"), &path) {
+                    Ok(prefix) => match copy(&path, &final_path, prefix.length) {
+                        Ok(()) => {
+                            finalization_info!(
+                                "Recovered complete fragment prefix from {}",
+                                path.display()
+                            );
+                        }
+                        Err(error) => {
+                            warn!(path = %path.display(), %error, "Could not copy recoverable fragment prefix");
+                        }
+                    },
+                    Err(error) => {
+                        if error.kind() == std::io::ErrorKind::InvalidData {
+                            let _ = std::fs::write(&corrupt_marker, "truncated_fragment");
+                        }
+                        warn!(path = %path.display(), %error, "Cannot recover fragment prefix");
+                        if let Some(health_tx) = health_tx {
+                            emit_health(
+                                health_tx,
+                                PipelineHealthEvent::RecoveryFragmentCorrupt {
+                                    path: path.display().to_string(),
+                                    reason: error.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
                 continue;
             }
             match tail_is_complete(&path) {
@@ -775,7 +1170,7 @@ impl RecoveryManager {
                         "Rescued in-progress tmp fragment: {} -> {} ({} bytes)",
                         path.display(),
                         final_path.display(),
-                        metadata.len()
+                        length
                     );
                 }
                 Err(e) => {
@@ -783,6 +1178,39 @@ impl RecoveryManager {
                 }
             }
         }
+    }
+
+    fn copy_recovered_prefix(
+        source: &Path,
+        destination: &Path,
+        length: u64,
+    ) -> std::io::Result<()> {
+        use std::io::Read;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        let temporary =
+            destination.with_extension(format!("recovery-{}-{nonce}", std::process::id()));
+        let result = (|| {
+            let source = std::fs::File::open(source)?;
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temporary)?;
+            if std::io::copy(&mut source.take(length), &mut output)? != length {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Fragment changed during recovery",
+                ));
+            }
+            output.sync_all()?;
+            drop(output);
+            prefix::publish(&temporary, destination)
+        })();
+        let _ = std::fs::remove_file(&temporary);
+        result
     }
 
     fn is_video_file(path: &Path) -> bool {
@@ -823,7 +1251,7 @@ impl RecoveryManager {
             })
             .collect();
 
-        fragments.sort();
+        cap_enc_ffmpeg::fragment_order::sort_fragment_paths(&mut fragments);
         fragments
     }
 
@@ -922,7 +1350,16 @@ impl RecoveryManager {
         let mut total = Duration::ZERO;
 
         for fragment in fragments {
-            if let Some(duration) = get_media_duration(fragment) {
+            let prefix_duration = fragment
+                .extension()
+                .is_some_and(|extension| extension == "tmp")
+                .then(|| {
+                    read_fragment_prefix(&fragment.with_file_name("init.mp4"), fragment)
+                        .ok()
+                        .map(|prefix| prefix.duration)
+                })
+                .flatten();
+            if let Some(duration) = prefix_duration.or_else(|| get_media_duration(fragment)) {
                 total += duration;
             }
         }
@@ -954,6 +1391,15 @@ impl RecoveryManager {
 
     pub fn recover(recording: &IncompleteRecording) -> Result<RecoveredRecording, RecoveryError> {
         Self::finalize_with_purpose(recording, RecoveryPurpose::Recover)
+    }
+
+    /// Recovers every track that holds media, up to where the recording was
+    /// interrupted, even when a requested track failed or a whole segment never
+    /// wrote any media. Only the user asks for this: the originals stay in the
+    /// recovery backup, and the failure evidence moves to
+    /// [`RECOVERED_DIAGNOSTICS_FILE`] so the recovered project opens.
+    pub fn salvage(recording: &IncompleteRecording) -> Result<RecoveredRecording, RecoveryError> {
+        Self::finalize_with_purpose(recording, RecoveryPurpose::Salvage)
     }
 
     pub fn finalize(recording: &IncompleteRecording) -> Result<RecoveredRecording, RecoveryError> {
@@ -1029,9 +1475,20 @@ impl RecoveryManager {
         preparing: Option<PreparingStudioJob>,
     ) -> Result<RecoveredRecording, RecoveryError> {
         let started = Instant::now();
-        Self::require_no_track_failure(&recording.project_path)?;
+        #[cfg(windows)]
+        if finishing::contains(&recording.project_path) {
+            return Err(finishing::busy());
+        }
+        if purpose.keeps_failed_tracks_out() {
+            Self::require_no_track_failure(&recording.project_path)?;
+        }
         let project = &recording.project_path;
         let lock = HeldRecoveryLock::new(acquire(project)?, preparing.is_some());
+        let mut retired_diagnostics = if purpose.keeps_failed_tracks_out() {
+            RetiredDiagnostics::default()
+        } else {
+            RetiredDiagnostics::retire(project)?
+        };
         let mut preparing = preparing;
         let before = recovery_snapshot(project)?;
         debug!(
@@ -1051,7 +1508,7 @@ impl RecoveryManager {
             VideoValidation::Full => RecoveryCopyDurability::Durable,
             VideoValidation::Bounded => RecoveryCopyDurability::Deferred,
         };
-        Self::require_recoverable_tracks(recording)?;
+        Self::require_recoverable_tracks_for(recording, purpose)?;
         let preparing_source = prepare_studio_source(recording, preparing.as_mut(), &lock);
         let workspace = project.join(format!(".recovery-{}", uuid::Uuid::new_v4()));
         create_private_recovery_dir(&workspace)?;
@@ -1102,15 +1559,39 @@ impl RecoveryManager {
                     }
                 }
             }
-            validate_recovery_manifests(&staged.join("content"))?;
+            validate_recovery_manifests(&staged.join("content"), true)?;
+            let segments = staged.join("content/segments");
+            for entry in std::fs::read_dir(segments)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    for track in ["display", "camera"] {
+                        let directory = entry.path().join(track);
+                        Self::rescue_pending_tmp_fragments(&directory, None, true);
+                        for (_, respawn) in Self::respawn_directories(&directory) {
+                            Self::rescue_pending_tmp_fragments(&respawn, None, true);
+                        }
+                    }
+                }
+            }
             let analyzing = Instant::now();
             let staged_recording = Self::analyze_incomplete(&staged, &staged_meta)
                 .ok_or(RecoveryError::NoRecoverableSegments)?;
+            if staged_recording.recoverable_segments.iter().any(|segment| {
+                segment
+                    .display_fragments
+                    .iter()
+                    .chain(segment.camera_fragments.iter().flatten())
+                    .any(|path| path.extension().is_some_and(|extension| extension == "tmp"))
+            }) {
+                return Err(RecoveryError::Validation(
+                    "Failed to stage a complete fragment prefix".into(),
+                ));
+            }
             debug!(
                 elapsed_ms = analyzing.elapsed().as_secs_f64() * 1000.0,
                 "Studio finalization staged analysis ready"
             );
-            Self::require_recoverable_tracks(&staged_recording)?;
+            Self::require_recoverable_tracks_for(&staged_recording, purpose)?;
             Self::require_local_fragments(&staged_recording)?;
             let validating = Instant::now();
             Self::validate_staged_inputs(&staged_recording, video_validation)?;
@@ -1142,7 +1623,9 @@ impl RecoveryManager {
                 "Studio finalization staging synced"
             );
             before_source_check(project, &staged)?;
-            Self::require_no_track_failure(project)?;
+            if purpose.keeps_failed_tracks_out() {
+                Self::require_no_track_failure(project)?;
+            }
             let rechecking = Instant::now();
             if recovery_snapshot(project)? != before {
                 return Err(RecoveryError::Validation(
@@ -1162,19 +1645,39 @@ impl RecoveryManager {
                 return Err(error);
             }
         };
-        if let Some(source) = &preparing_source {
-            publish_recovery_with_source(project, &workspace, source)?;
-            if let Some(job) = &mut preparing {
-                job.mark_publication_succeeded();
-            }
+        let published = if let Some(source) = &preparing_source {
+            publish_recovery_with_source(project, &workspace, source)
         } else {
-            publish(project, &workspace)?;
+            publish(project, &workspace)
+        };
+        if let Err(error) = published {
+            // A publication that rolled back cleanly finished its journal and
+            // left the originals in place, so the workspace only holds the
+            // staged copy. One that could not roll back keeps its journal and
+            // workspace for the next lock to reconcile.
+            if !project
+                .join(RECOVERY_PUBLICATION)
+                .try_exists()
+                .unwrap_or(true)
+                && !workspace
+                    .join("original-segments")
+                    .try_exists()
+                    .unwrap_or(true)
+                && let Err(cleanup) = std::fs::remove_dir_all(&workspace)
+            {
+                warn!(path = %workspace.display(), error = %cleanup, "Could not remove recovery workspace after a rolled back publication");
+            }
+            return Err(error);
+        }
+        if preparing_source.is_some()
+            && let Some(job) = &mut preparing
+        {
+            job.mark_publication_succeeded();
         }
         debug!(
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "Studio finalization complete"
         );
-        #[cfg(unix)]
         if matches!(purpose, RecoveryPurpose::Finalize)
             && preparing_source.is_some()
             && let HeldRecoveryLock::Shared(lease) = &lock
@@ -1182,6 +1685,7 @@ impl RecoveryManager {
         {
             warn!(path = %workspace.display(), %error, "Original media backup retained");
         }
+        retired_diagnostics.keep();
         Ok(RecoveredRecording {
             project_path: project.clone(),
             meta,
@@ -1206,7 +1710,7 @@ impl RecoveryManager {
                 segment.index
             ));
             if video_validation == VideoValidation::Full || segment.display_init_segment.is_none() {
-                for (_, init, fragments) in Self::collect_respawn_groups(&display_dir, None) {
+                for (_, init, fragments) in Self::collect_respawn_groups(&display_dir, None, true) {
                     validate_recovery_video_inputs(
                         &fragments,
                         Some(&init),
@@ -1226,14 +1730,13 @@ impl RecoveryManager {
                     video_validation,
                 )?;
             }
-            for path in segment
+            let audio = segment
                 .mic_fragments
                 .iter()
                 .flatten()
                 .chain(segment.system_audio_fragments.iter().flatten())
-            {
-                validate_recovered_track(path, ffmpeg::media::Type::Audio)?;
-            }
+                .collect::<Vec<_>>();
+            validate_recovered_audio_in_order(&audio)?;
         }
         Ok(())
     }
@@ -1256,6 +1759,23 @@ impl RecoveryManager {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn require_recoverable_tracks_for(
+        recording: &IncompleteRecording,
+        purpose: RecoveryPurpose,
+    ) -> Result<(), RecoveryError> {
+        if purpose.keeps_failed_tracks_out() {
+            return Self::require_recoverable_tracks(recording);
+        }
+        if recording
+            .recoverable_segments
+            .iter()
+            .all(|segment| segment.display_fragments.is_empty())
+        {
+            return Err(RecoveryError::NoRecoverableSegments);
         }
         Ok(())
     }
@@ -1318,179 +1838,171 @@ impl RecoveryManager {
         }
         for entry in std::fs::read_dir(recording.project_path.join("content/segments"))? {
             let entry = entry?;
-            if let Some(index) = entry
+            let Some(index) = entry
                 .file_name()
                 .to_str()
                 .and_then(|name| name.strip_prefix("segment-"))
                 .and_then(|value| value.parse::<u32>().ok())
-                && !indexes.contains(&index)
-            {
-                return Err(RecoveryError::Validation(format!(
-                    "Unrecoverable display segment {index}"
-                )));
+            else {
+                continue;
+            };
+
+            if indexes.contains(&index) {
+                continue;
             }
+
+            // An interrupted resume, a crash or a power loss can leave a segment
+            // directory behind that holds no media at all. It contributes
+            // nothing to the recording, so ignoring it is what lets the segments
+            // that do hold footage be recovered. A directory holding any
+            // recoverable track is not that, and stays fatal: recovering around
+            // it would silently drop that footage from the recording.
+            if !Self::segment_holds_recoverable_media(&entry.path()) {
+                warn!(
+                    segment = index,
+                    path = %entry.path().display(),
+                    "Ignoring segment directory without recoverable media"
+                );
+                continue;
+            }
+
+            return Err(RecoveryError::Validation(format!(
+                "Unrecoverable display segment {index}"
+            )));
         }
         Ok(())
     }
 
-    fn finalize_staged(
+    fn finalize_segment_video(
         recording: &IncompleteRecording,
-        purpose: RecoveryPurpose,
+        segment: &RecoverableSegment,
+        segment_dir: &Path,
         video_validation: VideoValidation,
-    ) -> Result<RecoveredRecording, RecoveryError> {
-        Self::require_no_track_failure(&recording.project_path)?;
-        if recording.recoverable_segments.is_empty() {
-            return Err(RecoveryError::NoRecoverableSegments);
+    ) -> Result<(), RecoveryError> {
+        let video_started = Instant::now();
+        let display_output = segment_dir.join("display.mp4");
+        let display_dir = segment_dir.join("display");
+
+        if segment.display_fragments.len() == 1 && segment.display_init_segment.is_none() {
+            let source = &segment.display_fragments[0];
+            if source != &display_output {
+                finalization_info!("Moving single display fragment to {:?}", display_output);
+                std::fs::rename(source, &display_output)?;
+            }
+            Self::validate_required_video(&display_output, "display", video_validation)?;
+            if display_dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&display_dir)
+            {
+                debug!("Failed to clean up display dir {:?}: {e}", display_dir);
+            }
+        } else if !segment.display_fragments.is_empty() {
+            let finalize_result = if display_dir.exists() {
+                Self::finalize_to_progressive_mp4_with_validation(
+                    &display_dir,
+                    &display_output,
+                    None,
+                    video_validation,
+                    true,
+                )
+                .map(|_| ())
+            } else {
+                Self::finalize_fragments_to_progressive_mp4(
+                    &segment.display_fragments,
+                    segment.display_init_segment.as_deref(),
+                    &display_output,
+                    "display",
+                    video_validation,
+                )
+            };
+
+            match finalize_result {
+                Ok(()) => {}
+                Err(err) => {
+                    if let Err(e) = std::fs::remove_file(&display_output)
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        debug!(
+                            "Failed to remove invalid display output {:?}: {e}",
+                            display_output
+                        );
+                    }
+                    return Err(err);
+                }
+            }
+
+            if display_dir.exists()
+                && let Err(e) = std::fs::remove_dir_all(&display_dir)
+            {
+                debug!("Failed to clean up display dir {:?}: {e}", display_dir);
+            }
         }
 
-        for segment in &recording.recoverable_segments {
-            let segment_dir = recording
-                .project_path
-                .join("content/segments")
-                .join(format!("segment-{}", segment.index));
+        // Sync invariant: the remuxed display track must match the media
+        // span the recorder persisted from its capture timestamps.
+        if display_output.is_file()
+            && let Some(expected) =
+                Self::expected_display_duration_from_config(&recording.project_path, segment.index)
+        {
+            crate::output_validation::check_display_sync_span(&display_output, expected);
+        }
 
-            let video_started = Instant::now();
-            let display_output = segment_dir.join("display.mp4");
-            let display_dir = segment_dir.join("display");
-
-            if segment.display_fragments.len() == 1 && segment.display_init_segment.is_none() {
-                let source = &segment.display_fragments[0];
-                if source != &display_output {
-                    finalization_info!("Moving single display fragment to {:?}", display_output);
-                    std::fs::rename(source, &display_output)?;
+        if let Some(camera_frags) = &segment.camera_fragments {
+            let camera_output = segment_dir.join("camera.mp4");
+            if camera_frags.len() == 1 && segment.camera_init_segment.is_none() {
+                if camera_frags[0] != camera_output {
+                    std::fs::rename(&camera_frags[0], &camera_output)?;
                 }
-                Self::validate_required_video(&display_output, "display", video_validation)?;
-                if display_dir.exists()
-                    && let Err(e) = std::fs::remove_dir_all(&display_dir)
+                Self::validate_required_video(&camera_output, "camera", video_validation)?;
+            } else {
+                Self::finalize_fragments_to_progressive_mp4(
+                    camera_frags,
+                    segment.camera_init_segment.as_deref(),
+                    &camera_output,
+                    "camera",
+                    video_validation,
+                )?;
+            }
+            let camera_dir = segment_dir.join("camera");
+            if camera_dir.exists() {
+                std::fs::remove_dir_all(camera_dir)?;
+            }
+        }
+
+        debug!(
+            segment = segment.index,
+            elapsed_ms = video_started.elapsed().as_secs_f64() * 1000.0,
+            "Studio finalization segment video ready"
+        );
+        Ok(())
+    }
+
+    fn finalize_segment_audio(
+        segment: &RecoverableSegment,
+        segment_dir: &Path,
+    ) -> Result<(), RecoveryError> {
+        let audio_started = Instant::now();
+
+        if let Some(mic_frags) = &segment.mic_fragments {
+            let mic_output =
+                segment_dir.join(finalized_audio_name(segment_dir, "audio-input", mic_frags));
+            if mic_frags.len() == 1 {
+                let source = &mic_frags[0];
+                let is_ogg = source.extension().map(|e| e == "ogg").unwrap_or(false);
+                if mic_output
+                    .extension()
+                    .is_some_and(|extension| extension == "m4a")
                 {
-                    debug!("Failed to clean up display dir {:?}: {e}", display_dir);
-                }
-            } else if !segment.display_fragments.is_empty() {
-                let finalize_result = if display_dir.exists() {
-                    Self::finalize_to_progressive_mp4_with_validation(
-                        &display_dir,
-                        &display_output,
-                        None,
-                        video_validation,
-                    )
-                    .map(|_| ())
-                } else {
-                    Self::finalize_fragments_to_progressive_mp4(
-                        &segment.display_fragments,
-                        segment.display_init_segment.as_deref(),
-                        &display_output,
-                        "display",
-                        video_validation,
-                    )
-                };
-
-                match finalize_result {
-                    Ok(()) => {}
-                    Err(err) => {
-                        if let Err(e) = std::fs::remove_file(&display_output)
-                            && e.kind() != std::io::ErrorKind::NotFound
-                        {
-                            debug!(
-                                "Failed to remove invalid display output {:?}: {e}",
-                                display_output
-                            );
-                        }
-                        return Err(err);
-                    }
-                }
-
-                if display_dir.exists()
-                    && let Err(e) = std::fs::remove_dir_all(&display_dir)
-                {
-                    debug!("Failed to clean up display dir {:?}: {e}", display_dir);
-                }
-            }
-
-            // Sync invariant: the remuxed display track must match the media
-            // span the recorder persisted from its capture timestamps.
-            if display_output.is_file()
-                && let Some(expected) = Self::expected_display_duration_from_config(
-                    &recording.project_path,
-                    segment.index,
-                )
-            {
-                crate::output_validation::check_display_sync_span(&display_output, expected);
-            }
-
-            if let Some(camera_frags) = &segment.camera_fragments {
-                let camera_output = segment_dir.join("camera.mp4");
-                if camera_frags.len() == 1 && segment.camera_init_segment.is_none() {
-                    if camera_frags[0] != camera_output {
-                        std::fs::rename(&camera_frags[0], &camera_output)?;
-                    }
-                    Self::validate_required_video(&camera_output, "camera", video_validation)?;
-                } else {
-                    Self::finalize_fragments_to_progressive_mp4(
-                        camera_frags,
-                        segment.camera_init_segment.as_deref(),
-                        &camera_output,
-                        "camera",
-                        video_validation,
-                    )?;
-                }
-                let camera_dir = segment_dir.join("camera");
-                if camera_dir.exists() {
-                    std::fs::remove_dir_all(camera_dir)?;
-                }
-            }
-
-            debug!(
-                segment = segment.index,
-                elapsed_ms = video_started.elapsed().as_secs_f64() * 1000.0,
-                "Studio finalization segment video ready"
-            );
-            let audio_started = Instant::now();
-
-            if let Some(mic_frags) = &segment.mic_fragments {
-                let mic_output =
-                    segment_dir.join(finalized_audio_name(&segment_dir, "audio-input", mic_frags));
-                if mic_frags.len() == 1 {
-                    let source = &mic_frags[0];
-                    let is_ogg = source.extension().map(|e| e == "ogg").unwrap_or(false);
-                    if mic_output
-                        .extension()
-                        .is_some_and(|extension| extension == "m4a")
-                    {
-                        finalize_m4a(source, &mic_output)?;
-                    } else if source != &mic_output {
-                        if is_ogg {
-                            finalization_info!("Moving single mic fragment to {:?}", mic_output);
-                            std::fs::rename(source, &mic_output)?;
-                        } else {
-                            finalization_info!(
-                                "Transcoding single mic fragment to {:?}",
-                                mic_output
-                            );
-                            concatenate_audio_to_ogg(mic_frags, &mic_output)
-                                .map_err(RecoveryError::AudioConcat)?;
-                            if let Err(e) = std::fs::remove_file(source) {
-                                debug!("Failed to remove mic source {:?}: {e}", source);
-                            }
-                        }
-                        let mic_dir = segment_dir.join("audio-input");
-                        if mic_dir.exists()
-                            && let Err(e) = std::fs::remove_dir_all(&mic_dir)
-                        {
-                            debug!("Failed to clean up mic dir {:?}: {e}", mic_dir);
-                        }
-                    }
-                } else if mic_frags.len() > 1 {
-                    finalization_info!(
-                        "Concatenating {} mic fragments to {:?}",
-                        mic_frags.len(),
-                        mic_output
-                    );
-                    concatenate_audio_to_ogg(mic_frags, &mic_output)
-                        .map_err(RecoveryError::AudioConcat)?;
-
-                    for fragment in mic_frags {
-                        if let Err(e) = std::fs::remove_file(fragment) {
-                            debug!("Failed to remove mic fragment {:?}: {e}", fragment);
+                    finalize_m4a(source, &mic_output)?;
+                } else if source != &mic_output {
+                    if is_ogg {
+                        finalization_info!("Moving single mic fragment to {:?}", mic_output);
+                        std::fs::rename(source, &mic_output)?;
+                    } else {
+                        finalization_info!("Transcoding single mic fragment to {:?}", mic_output);
+                        concatenate_audio_to_ogg(mic_frags, &mic_output)
+                            .map_err(RecoveryError::AudioConcat)?;
+                        if let Err(e) = std::fs::remove_file(source) {
+                            debug!("Failed to remove mic source {:?}: {e}", source);
                         }
                     }
                     let mic_dir = segment_dir.join("audio-input");
@@ -1500,59 +2012,59 @@ impl RecoveryManager {
                         debug!("Failed to clean up mic dir {:?}: {e}", mic_dir);
                     }
                 }
-            }
+            } else if mic_frags.len() > 1 {
+                finalization_info!(
+                    "Concatenating {} mic fragments to {:?}",
+                    mic_frags.len(),
+                    mic_output
+                );
+                concatenate_audio_to_ogg(mic_frags, &mic_output)
+                    .map_err(RecoveryError::AudioConcat)?;
 
-            if let Some(system_frags) = &segment.system_audio_fragments {
-                let system_output = segment_dir.join(finalized_audio_name(
-                    &segment_dir,
-                    "system_audio",
-                    system_frags,
-                ));
-                if system_frags.len() == 1 {
-                    let source = &system_frags[0];
-                    let is_ogg = source.extension().map(|e| e == "ogg").unwrap_or(false);
-                    if system_output
-                        .extension()
-                        .is_some_and(|extension| extension == "m4a")
-                    {
-                        finalize_m4a(source, &system_output)?;
-                    } else if source != &system_output {
-                        if is_ogg {
-                            finalization_info!(
-                                "Moving single system audio fragment to {:?}",
-                                system_output
-                            );
-                            std::fs::rename(source, &system_output)?;
-                        } else {
-                            finalization_info!(
-                                "Transcoding single system audio fragment to {:?}",
-                                system_output
-                            );
-                            concatenate_audio_to_ogg(system_frags, &system_output)
-                                .map_err(RecoveryError::AudioConcat)?;
-                            if let Err(e) = std::fs::remove_file(source) {
-                                debug!("Failed to remove system audio source {:?}: {e}", source);
-                            }
-                        }
-                        let system_dir = segment_dir.join("system_audio");
-                        if system_dir.exists()
-                            && let Err(e) = std::fs::remove_dir_all(&system_dir)
-                        {
-                            debug!("Failed to clean up system audio dir {:?}: {e}", system_dir);
-                        }
+                for fragment in mic_frags {
+                    if let Err(e) = std::fs::remove_file(fragment) {
+                        debug!("Failed to remove mic fragment {:?}: {e}", fragment);
                     }
-                } else if system_frags.len() > 1 {
-                    finalization_info!(
-                        "Concatenating {} system audio fragments to {:?}",
-                        system_frags.len(),
-                        system_output
-                    );
-                    concatenate_audio_to_ogg(system_frags, &system_output)
-                        .map_err(RecoveryError::AudioConcat)?;
+                }
+                let mic_dir = segment_dir.join("audio-input");
+                if mic_dir.exists()
+                    && let Err(e) = std::fs::remove_dir_all(&mic_dir)
+                {
+                    debug!("Failed to clean up mic dir {:?}: {e}", mic_dir);
+                }
+            }
+        }
 
-                    for fragment in system_frags {
-                        if let Err(e) = std::fs::remove_file(fragment) {
-                            debug!("Failed to remove system audio fragment {:?}: {e}", fragment);
+        if let Some(system_frags) = &segment.system_audio_fragments {
+            let system_output = segment_dir.join(finalized_audio_name(
+                segment_dir,
+                "system_audio",
+                system_frags,
+            ));
+            if system_frags.len() == 1 {
+                let source = &system_frags[0];
+                let is_ogg = source.extension().map(|e| e == "ogg").unwrap_or(false);
+                if system_output
+                    .extension()
+                    .is_some_and(|extension| extension == "m4a")
+                {
+                    finalize_m4a(source, &system_output)?;
+                } else if source != &system_output {
+                    if is_ogg {
+                        finalization_info!(
+                            "Moving single system audio fragment to {:?}",
+                            system_output
+                        );
+                        std::fs::rename(source, &system_output)?;
+                    } else {
+                        finalization_info!(
+                            "Transcoding single system audio fragment to {:?}",
+                            system_output
+                        );
+                        concatenate_audio_to_ogg(system_frags, &system_output)
+                            .map_err(RecoveryError::AudioConcat)?;
+                        if let Err(e) = std::fs::remove_file(source) {
+                            debug!("Failed to remove system audio source {:?}: {e}", source);
                         }
                     }
                     let system_dir = segment_dir.join("system_audio");
@@ -1562,16 +2074,112 @@ impl RecoveryManager {
                         debug!("Failed to clean up system audio dir {:?}: {e}", system_dir);
                     }
                 }
+            } else if system_frags.len() > 1 {
+                finalization_info!(
+                    "Concatenating {} system audio fragments to {:?}",
+                    system_frags.len(),
+                    system_output
+                );
+                concatenate_audio_to_ogg(system_frags, &system_output)
+                    .map_err(RecoveryError::AudioConcat)?;
+
+                for fragment in system_frags {
+                    if let Err(e) = std::fs::remove_file(fragment) {
+                        debug!("Failed to remove system audio fragment {:?}: {e}", fragment);
+                    }
+                }
+                let system_dir = segment_dir.join("system_audio");
+                if system_dir.exists()
+                    && let Err(e) = std::fs::remove_dir_all(&system_dir)
+                {
+                    debug!("Failed to clean up system audio dir {:?}: {e}", system_dir);
+                }
             }
-            debug!(
-                segment = segment.index,
-                elapsed_ms = audio_started.elapsed().as_secs_f64() * 1000.0,
-                "Studio finalization segment audio remuxed"
-            );
+        }
+        debug!(
+            segment = segment.index,
+            elapsed_ms = audio_started.elapsed().as_secs_f64() * 1000.0,
+            "Studio finalization segment audio remuxed"
+        );
+        Ok(())
+    }
+
+    fn validate_segment_audio(
+        segment: &RecoverableSegment,
+        segment_dir: &Path,
+        video_validation: VideoValidation,
+    ) -> [Option<Result<(), RecoveryError>>; 2] {
+        [
+            ("audio-input", segment.mic_fragments.as_deref()),
+            ("system_audio", segment.system_audio_fragments.as_deref()),
+        ]
+        .map(|(stem, fragments)| {
+            fragments.map(|fragments| {
+                validate_recovery_track(
+                    &segment_dir.join(finalized_audio_name(segment_dir, stem, fragments)),
+                    ffmpeg::media::Type::Audio,
+                    video_validation,
+                )
+            })
+        })
+    }
+
+    fn finalize_staged(
+        recording: &IncompleteRecording,
+        purpose: RecoveryPurpose,
+        video_validation: VideoValidation,
+    ) -> Result<RecoveredRecording, RecoveryError> {
+        if purpose.keeps_failed_tracks_out() {
+            Self::require_no_track_failure(&recording.project_path)?;
+        }
+        if recording.recoverable_segments.is_empty() {
+            return Err(RecoveryError::NoRecoverableSegments);
+        }
+
+        let mut audio_validations = Vec::with_capacity(recording.recoverable_segments.len());
+        for segment in &recording.recoverable_segments {
+            let segment_dir = recording
+                .project_path
+                .join("content/segments")
+                .join(format!("segment-{}", segment.index));
+
+            let (video, audio) = std::thread::scope(|scope| {
+                let audio = std::thread::Builder::new()
+                    .name("studio-audio-finalize".into())
+                    .stack_size(AUDIO_FINALIZE_STACK_SIZE)
+                    .spawn_scoped(scope, || {
+                        Self::finalize_segment_audio(segment, &segment_dir).map(|()| {
+                            Self::validate_segment_audio(segment, &segment_dir, video_validation)
+                        })
+                    })
+                    .ok();
+                let video = Self::finalize_segment_video(
+                    recording,
+                    segment,
+                    &segment_dir,
+                    video_validation,
+                );
+                (video, audio.map(|handle| handle.join()))
+            });
+            video?;
+            audio_validations.push(match audio {
+                Some(Ok(audio)) => audio?,
+                Some(Err(_)) => {
+                    return Err(RecoveryError::Validation(
+                        "Studio audio finalization panicked".into(),
+                    ));
+                }
+                None => {
+                    Self::finalize_segment_audio(segment, &segment_dir)?;
+                    Default::default()
+                }
+            });
         }
 
         let validating = Instant::now();
-        for segment in &recording.recoverable_segments {
+        for (segment, [mic_validation, system_validation]) in
+            recording.recoverable_segments.iter().zip(audio_validations)
+        {
             let dir = recording
                 .project_path
                 .join(format!("content/segments/segment-{}", segment.index));
@@ -1582,39 +2190,40 @@ impl RecoveryManager {
                     video_validation,
                 )?;
             }
-            for (fragments, name, kind) in [
+            for (fragments, audio_stem, kind, validated) in [
                 (
-                    segment.camera_fragments.as_ref(),
-                    "camera.mp4".to_string(),
+                    segment.camera_fragments.as_deref(),
+                    None,
                     ffmpeg::media::Type::Video,
+                    None,
                 ),
                 (
-                    segment.mic_fragments.as_ref(),
-                    finalized_audio_name(
-                        &dir,
-                        "audio-input",
-                        segment.mic_fragments.as_deref().unwrap_or_default(),
-                    ),
+                    segment.mic_fragments.as_deref(),
+                    Some("audio-input"),
                     ffmpeg::media::Type::Audio,
+                    mic_validation,
                 ),
                 (
-                    segment.system_audio_fragments.as_ref(),
-                    finalized_audio_name(
-                        &dir,
-                        "system_audio",
-                        segment
-                            .system_audio_fragments
-                            .as_deref()
-                            .unwrap_or_default(),
-                    ),
+                    segment.system_audio_fragments.as_deref(),
+                    Some("system_audio"),
                     ffmpeg::media::Type::Audio,
+                    system_validation,
                 ),
             ] {
-                if fragments.is_some()
+                if let Some(fragments) = fragments
                     && (kind != ffmpeg::media::Type::Video
                         || video_validation == VideoValidation::Full)
                 {
-                    validate_recovery_track(&dir.join(name), kind, video_validation)?;
+                    match validated {
+                        Some(result) => result?,
+                        None => {
+                            let name = audio_stem.map_or_else(
+                                || "camera.mp4".to_string(),
+                                |stem| finalized_audio_name(&dir, stem, fragments),
+                            );
+                            validate_recovery_track(&dir.join(name), kind, video_validation)?;
+                        }
+                    }
                 }
             }
         }
@@ -1627,8 +2236,8 @@ impl RecoveryManager {
         let mut recording_meta = recording.meta.clone();
         recording_meta.inner = RecordingMetaInner::Studio(Box::new(meta.clone()));
         recording_meta
-            .save_for_project()
-            .map_err(|_| RecoveryError::MetaSave)?;
+            .save_for_project_with_retry()
+            .map_err(|error| RecoveryError::meta_save(&recording.project_path, error))?;
 
         Self::create_project_config(recording, &meta, purpose)?;
 
@@ -1759,6 +2368,7 @@ impl RecoveryManager {
             VideoValidation::Full => RecoveryCopyDurability::Durable,
             VideoValidation::Bounded => RecoveryCopyDurability::Deferred,
         };
+        let _release = recording_lock::ReleaseWhenDone(project);
         Self::require_no_track_failure(project)?;
         let _lock = RecoveryLock::acquire(project)?;
         let before = recovery_snapshot(project)?;
@@ -1791,7 +2401,7 @@ impl RecoveryManager {
         let staged = workspace.join("content");
         let result = (|| {
             copy_recovery_input_with_durability(content, &staged, staging_durability)?;
-            validate_recovery_manifests(&staged)?;
+            validate_recovery_manifests(&staged, false)?;
             let display = staged.join(
                 display_dir
                     .file_name()
@@ -1817,7 +2427,7 @@ impl RecoveryManager {
                     "Missing required Instant audio".into(),
                 ));
             }
-            Self::rescue_pending_tmp_fragments(&display, None);
+            Self::rescue_pending_tmp_fragments(&display, None, false);
             let video = Self::find_complete_fragments_with_init(&display);
             if video_validation == VideoValidation::Full || video.init_segment.is_none() {
                 validate_recovery_video_inputs(
@@ -1827,7 +2437,13 @@ impl RecoveryManager {
                     video_validation,
                 )?;
             }
-            Self::finalize_instant_staged(&display, &audio, &final_output, video_validation)?;
+            let final_audio_validation = Self::finalize_instant_staged(
+                &display,
+                &audio,
+                &final_output,
+                video_validation,
+                expected_audio,
+            )?;
             if video_validation == VideoValidation::Full {
                 validate_recovery_track(
                     &final_output,
@@ -1836,7 +2452,10 @@ impl RecoveryManager {
                 )?;
             }
             if expected_audio {
-                validate_recovered_track(&final_output, ffmpeg::media::Type::Audio)?;
+                match final_audio_validation {
+                    Some(result) => result?,
+                    None => validate_recovered_track(&final_output, ffmpeg::media::Type::Audio)?,
+                }
             }
             sync_recovery_input(&final_output)?;
             Self::require_no_track_failure(project)?;
@@ -1862,17 +2481,20 @@ impl RecoveryManager {
         audio_dir: &Path,
         output: &Path,
         video_validation: VideoValidation,
-    ) -> Result<PathBuf, RecoveryError> {
+        validate_output_audio: bool,
+    ) -> Result<Option<Result<(), RecoveryError>>, RecoveryError> {
         if !audio_dir.exists() {
-            return Self::finalize_to_progressive_mp4_with_validation(
+            Self::finalize_to_progressive_mp4_with_validation(
                 display_dir,
                 output,
                 None,
                 video_validation,
-            );
+                false,
+            )?;
+            return Ok(None);
         }
 
-        Self::rescue_pending_tmp_fragments(audio_dir, None);
+        Self::rescue_pending_tmp_fragments(audio_dir, None, false);
         let audio_info = Self::find_complete_fragments_with_init(audio_dir);
         if audio_info.fragments.is_empty() {
             return Err(RecoveryError::Validation(
@@ -1881,13 +2503,6 @@ impl RecoveryManager {
         }
 
         let parent = output.parent().unwrap_or_else(|| Path::new("."));
-        validate_recovery_track_inputs(
-            &audio_info.fragments,
-            audio_info.init_segment.as_deref(),
-            parent,
-            ffmpeg::media::Type::Audio,
-            VideoValidation::Full,
-        )?;
         std::fs::create_dir_all(parent)?;
         let stem = output
             .file_stem()
@@ -1898,23 +2513,80 @@ impl RecoveryManager {
         let merged_output = parent.join(format!("{stem}.merged.mp4"));
 
         let result = (|| {
-            Self::finalize_to_progressive_mp4_with_validation(
-                display_dir,
-                &video_output,
-                None,
-                video_validation,
-            )?;
-            Self::finalize_audio_fragments_to_progressive_mp4(
-                &audio_info.fragments,
-                audio_info.init_segment.as_deref(),
-                &audio_output,
-                "audio",
-            )?;
+            let finalize_audio = || {
+                let validated = validate_recovery_track_inputs(
+                    &audio_info.fragments,
+                    audio_info.init_segment.as_deref(),
+                    parent,
+                    ffmpeg::media::Type::Audio,
+                    VideoValidation::Full,
+                );
+                validated.map(|()| {
+                    Self::finalize_audio_fragments_to_progressive_mp4(
+                        &audio_info.fragments,
+                        audio_info.init_segment.as_deref(),
+                        &audio_output,
+                        "audio",
+                    )
+                })
+            };
+            let (audio, video) = std::thread::scope(|scope| {
+                let audio = std::thread::Builder::new()
+                    .name("instant-audio-finalize".into())
+                    .stack_size(AUDIO_FINALIZE_STACK_SIZE)
+                    .spawn_scoped(scope, finalize_audio)
+                    .ok();
+                let video = Self::finalize_to_progressive_mp4_with_validation(
+                    display_dir,
+                    &video_output,
+                    None,
+                    video_validation,
+                    false,
+                );
+                let audio = match audio {
+                    Some(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(RecoveryError::Validation(
+                            "Instant audio finalization panicked".into(),
+                        ))
+                    }),
+                    None => finalize_audio(),
+                };
+                (audio, video)
+            });
+            let audio_concat = audio?;
+            video?;
+            audio_concat?;
             merge_video_audio(&video_output, &audio_output, &merged_output)
                 .map_err(RecoveryError::MediaMerge)?;
-            Self::validate_required_video(&merged_output, "display", video_validation)?;
+            let (video, audio) = std::thread::scope(|scope| {
+                let audio = validate_output_audio
+                    .then(|| {
+                        std::thread::Builder::new()
+                            .name("instant-audio-validate".into())
+                            .stack_size(AUDIO_FINALIZE_STACK_SIZE)
+                            .spawn_scoped(scope, || {
+                                validate_recovered_track(&merged_output, ffmpeg::media::Type::Audio)
+                            })
+                            .ok()
+                    })
+                    .flatten();
+                let video = Self::check_required_video(&merged_output, "display", video_validation);
+                (video, audio.and_then(|handle| handle.join().ok()))
+            });
+            let audio = match video? {
+                Ok(()) => audio,
+                Err(seek_error) => {
+                    Self::normalize_required_video(
+                        &merged_output,
+                        "display",
+                        video_validation,
+                        &seek_error,
+                    )?;
+                    None
+                }
+            };
             replace_file(&merged_output, output)?;
-            Ok(output.to_path_buf())
+            Ok(audio)
         })();
 
         for path in [&video_output, &audio_output, &merged_output] {
@@ -1936,6 +2608,7 @@ impl RecoveryManager {
             output,
             health_tx,
             VideoValidation::Full,
+            true,
         )
     }
 
@@ -1944,15 +2617,13 @@ impl RecoveryManager {
         output: &Path,
         health_tx: Option<&HealthSender>,
         video_validation: VideoValidation,
+        recover_complete_prefixes: bool,
     ) -> Result<PathBuf, RecoveryError> {
-        Self::rescue_pending_tmp_fragments(fragmented_dir, health_tx);
+        Self::rescue_pending_tmp_fragments(fragmented_dir, health_tx, recover_complete_prefixes);
 
         let info = Self::find_complete_fragments_with_init(fragmented_dir);
-        if info.fragments.is_empty() {
-            return Err(RecoveryError::NoRecoverableSegments);
-        }
-
-        let respawn_groups = Self::collect_respawn_groups(fragmented_dir, health_tx);
+        let respawn_groups =
+            Self::collect_respawn_groups(fragmented_dir, health_tx, recover_complete_prefixes);
 
         if respawn_groups.is_empty() {
             Self::finalize_fragments_to_progressive_mp4(
@@ -1973,16 +2644,18 @@ impl RecoveryManager {
             .unwrap_or("recovered");
         let parent = output.parent().unwrap_or_else(|| Path::new("."));
 
-        let main_tmp = parent.join(format!("{stem}.main.mp4"));
-        Self::finalize_fragments_to_progressive_mp4(
-            &info.fragments,
-            info.init_segment.as_deref(),
-            &main_tmp,
-            "display",
-            video_validation,
-        )?;
-        temp_paths.push(main_tmp.clone());
-        group_outputs.push(main_tmp);
+        if !info.fragments.is_empty() {
+            let main_tmp = parent.join(format!("{stem}.main.mp4"));
+            Self::finalize_fragments_to_progressive_mp4(
+                &info.fragments,
+                info.init_segment.as_deref(),
+                &main_tmp,
+                "display",
+                video_validation,
+            )?;
+            temp_paths.push(main_tmp.clone());
+            group_outputs.push(main_tmp);
+        }
 
         for (n, init, fragments) in respawn_groups {
             let group_tmp = parent.join(format!("{stem}.respawn-{n}.mp4"));
@@ -2001,7 +2674,8 @@ impl RecoveryManager {
             std::fs::rename(&group_outputs[0], output)
                 .map_err(|e| RecoveryError::VideoConcat(cap_enc_ffmpeg::remux::RemuxError::Io(e)))
         } else {
-            concatenate_video_fragments(&group_outputs, output).map_err(RecoveryError::VideoConcat)
+            concatenate_video_fragments_on_timeline(&group_outputs, output)
+                .map_err(RecoveryError::VideoConcat)
         };
 
         for tmp in &temp_paths {
@@ -2090,24 +2764,66 @@ impl RecoveryManager {
         label: &str,
         video_validation: VideoValidation,
     ) -> Result<(), RecoveryError> {
+        if let Err(seek_error) = Self::check_required_video(path, label, video_validation)? {
+            Self::normalize_required_video(path, label, video_validation, &seek_error)?;
+        }
+        Ok(())
+    }
+
+    fn check_required_video(
+        path: &Path,
+        label: &str,
+        video_validation: VideoValidation,
+    ) -> Result<Result<(), String>, RecoveryError> {
         finalization_info!("Validating finalized {} video: {:?}", label, path);
 
         if video_validation == VideoValidation::Full {
             Self::ensure_video_decodes(path, label)?;
         }
 
-        if let Err(seek_error) = probe_video_seek_points(path, EXPORT_SEEK_PROBE_SAMPLE_COUNT) {
-            finalization_info!(
-                "Finalized {} video failed seek validation, normalizing via remux: {}",
-                label,
-                seek_error
-            );
-            Self::normalize_recovered_video(path, label)?;
+        let (seek_result, track_result) = std::thread::scope(|scope| {
+            let track = (video_validation == VideoValidation::Bounded).then(|| {
+                scope.spawn(|| {
+                    validate_recovery_track(path, ffmpeg::media::Type::Video, video_validation)
+                })
+            });
+            let seek = probe_video_seek_points(path, EXPORT_SEEK_PROBE_SAMPLE_COUNT);
+            let track = track.map(|handle| {
+                handle.join().unwrap_or_else(|_| {
+                    Err(RecoveryError::Validation(format!(
+                        "{label} video track validation panicked"
+                    )))
+                })
+            });
+            (seek, track)
+        });
+
+        match seek_result {
+            Ok(()) => {
+                if let Some(track_result) = track_result {
+                    track_result?;
+                }
+                Ok(Ok(()))
+            }
+            Err(seek_error) => Ok(Err(seek_error)),
         }
+    }
+
+    fn normalize_required_video(
+        path: &Path,
+        label: &str,
+        video_validation: VideoValidation,
+        seek_error: &str,
+    ) -> Result<(), RecoveryError> {
+        finalization_info!(
+            "Finalized {} video failed seek validation, normalizing via remux: {}",
+            label,
+            seek_error
+        );
+        Self::normalize_recovered_video(path, label)?;
         if video_validation == VideoValidation::Bounded {
             validate_recovery_track(path, ffmpeg::media::Type::Video, video_validation)?;
         }
-
         Ok(())
     }
 
@@ -2165,8 +2881,16 @@ impl RecoveryManager {
                 let original_segment =
                     original_segments.and_then(|segs| segs.get(segment_index as usize));
 
-                let display_path = segment_dir.join("display.mp4");
-                let fps = get_video_fps(&display_path).unwrap_or(30);
+                // Decoders number frames on this rate. The file's average rate
+                // is far lower for a mostly static screen (11 fps for a 120 fps
+                // capture), and on that coarse grid playback and export drop
+                // every picture shorter than one step.
+                let recorded_fps = |recorded: Option<u32>, track: &str| {
+                    recorded
+                        .filter(|fps| *fps > 0)
+                        .or_else(|| get_video_base_fps(&segment_dir.join(track)))
+                        .unwrap_or(30)
+                };
 
                 let cursor_path = segment_dir.join("cursor.json");
                 let keyboard_path = {
@@ -2178,7 +2902,10 @@ impl RecoveryManager {
                     }
                 };
 
-                let display_start_time = original_segment.and_then(|s| s.display.start_time);
+                let persisted = persisted_start_times(&segment_dir);
+                let display_start_time = original_segment
+                    .and_then(|s| s.display.start_time)
+                    .or(persisted.map(|times| times.display));
 
                 let get_start_time_or_fallback = |original_time: Option<f64>| -> Option<f64> {
                     start_time_or_display_fallback(original_time, display_start_time)
@@ -2187,21 +2914,24 @@ impl RecoveryManager {
                 MultipleSegment {
                     display: VideoMeta {
                         path: RelativePathBuf::from(format!("{segment_base}/display.mp4")),
-                        fps,
+                        fps: recorded_fps(original_segment.map(|s| s.display.fps), "display.mp4"),
                         start_time: display_start_time,
                         device_id: original_segment.and_then(|s| s.display.device_id.clone()),
                     },
                     camera: if seg.camera_fragments.is_some() {
                         Some(VideoMeta {
                             path: RelativePathBuf::from(format!("{segment_base}/camera.mp4")),
-                            fps: original_segment
-                                .and_then(|s| s.camera.as_ref())
-                                .map(|c| c.fps)
-                                .unwrap_or(30),
+                            fps: recorded_fps(
+                                original_segment
+                                    .and_then(|s| s.camera.as_ref())
+                                    .map(|c| c.fps),
+                                "camera.mp4",
+                            ),
                             start_time: get_start_time_or_fallback(
                                 original_segment
                                     .and_then(|s| s.camera.as_ref())
-                                    .and_then(|c| c.start_time),
+                                    .and_then(|c| c.start_time)
+                                    .or(persisted.and_then(|times| times.camera)),
                             ),
                             device_id: original_segment
                                 .and_then(|s| s.camera.as_ref())
@@ -2224,12 +2954,16 @@ impl RecoveryManager {
                                 start_time: get_start_time_or_fallback(
                                     original_segment
                                         .and_then(|s| s.mic.as_ref())
-                                        .and_then(|m| m.start_time),
+                                        .and_then(|m| m.start_time)
+                                        .or(persisted.and_then(|times| times.mic)),
                                 ),
                                 device_id: original_segment
                                     .and_then(|s| s.mic.as_ref())
                                     .and_then(|m| m.device_id.clone()),
                                 gap_summary: None,
+                                digital_silence_ms: original_segment
+                                    .and_then(|s| s.mic.as_ref())
+                                    .and_then(|m| m.digital_silence_ms),
                             })
                         } else {
                             None
@@ -2249,12 +2983,14 @@ impl RecoveryManager {
                                 start_time: get_start_time_or_fallback(
                                     original_segment
                                         .and_then(|s| s.system_audio.as_ref())
-                                        .and_then(|a| a.start_time),
+                                        .and_then(|a| a.start_time)
+                                        .or(persisted.and_then(|times| times.system_audio)),
                                 ),
                                 device_id: original_segment
                                     .and_then(|s| s.system_audio.as_ref())
                                     .and_then(|a| a.device_id.clone()),
                                 gap_summary: None,
+                                digital_silence_ms: None,
                             })
                         } else {
                             None
@@ -2276,6 +3012,7 @@ impl RecoveryManager {
                         None
                     },
                     display_notch: original_segment.and_then(|s| s.display_notch),
+                    cursor_shape_version: original_segment.and_then(|s| s.cursor_shape_version),
                 }
             })
             .collect();
@@ -2287,6 +3024,14 @@ impl RecoveryManager {
                 segments,
                 cursors: existing_cursors,
                 status: Some(StudioRecordingStatus::Complete),
+                cursor_shape_version: recording
+                    .meta
+                    .studio_meta()
+                    .map_or(0, StudioRecordingMeta::cursor_shape_version),
+                audio_only: recording
+                    .meta
+                    .studio_meta()
+                    .is_some_and(StudioRecordingMeta::is_audio_only),
             },
         })
     }
@@ -2331,6 +3076,7 @@ impl RecoveryManager {
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 })
             })
@@ -2345,9 +3091,10 @@ impl RecoveryManager {
 
         let mut config = match ProjectConfiguration::load(&recording.project_path) {
             Ok(config) => config,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ProjectConfiguration::default()
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectConfiguration {
+                markers: Self::recovered_markers(recording, inner, &timeline_segments),
+                ..ProjectConfiguration::for_new_project()
+            },
             Err(error) => return Err(error.into()),
         };
 
@@ -2358,6 +3105,7 @@ impl RecoveryManager {
             scene_segments: Vec::new(),
             style_segments: Vec::new(),
             image_segments: Vec::new(),
+            shape_segments: Vec::new(),
             mask_segments: Vec::new(),
             text_segments: Vec::new(),
             caption_segments: Vec::new(),
@@ -2373,6 +3121,36 @@ impl RecoveryManager {
         finalization_info!("{}", purpose.timeline_message());
 
         Ok(())
+    }
+
+    /// The markers a recording that never stopped left in its sidecar. Only a
+    /// project without a config reads them: a normal stop already saved them
+    /// into the config, and the user may have deleted them since.
+    fn recovered_markers(
+        recording: &IncompleteRecording,
+        inner: &MultipleSegments,
+        timeline_segments: &[TimelineSegment],
+    ) -> Vec<cap_project::TimelineMarker> {
+        let recorded = crate::markers::read_recorded_markers(&recording.project_path);
+        if recorded.is_empty() {
+            return Vec::new();
+        }
+        let clocks: Vec<_> = inner
+            .segments
+            .iter()
+            .zip(timeline_segments)
+            .map(|(segment, timeline)| crate::markers::MarkerSegmentClock {
+                latest_start: segment.latest_start_time(),
+                duration: timeline.end,
+            })
+            .collect();
+        crate::markers::place_recorded_markers(&recorded, &clocks, |original| {
+            recording
+                .recoverable_segments
+                .iter()
+                .position(|segment| segment.index == original)
+                .and_then(|position| u32::try_from(position).ok())
+        })
     }
 
     fn load_existing_cursors(project_path: &Path) -> Cursors {
@@ -2440,15 +3218,19 @@ impl RecoveryManager {
     }
 
     pub fn mark_needs_remux(project_path: &Path) -> Result<(), RecoveryError> {
-        let mut meta =
-            RecordingMeta::load_for_project(project_path).map_err(|_| RecoveryError::MetaSave)?;
+        let mut meta = RecordingMeta::load_for_project(project_path).map_err(|error| {
+            RecoveryError::meta_save(
+                project_path,
+                either::Either::Right(std::io::Error::other(error.to_string())),
+            )
+        })?;
 
         if let RecordingMetaInner::Studio(studio) = &mut meta.inner
             && let StudioRecordingMeta::MultipleSegments { inner, .. } = studio.as_mut()
         {
             inner.status = Some(StudioRecordingStatus::NeedsRemux);
             meta.save_for_project()
-                .map_err(|_| RecoveryError::MetaSave)?;
+                .map_err(|error| RecoveryError::meta_save(project_path, error))?;
         }
 
         Ok(())
@@ -2519,11 +3301,156 @@ fn recovery_child_path(dir: &Path, name: &str) -> Option<PathBuf> {
     Some(dir.join(child))
 }
 
-fn validate_recovery_manifests(dir: &Path) -> Result<(), RecoveryError> {
+struct PendingFragment {
+    final_path: PathBuf,
+    corrupt_marker: PathBuf,
+    length: u64,
+}
+
+fn invalid_declared_fragment(path: &Path) -> RecoveryError {
+    RecoveryError::Validation(format!(
+        "Invalid declared complete fragment: {}",
+        path.display()
+    ))
+}
+
+fn fragment_index_with_suffix(name: &str, suffix: &str) -> Option<u64> {
+    name.strip_prefix("segment_")?
+        .strip_suffix(suffix)?
+        .parse()
+        .ok()
+}
+
+/// Whether recovery would still use media recorded after `first_torn`: a later
+/// complete or salvageable pending fragment, a later respawned muxer
+/// directory, or a later recording segment. Skipping the torn run would then
+/// cut a hole in the middle of the recording instead of trimming its end.
+fn media_follows_torn_fragment(
+    dir: &Path,
+    first_torn: &Path,
+    recover_complete_prefixes: bool,
+) -> bool {
+    let Some(torn_index) = first_torn
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| fragment_index_with_suffix(name, ".m4s"))
+    else {
+        return true;
+    };
+    let later_fragment = fragment_entries(dir).any(|(path, name)| {
+        if let Some(index) = fragment_index_with_suffix(&name, ".m4s") {
+            index > torn_index && RecoveryManager::is_m4s_complete(&path)
+        } else {
+            fragment_index_with_suffix(&name, ".m4s.tmp").is_some_and(|index| {
+                index > torn_index && is_salvageable_pending(dir, &path, recover_complete_prefixes)
+            })
+        }
+    });
+    if later_fragment {
+        return true;
+    }
+    let track_dir = match respawn_directory_index(dir) {
+        None => {
+            if !RecoveryManager::respawn_directories(dir).is_empty() {
+                return true;
+            }
+            dir
+        }
+        Some(current) => {
+            let (Some(current), Some(track_dir)) = (current, dir.parent()) else {
+                return true;
+            };
+            if RecoveryManager::respawn_directories(track_dir)
+                .iter()
+                .any(|(index, _)| *index > current)
+            {
+                return true;
+            }
+            track_dir
+        }
+    };
+    later_recording_segment_has_media(track_dir, recover_complete_prefixes)
+}
+
+/// `Some` for a respawned muxer directory, holding its index when it parses.
+fn respawn_directory_index(dir: &Path) -> Option<Option<u32>> {
+    let index = dir.file_name()?.to_str()?.strip_prefix("respawn-")?;
+    Some(index.parse().ok())
+}
+
+fn fragment_entries(dir: &Path) -> impl Iterator<Item = (PathBuf, String)> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.to_owned();
+            Some((path, name))
+        })
+}
+
+/// Whether `rescue_pending_tmp_fragments`, which runs after validation, turns
+/// this file into a fragment recovery uses.
+fn is_salvageable_pending(dir: &Path, path: &Path, recover_complete_prefixes: bool) -> bool {
+    let init = dir.join("init.mp4");
+    RecoveryManager::pending_fragment_to_rescue(dir, path, recover_complete_prefixes).is_some()
+        && init.is_file()
+        && read_fragment_prefix(&init, path).is_ok()
+        && (recover_complete_prefixes || tail_is_complete(path).unwrap_or(false))
+}
+
+fn has_salvageable_pending(dir: &Path, recover_complete_prefixes: bool) -> bool {
+    std::iter::once(dir.to_path_buf())
+        .chain(
+            RecoveryManager::respawn_directories(dir)
+                .into_iter()
+                .map(|(_, directory)| directory),
+        )
+        .any(|directory| {
+            fragment_entries(&directory).any(|(path, name)| {
+                fragment_index_with_suffix(&name, ".m4s.tmp").is_some()
+                    && is_salvageable_pending(&directory, &path, recover_complete_prefixes)
+            })
+        })
+}
+
+/// A later segment only counts when recovery would use something from it, so
+/// the empty residue of an interrupted resume does not block trimming.
+fn later_recording_segment_has_media(track_dir: &Path, recover_complete_prefixes: bool) -> bool {
+    let segment_index = |path: &Path| {
+        path.file_name()?
+            .to_str()?
+            .strip_prefix("segment-")?
+            .parse::<u64>()
+            .ok()
+    };
+    let Some(segment) = track_dir.parent() else {
+        return false;
+    };
+    let (Some(current), Some(root)) = (segment_index(segment), segment.parent()) else {
+        return false;
+    };
+    fragment_entries(root).any(|(path, _)| {
+        segment_index(&path).is_some_and(|index| index > current)
+            && (RecoveryManager::segment_holds_recoverable_media(&path)
+                || ["display", "camera"].iter().any(|track| {
+                    has_salvageable_pending(&path.join(track), recover_complete_prefixes)
+                }))
+    })
+}
+
+/// `recover_complete_prefixes` matches the pending-fragment rescue that runs
+/// after validation, so a torn tail is only skipped when nothing it would
+/// rescue follows.
+fn validate_recovery_manifests(
+    dir: &Path,
+    recover_complete_prefixes: bool,
+) -> Result<(), RecoveryError> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         if path.is_dir() {
-            validate_recovery_manifests(&path)?;
+            validate_recovery_manifests(&path, recover_complete_prefixes)?;
         } else if path.file_name().is_some_and(|name| name == "manifest.json") {
             let raw = std::fs::read(&path)?;
             let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&raw) else {
@@ -2544,6 +3471,14 @@ fn validate_recovery_manifests(dir: &Path) -> Result<(), RecoveryError> {
                     ));
                 }
             }
+            // A power loss can keep the fsynced manifest while dropping the
+            // unflushed bytes of the newest M4S fragments, so only a torn run
+            // at the very end of the recording is skipped; anything with
+            // recoverable media after it is still a hard failure. A respawned
+            // muxer's fragments are collected without its manifest, so there
+            // only fragments that collection skips may be torn.
+            let respawned = respawn_directory_index(parent).is_some();
+            let mut torn_tail: Option<PathBuf> = None;
             for fragment in manifest
                 .get("segments")
                 .or_else(|| manifest.get("fragments"))
@@ -2564,20 +3499,43 @@ fn validate_recovery_manifests(dir: &Path) -> Result<(), RecoveryError> {
                 {
                     continue;
                 }
-                let metadata = path.symlink_metadata()?;
-                if !metadata.is_file()
-                    || fragment
+                let is_m4s = path.extension().is_some_and(|ext| ext == "m4s");
+                let metadata = match path.symlink_metadata() {
+                    Ok(metadata) => Some(metadata),
+                    Err(error) if is_m4s && error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
+                if metadata
+                    .as_ref()
+                    .is_some_and(|metadata| !metadata.is_file())
+                {
+                    return Err(invalid_declared_fragment(&path));
+                }
+                let torn = metadata.is_none_or(|metadata| {
+                    fragment
                         .get("file_size")
                         .and_then(serde_json::Value::as_u64)
                         .is_some_and(|size| size != metadata.len())
-                    || (path.extension().is_some_and(|ext| ext == "m4s")
-                        && !RecoveryManager::is_m4s_complete(&path))
-                {
-                    return Err(RecoveryError::Validation(format!(
-                        "Invalid declared complete fragment: {}",
-                        path.display()
-                    )));
+                        || (is_m4s && !RecoveryManager::is_m4s_complete(&path))
+                });
+                if !torn {
+                    if let Some(earlier) = &torn_tail {
+                        return Err(invalid_declared_fragment(earlier));
+                    }
+                } else if is_m4s && !(respawned && RecoveryManager::is_m4s_complete(&path)) {
+                    torn_tail.get_or_insert(path);
+                } else {
+                    return Err(invalid_declared_fragment(&path));
                 }
+            }
+            if let Some(first) = torn_tail {
+                if media_follows_torn_fragment(parent, &first, recover_complete_prefixes) {
+                    return Err(invalid_declared_fragment(&first));
+                }
+                warn!(
+                    "Skipping torn trailing fragments from {} after an interrupted write",
+                    first.display()
+                );
             }
         }
     }
@@ -2659,6 +3617,42 @@ fn validate_recovery_track_inputs(
     Ok(())
 }
 
+/// Salvage moves the failure evidence aside while it holds the recovery lock,
+/// so a project published `Complete` never keeps a sidecar that would block the
+/// editor, and a salvage that fails puts it back before the lock is released.
+#[derive(Default)]
+struct RetiredDiagnostics(Option<PathBuf>);
+
+impl RetiredDiagnostics {
+    fn retire(project: &Path) -> Result<Self, RecoveryError> {
+        match std::fs::rename(
+            project.join("recording-diagnostics.json"),
+            project.join(RECOVERED_DIAGNOSTICS_FILE),
+        ) {
+            Ok(()) => Ok(Self(Some(project.to_path_buf()))),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self(None)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for RetiredDiagnostics {
+    fn drop(&mut self) {
+        if let Some(project) = self.0.take()
+            && let Err(error) = std::fs::rename(
+                project.join(RECOVERED_DIAGNOSTICS_FILE),
+                project.join("recording-diagnostics.json"),
+            )
+        {
+            warn!(%error, path = %project.display(), "Could not restore recording diagnostics after a failed salvage");
+        }
+    }
+}
+
 const RECOVERY_INPUTS: [&str; 4] = [
     "content",
     "recording-meta.json",
@@ -2674,7 +3668,6 @@ enum HeldRecoveryLock {
 impl HeldRecoveryLock {
     fn new(lock: RecoveryLock, preparing: bool) -> Self {
         if preparing {
-            #[cfg(unix)]
             let lock = retirement::RecoveryLease::new(lock);
             Self::Shared(Arc::new(lock))
         } else {
@@ -2718,6 +3711,7 @@ struct RecoveryLock {
     _file: std::fs::File,
     #[cfg(unix)]
     owner_pid: libc::pid_t,
+    _recording: recording_lock::RecordingProbe,
 }
 
 impl RecoveryLock {
@@ -2743,6 +3737,7 @@ impl RecoveryLock {
         reconcile: impl FnOnce(&Path) -> Result<(), RecoveryError>,
     ) -> Result<Self, RecoveryError> {
         reject_recovery_link(&project.symlink_metadata()?)?;
+        let recording = recording_lock::probe(project)?;
         let path = project.join(".recovery.lock");
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -2786,12 +3781,28 @@ impl RecoveryLock {
             _file: file,
             #[cfg(unix)]
             owner_pid: unsafe { libc::getpid() },
+            _recording: recording,
         };
         if let Err(error) = reconcile(project) {
             warn!(path = %project.display(), %error, "Interrupted recovery publication requires attention; all files retained");
             return Err(error);
         }
         Ok(lock)
+    }
+}
+
+impl RecoveryLock {
+    /// Whether this process took the lock: on unix a forked child inherits the
+    /// descriptor but not the lock's ownership. Windows has no fork.
+    fn owned_by_this_process(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.owner_pid == unsafe { libc::getpid() }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
     }
 }
 
@@ -2828,6 +3839,17 @@ fn reject_recovery_link(metadata: &std::fs::Metadata) -> Result<(), RecoveryErro
     Ok(())
 }
 
+/// On exFAT/FAT volumes macOS keeps each file's extended attributes (every
+/// file Cap writes gets `com.apple.provenance`) in a visible `._<name>`
+/// AppleDouble sibling, and creates the destination's own sibling as soon as a
+/// copy creates `<name>`. Copying the source's sibling then fails with EEXIST,
+/// every time: https://github.com/CapSoftware/Cap/issues/2386. Cap never
+/// writes `._` names, so these entries are filesystem bookkeeping, not
+/// recording data.
+fn is_apple_double(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b"._")
+}
+
 fn copy_recovery_input(source: &Path, destination: &Path) -> Result<(), RecoveryError> {
     copy_recovery_input_with_durability(source, destination, RecoveryCopyDurability::Durable)
 }
@@ -2843,6 +3865,9 @@ fn copy_recovery_input_with_durability(
         std::fs::create_dir(destination)?;
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
+            if is_apple_double(&entry.file_name()) {
+                continue;
+            }
             copy_recovery_input_with_durability(
                 &entry.path(),
                 &destination.join(entry.file_name()),
@@ -2887,36 +3912,104 @@ fn clone_recovery_file(input: &std::fs::File, destination: &Path) -> bool {
 
 type RecoverySnapshot = std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>;
 
-fn hash_recovery_files(root: &Path, paths: &[PathBuf]) -> Result<RecoverySnapshot, RecoveryError> {
+fn hash_recovery_file(root: &Path, path: &Path) -> Result<(PathBuf, Vec<u8>), RecoveryError> {
     use std::io::Read;
 
-    let mut entries = RecoverySnapshot::new();
+    let metadata = path.symlink_metadata()?;
+    reject_recovery_link(&metadata)?;
+    if !metadata.is_file() {
+        return Err(RecoveryError::Validation(format!(
+            "Unsupported recovery input: {}",
+            path.display()
+        )));
+    }
+    let mut input = std::fs::File::open(path)?;
+    let mut digest = blake3::Hasher::new();
     let mut buffer = [0_u8; 65536];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|error| RecoveryError::Validation(error.to_string()))?
+        .to_path_buf();
+    Ok((relative, digest.finalize().as_bytes().to_vec()))
+}
+
+fn hash_recovery_files(root: &Path, paths: &[PathBuf]) -> Result<RecoverySnapshot, RecoveryError> {
+    let mut entries = RecoverySnapshot::new();
     for path in paths {
-        let metadata = path.symlink_metadata()?;
-        reject_recovery_link(&metadata)?;
-        if !metadata.is_file() {
-            return Err(RecoveryError::Validation(format!(
-                "Unsupported recovery input: {}",
-                path.display()
-            )));
-        }
-        let mut input = std::fs::File::open(path)?;
-        let mut digest = blake3::Hasher::new();
-        loop {
-            let count = input.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            digest.update(&buffer[..count]);
-        }
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|error| RecoveryError::Validation(error.to_string()))?
-            .to_path_buf();
-        let _ = entries.insert(relative, Some(digest.finalize().as_bytes().to_vec()));
+        let (relative, hash) = hash_recovery_file(root, path)?;
+        let _ = entries.insert(relative, Some(hash));
     }
     Ok(entries)
+}
+
+const MAX_RECOVERY_HASH_WORKERS: usize = 8;
+
+fn hash_recovery_files_parallel(
+    root: &Path,
+    paths: &[PathBuf],
+    workers: usize,
+) -> Result<RecoverySnapshot, RecoveryError> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let drain = || -> Result<Vec<(PathBuf, Vec<u8>)>, RecoveryError> {
+        let mut hashes = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let Some(path) = paths.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                break;
+            };
+            match hash_recovery_file(root, path) {
+                Ok(hash) => hashes.push(hash),
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(hashes)
+    };
+    std::thread::scope(|scope| {
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("studio-integrity-check".into())
+                    .spawn_scoped(scope, drain)
+                    .ok()
+            })
+            .collect();
+        let own = drain();
+        let results: Vec<_> = std::iter::once(Ok(own))
+            .chain(helpers.into_iter().map(|helper| {
+                helper.join().map_err(|_| {
+                    RecoveryError::Validation("Recovery integrity worker panicked".into())
+                })
+            }))
+            .collect();
+        let mut first_error = None;
+        let mut entries = RecoverySnapshot::new();
+        for hashes in results {
+            match hashes? {
+                Ok(hashes) => {
+                    entries.extend(hashes.into_iter().map(|(path, hash)| (path, Some(hash))))
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(entries),
+        }
+    })
 }
 
 fn recovery_snapshot(project: &Path) -> Result<RecoverySnapshot, RecoveryError> {
@@ -2936,7 +4029,10 @@ fn recovery_snapshot(project: &Path) -> Result<RecoverySnapshot, RecoveryError> 
         if metadata.is_dir() {
             let _ = entries.insert(relative, None);
             for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), entries, files, bytes)?;
+                let entry = entry?;
+                if !is_apple_double(&entry.file_name()) {
+                    visit(root, &entry.path(), entries, files, bytes)?;
+                }
             }
         } else if metadata.is_file() {
             files.push(path.to_path_buf());
@@ -2960,27 +4056,12 @@ fn recovery_snapshot(project: &Path) -> Result<RecoverySnapshot, RecoveryError> 
             Err(error) => return Err(error.into()),
         }
     }
-    let can_parallelize = bytes >= 32 * 1024 * 1024
-        && files.len() >= 2
-        && std::thread::available_parallelism().is_ok_and(|count| count.get() > 1);
-    let hashes = if can_parallelize {
-        let middle = files.len().div_ceil(2);
-        std::thread::scope(|scope| {
-            match std::thread::Builder::new()
-                .name("studio-integrity-check".into())
-                .spawn_scoped(scope, || hash_recovery_files(project, &files[..middle]))
-            {
-                Ok(worker) => {
-                    let remaining = hash_recovery_files(project, &files[middle..]);
-                    let mut hashes = worker.join().map_err(|_| {
-                        RecoveryError::Validation("Recovery integrity worker panicked".into())
-                    })??;
-                    hashes.extend(remaining?);
-                    Ok(hashes)
-                }
-                Err(_) => hash_recovery_files(project, &files),
-            }
-        })?
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MAX_RECOVERY_HASH_WORKERS)
+        .min(files.len());
+    let hashes = if bytes >= 32 * 1024 * 1024 && workers > 1 {
+        hash_recovery_files_parallel(project, &files, workers)?
     } else {
         hash_recovery_files(project, &files)?
     };
@@ -3011,6 +4092,10 @@ const RECOVERY_PUBLICATION_MAX_BYTES: u64 = 8192;
 enum RecoveryPublicationStampVersion {
     V1,
     V2,
+    /// Leaves `._` AppleDouble entries out of the segments stamp. Receipts
+    /// written as V1/V2 keep hashing them, so publications those builds
+    /// interrupted still reconcile.
+    V3,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3109,8 +4194,11 @@ fn recovery_publication_segments_stamp(
             Entry {
                 directory: metadata.is_dir(),
                 // V1 persists allocation sizes; some filesystems change directory sizes on rename.
-                size: if metadata.is_dir() && matches!(version, RecoveryPublicationStampVersion::V2)
-                {
+                size: if metadata.is_dir()
+                    && matches!(
+                        version,
+                        RecoveryPublicationStampVersion::V2 | RecoveryPublicationStampVersion::V3
+                    ) {
                     0
                 } else {
                     metadata.len()
@@ -3129,7 +4217,13 @@ fn recovery_publication_segments_stamp(
         );
         if metadata.is_dir() {
             for entry in std::fs::read_dir(path)? {
-                visit(root, &entry?.path(), entries, version)?;
+                let entry = entry?;
+                if matches!(version, RecoveryPublicationStampVersion::V3)
+                    && is_apple_double(&entry.file_name())
+                {
+                    continue;
+                }
+                visit(root, &entry.path(), entries, version)?;
             }
         }
         Ok(())
@@ -3154,7 +4248,7 @@ fn recovery_publication_segments_stamp(
 }
 
 fn recovery_publication_state(project: &Path) -> Result<RecoveryPublicationState, RecoveryError> {
-    recovery_publication_state_for_version(project, RecoveryPublicationStampVersion::V2)
+    recovery_publication_state_for_version(project, RecoveryPublicationStampVersion::V3)
 }
 
 fn recovery_publication_state_for_version(
@@ -3262,7 +4356,7 @@ fn begin_recovery_publication(project: &Path, workspace: &Path) -> Result<Vec<u8
         ));
     }
     let receipt = RecoveryPublication {
-        version: 2,
+        version: 3,
         project: project.canonicalize()?,
         workspace: name.into(),
         original: recovery_publication_state(project)?,
@@ -3308,6 +4402,7 @@ fn reconcile_recovery_publication(project: &Path) -> Result<(), RecoveryError> {
     let bytes = match read_recovery_publication(&project.join(RECOVERY_PUBLICATION)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            restore_unpublished_originals(project)?;
             if !project.join("content/segments").try_exists()?
                 && RecordingMeta::load_for_project(project)
                     .ok()
@@ -3331,6 +4426,7 @@ fn reconcile_recovery_publication(project: &Path) -> Result<(), RecoveryError> {
     let version = match receipt.version {
         1 => RecoveryPublicationStampVersion::V1,
         2 => RecoveryPublicationStampVersion::V2,
+        3 => RecoveryPublicationStampVersion::V3,
         _ => {
             return Err(RecoveryError::Validation(
                 "Invalid publication identity; evidence retained".into(),
@@ -3419,18 +4515,266 @@ fn reconcile_recovery_publication(project: &Path) -> Result<(), RecoveryError> {
             }
             Err(error) => return Err(error.into()),
         }
-        std::fs::rename(workspace.join("original-segments"), destination)?;
+        rename_recovery_path(&workspace.join("original-segments"), &destination)?;
         if recovery_publication_state_for_version(project, version)? != receipt.original {
             return Err(RecoveryError::Validation(
                 "Restored publication state changed; evidence retained".into(),
             ));
         }
-    } else if !before_move && !installed_segments && !committed {
+    } else if installed_segments && !committed {
+        // The metadata replace is the commit point, so recovered segments
+        // installed under the original metadata are an uncommitted
+        // publication: the editor would look for the original fragment
+        // directories and find the rebuilt files instead. Roll it back to the
+        // original layout. Each step leaves a state this reconciliation
+        // accepts, so a crash part way through resumes here.
+        // The staged config is gone once publication installed it. Its bytes
+        // can equal the original's, so whether it was installed is read from
+        // the files, not from the digests.
+        let config = project.join("project-config.json");
+        if !workspace.join("staged/project-config.json").try_exists()? {
+            let backup_config = workspace.join("original-project-config.json");
+            if receipt.original.config.is_some() {
+                if backup_config.try_exists()? {
+                    rename_recovery_path(&backup_config, &config)?;
+                }
+            } else if config.try_exists()? {
+                std::fs::remove_file(&config)?;
+            }
+        }
+        let staged_segments = workspace.join("staged/content/segments");
+        match staged_segments.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(RecoveryError::Validation(
+                    "Conflicting recovery publication state; all files retained".into(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        rename_recovery_path(&project.join("content/segments"), &staged_segments)?;
+        return reconcile_recovery_publication(project);
+    } else if !before_move && !committed {
         return Err(RecoveryError::Validation(
             "Conflicting recovery publication state; all files retained".into(),
         ));
     }
     finish_recovery_publication(project, &workspace, &bytes)
+}
+
+/// Older builds accepted a publication that installed the recovered segments
+/// but never replaced the metadata, then finished its journal. The project's
+/// metadata still describes the original fragments, which sit in a
+/// `.recovery-*/original-segments` backup, so the editor cannot open it. When
+/// exactly one backup belongs to the current metadata (byte for byte, or
+/// differing only in a status a later scan marked) and the project lacks any of
+/// its files, the original layout is put back. Nothing is deleted: whatever
+/// the project held moves into that workspace as `displaced-segments`. Every
+/// step leaves a state this function still recognises, so a crash part way
+/// through resumes on the next lock.
+fn restore_unpublished_originals(project: &Path) -> Result<bool, RecoveryError> {
+    let Ok(current_meta) = std::fs::read(project.join("recording-meta.json")) else {
+        return Ok(false);
+    };
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(project)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name
+            .strip_prefix(".recovery-")
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            continue;
+        }
+        let workspace = entry.path();
+        let backup = workspace.join("original-segments");
+        let is_plain_dir = |path: &Path| {
+            path.symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir() && reject_recovery_link(&metadata).is_ok())
+        };
+        if !is_plain_dir(&workspace) || !is_plain_dir(&backup) {
+            continue;
+        }
+        let Ok(original_meta) = std::fs::read(workspace.join("original-recording-meta.json"))
+        else {
+            continue;
+        };
+        let Some(media) = unpublished_backup_media(&current_meta, &original_meta, &backup) else {
+            continue;
+        };
+        candidates.push((media, workspace, original_meta));
+    }
+    candidates.sort_by_key(|(media, _, _)| std::cmp::Reverse(*media));
+    let (workspace, original_meta) = match candidates.as_slice() {
+        [] => return Ok(false),
+        [(_, workspace, meta)] => (workspace.clone(), meta.clone()),
+        [(best, workspace, meta), (next, _, _), ..] if best > next => {
+            (workspace.clone(), meta.clone())
+        }
+        _ => {
+            return Err(RecoveryError::Validation(
+                "Several recovery backups match this recording; all files retained".into(),
+            ));
+        }
+    };
+    // Every rename below goes through these directories, so a link or
+    // junction could carry the restore outside the recording.
+    for path in [project.join("content"), project.join("content/segments")] {
+        match path.symlink_metadata() {
+            Ok(metadata) => {
+                reject_recovery_link(&metadata)?;
+                if !metadata.is_dir() {
+                    return Err(RecoveryError::Validation(
+                        "Recording content is not a directory; all files retained".into(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let backup = workspace.join("original-segments");
+    let segments = project.join("content/segments");
+    if backup_files_present(&backup, &segments)? {
+        return Ok(false);
+    }
+    warn!(project = %project.display(), workspace = %workspace.display(), "Restoring original media an interrupted recovery left in its backup");
+    if current_meta != original_meta {
+        let temporary = project.join(format!(".recording-meta-{}.json", uuid::Uuid::new_v4()));
+        {
+            use std::io::Write;
+            // Windows only flushes a file through a handle that can write it.
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)?;
+            file.write_all(&original_meta)?;
+            file.sync_all()?;
+        }
+        if let Err(error) = rename_recovery_path(&temporary, &project.join("recording-meta.json")) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+    }
+    let backup_config = workspace.join("original-project-config.json");
+    if !workspace.join("staged/project-config.json").try_exists()? && backup_config.is_file() {
+        rename_recovery_path(&backup_config, &project.join("project-config.json"))?;
+    }
+    if segments.symlink_metadata().is_ok() {
+        let displaced = (0..)
+            .map(|index| match index {
+                0 => workspace.join("displaced-segments"),
+                index => workspace.join(format!("displaced-segments-{index}")),
+            })
+            .find(|path| path.symlink_metadata().is_err())
+            .ok_or_else(|| RecoveryError::Validation("No free displaced segments name".into()))?;
+        rename_recovery_path(&segments, &displaced)?;
+    }
+    std::fs::create_dir_all(project.join("content"))?;
+    rename_recovery_path(&backup, &segments)?;
+    Ok(true)
+}
+
+/// How many media files `backup` holds for the display tracks the original
+/// metadata names, when that metadata is the one the project still carries.
+fn unpublished_backup_media(current: &[u8], original: &[u8], backup: &Path) -> Option<usize> {
+    let mut current: serde_json::Value = serde_json::from_slice(current).ok()?;
+    let mut original: serde_json::Value = serde_json::from_slice(original).ok()?;
+    let display_paths = original
+        .get("segments")
+        .and_then(serde_json::Value::as_array)
+        .map(|segments| {
+            segments
+                .iter()
+                .map(|segment| segment.pointer("/display/path"))
+                .collect::<Vec<_>>()
+        })
+        .or_else(|| Some(vec![original.pointer("/display/path")]))?
+        .into_iter()
+        .map(|path| path.and_then(serde_json::Value::as_str).map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    if current != original {
+        // A scan that found no media marks the project failed; that status is
+        // the only change it makes.
+        let failed = current
+            .pointer("/status/status")
+            .is_some_and(|status| status == "Failed");
+        let (Some(current), Some(original)) = (current.as_object_mut(), original.as_object_mut())
+        else {
+            return None;
+        };
+        current.remove("status");
+        original.remove("status");
+        if !failed || current != original {
+            return None;
+        }
+    }
+    let mut media = 0;
+    for path in display_paths {
+        let relative = Path::new(&path.replace('\\', "/"))
+            .strip_prefix("content/segments")
+            .ok()?
+            .to_path_buf();
+        if relative
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        let track = backup.join(relative);
+        let metadata = track.symlink_metadata().ok()?;
+        let count = if metadata.is_file() {
+            usize::from(metadata.len() > 0)
+        } else if metadata.is_dir() {
+            std::fs::read_dir(&track)
+                .ok()?
+                .flatten()
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.ends_with(".m4s")
+                        || name.ends_with(".m4s.tmp")
+                        || name.starts_with("respawn-")
+                })
+                .count()
+        } else {
+            0
+        };
+        if count == 0 {
+            return None;
+        }
+        media += count;
+    }
+    Some(media)
+}
+
+/// Whether every file in `backup` is also in `segments` at the same relative
+/// path and size, so restoring the backup would add nothing.
+fn backup_files_present(backup: &Path, segments: &Path) -> Result<bool, RecoveryError> {
+    if segments.symlink_metadata().is_err() {
+        return Ok(false);
+    }
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        for entry in std::fs::read_dir(backup.join(&relative))? {
+            let entry = entry?;
+            let relative = relative.join(entry.file_name());
+            let metadata = entry.metadata()?;
+            if metadata.is_dir() {
+                pending.push(relative);
+            } else if !segments
+                .join(&relative)
+                .symlink_metadata()
+                .is_ok_and(|present| present.is_file() && present.len() == metadata.len())
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn publish_recovery(project: &Path, workspace: &Path) -> Result<(), RecoveryError> {
@@ -3463,7 +4807,33 @@ fn rename_recovery_path_with_source(
     }
 }
 
+/// Antivirus, the search indexer and cloud sync briefly hold files that
+/// recovery just wrote, and Windows refuses to rename a file, or a directory
+/// holding one, while another handle is open. Publication and its rollback
+/// retry those refusals for a few seconds so a scan does not strand a project
+/// between its original and recovered layouts.
 fn rename_recovery_path(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const ERROR_LOCK_VIOLATION: i32 = 33;
+        let started = std::time::Instant::now();
+        loop {
+            match std::fs::rename(source, destination) {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                    ) && started.elapsed() < Duration::from_secs(5) =>
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                result => return result,
+            }
+        }
+    }
+    #[cfg(not(windows))]
     std::fs::rename(source, destination)
 }
 
@@ -3571,20 +4941,90 @@ fn validate_recovered_track(path: &Path, kind: ffmpeg::media::Type) -> Result<()
     validate_recovery_track(path, kind, VideoValidation::Full)
 }
 
+const MAX_AUDIO_VALIDATION_WORKERS: usize = 4;
+
+const AUDIO_FINALIZE_STACK_SIZE: usize = 16 * 1024 * 1024;
+
+fn validate_recovered_audio_in_order(paths: &[&PathBuf]) -> Result<(), RecoveryError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |count| count.get())
+        .min(MAX_AUDIO_VALIDATION_WORKERS)
+        .min(paths.len());
+    if workers <= 1 {
+        for path in paths {
+            validate_recovered_track(path, ffmpeg::media::Type::Audio)?;
+        }
+        return Ok(());
+    }
+    let next = AtomicUsize::new(0);
+    let drain = || {
+        let mut results = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(path) = paths.get(index) else {
+                break;
+            };
+            results.push((
+                index,
+                validate_recovered_track(path, ffmpeg::media::Type::Audio),
+            ));
+        }
+        results
+    };
+    let mut results = std::thread::scope(|scope| {
+        let helpers = (1..workers)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .name("studio-audio-validate".into())
+                    .stack_size(AUDIO_FINALIZE_STACK_SIZE)
+                    .spawn_scoped(scope, drain)
+                    .ok()
+            })
+            .collect::<Vec<_>>();
+        let mut results = drain();
+        for helper in helpers {
+            match helper.join() {
+                Ok(helper_results) => results.extend(helper_results),
+                Err(_) => {
+                    return Err(RecoveryError::Validation(
+                        "Studio audio validation panicked".into(),
+                    ));
+                }
+            }
+        }
+        Ok(results)
+    })?;
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().try_for_each(|(_, result)| result)
+}
+
+fn full_validation_decode_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |count| count.get().min(8))
+}
+
 fn validate_recovery_track(
     path: &Path,
     kind: ffmpeg::media::Type,
     video_validation: VideoValidation,
 ) -> Result<(), RecoveryError> {
     let validate = || -> Result<(), String> {
-        let mut input = ffmpeg::format::input(path).map_err(|error| error.to_string())?;
+        let mut input = cap_enc_ffmpeg::remux::open_input_without_rate_analysis(path)
+            .map_err(|error| error.to_string())?;
         let stream = input
             .streams()
             .best(kind)
             .ok_or_else(|| format!("Missing {kind:?} stream"))?;
         let index = stream.index();
-        let context = ffmpeg::codec::Context::from_parameters(stream.parameters())
+        let mut context = ffmpeg::codec::Context::from_parameters(stream.parameters())
             .map_err(|error| error.to_string())?;
+        if kind == ffmpeg::media::Type::Video && video_validation == VideoValidation::Full {
+            context.set_threading(ffmpeg::threading::Config {
+                kind: ffmpeg::threading::Type::Frame,
+                count: full_validation_decode_threads(),
+            });
+        }
         let codec =
             ffmpeg::decoder::find(context.id()).ok_or_else(|| "Decoder unavailable".to_string())?;
         let mut decoder = context.decoder();
@@ -3885,6 +5325,14 @@ mod clean_studio_snapshot_tests {
     const OUTPUT: &str = "content/segments/segment-0/display.mp4";
 
     fn playable_studio_project(status: StudioRecordingStatus) -> tempfile::TempDir {
+        studio_project_with_frames(status, 30, (0..60).map(|index| index * 1_000_000 / 30))
+    }
+
+    fn studio_project_with_frames(
+        status: StudioRecordingStatus,
+        frame_rate: u32,
+        frame_times_us: impl IntoIterator<Item = u64>,
+    ) -> tempfile::TempDir {
         ffmpeg::init().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let project = directory.path();
@@ -3895,7 +5343,7 @@ mod clean_studio_snapshot_tests {
                 width: 320,
                 height: 240,
                 time_base: ffmpeg::Rational(1, 1_000_000),
-                frame_rate: ffmpeg::Rational(30, 1),
+                frame_rate: ffmpeg::Rational(frame_rate as i32, 1),
             },
             SegmentedVideoEncoderConfig {
                 segment_duration: Duration::from_secs(1),
@@ -3903,12 +5351,12 @@ mod clean_studio_snapshot_tests {
             },
         )
         .unwrap();
-        for index in 0..60 {
+        for (index, time_us) in frame_times_us.into_iter().enumerate() {
             let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, 320, 240);
             frame.data_mut(0).fill(32 + index as u8);
             frame.data_mut(1).fill(128);
             encoder
-                .queue_frame(frame, Duration::from_micros(index * 1_000_000 / 30))
+                .queue_frame(frame, Duration::from_micros(time_us))
                 .unwrap();
         }
         encoder.finish().unwrap();
@@ -3925,7 +5373,7 @@ mod clean_studio_snapshot_tests {
                     segments: vec![MultipleSegment {
                         display: VideoMeta {
                             path: OUTPUT.into(),
-                            fps: 30,
+                            fps: frame_rate,
                             start_time: None,
                             device_id: None,
                         },
@@ -3935,9 +5383,12 @@ mod clean_studio_snapshot_tests {
                         cursor: None,
                         keyboard: None,
                         display_notch: None,
+                        cursor_shape_version: None,
                     }],
                     cursors: Cursors::default(),
                     status: Some(status),
+                    cursor_shape_version: 0,
+                    audio_only: false,
                 },
             })),
         }
@@ -3983,6 +5434,553 @@ mod clean_studio_snapshot_tests {
         path
     }
 
+    fn respawn_only_studio_project() -> tempfile::TempDir {
+        let directory = playable_studio_project(StudioRecordingStatus::InProgress);
+        let project = directory.path();
+        let display = project.join(DISPLAY);
+        RecoveryManager::finalize_to_progressive_mp4(
+            &display,
+            &project.join("content/segments/segment-0/camera.mp4"),
+        )
+        .unwrap();
+        let init = fs::read(display.join("init.mp4")).unwrap();
+        let fragment = fs::read(project.join(FRAGMENT)).unwrap();
+        let successful = project.join("successful-muxer");
+        fs::rename(&display, &successful).unwrap();
+        fs::create_dir(&display).unwrap();
+        fs::write(display.join("init.mp4"), init).unwrap();
+        fs::write(display.join("segment_001.m4s.tmp"), &fragment[..24]).unwrap();
+        fs::write(
+            display.join("manifest.json"),
+            br#"{"version":5,"type":"m4s_segments","init_segment":"init.mp4","segments":[{"path":"segment_001.m4s","is_complete":false}]}"#,
+        )
+        .unwrap();
+        fs::rename(successful, display.join("respawn-1")).unwrap();
+        add_fragmented_audio(project, "audio-input", 94);
+        directory
+    }
+
+    #[test]
+    fn respawn_only_studio_recovery_preserves_video_camera_and_audio() {
+        let directory = respawn_only_studio_project();
+        let project = directory.path();
+        let camera = project.join("content/segments/segment-0/camera.mp4");
+        let packets = |path: &Path| {
+            ffmpeg::format::input(path)
+                .unwrap()
+                .packets()
+                .map(|(_, packet)| packet.data().unwrap().to_vec())
+                .collect::<Vec<_>>()
+        };
+        let expected = packets(&camera);
+        assert_eq!(expected.len(), 60);
+        let audio = project.join("content/segments/segment-0/audio-input.m4a");
+        let expected_audio = packets(&audio);
+        assert!(!expected_audio.is_empty());
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project)
+            .expect("Completed respawn footage must be offered for recovery");
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+        let recovered = RecoveryManager::recover(&recording).unwrap();
+        assert_eq!(packets(&project.join(OUTPUT)), expected);
+        assert_eq!(packets(&camera), expected);
+        assert_eq!(packets(&audio), expected_audio);
+        assert!(valid_recovered_audio(&audio));
+        assert!(matches!(
+            recovered.meta.status(),
+            StudioRecordingStatus::Complete
+        ));
+        let StudioRecordingMeta::MultipleSegments { inner } = recovered.meta else {
+            panic!("Expected segmented Studio metadata");
+        };
+        assert!(inner.segments[0].camera.is_some());
+        assert!(inner.segments[0].mic.is_some());
+        ProjectConfiguration::load(project)
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn respawn_only_video_finalization_keeps_every_complete_packet() {
+        let directory = respawn_only_studio_project();
+        let project = directory.path();
+        copy_recovery_input(
+            &project.join(format!("{DISPLAY}/respawn-1")),
+            &project.join(format!("{DISPLAY}/respawn-2")),
+        )
+        .unwrap();
+        RecoveryManager::finalize_to_progressive_mp4(&project.join(DISPLAY), &project.join(OUTPUT))
+            .expect("Completed respawn fragments must not require an initial complete fragment");
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+        let packets = ffmpeg::format::input(&project.join(OUTPUT))
+            .unwrap()
+            .packets()
+            .count();
+        assert_eq!(packets, 120);
+    }
+
+    #[test]
+    fn respawn_only_studio_recovery_salvages_complete_prefix_from_pending_tail() {
+        let directory = respawn_only_studio_project();
+        let project = directory.path();
+        let fragment = project.join(format!("{DISPLAY}/respawn-1/segment_001.m4s"));
+        let mut bytes = fs::read(&fragment).unwrap();
+        bytes.extend_from_slice(b"\0\0\0\x20moof\0\0");
+        fs::write(fragment.with_extension("m4s.tmp"), bytes).unwrap();
+        fs::remove_file(fragment).unwrap();
+        let manifest = project.join(format!("{DISPLAY}/respawn-1/manifest.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        value["segments"][0]["is_complete"] = false.into();
+        fs::write(manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+        RecoveryManager::recover(&recording).unwrap();
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(
+            ffmpeg::format::input(&project.join(OUTPUT))
+                .unwrap()
+                .packets()
+                .count(),
+            60
+        );
+    }
+
+    #[test]
+    fn corrupt_respawn_recovery_preserves_original_tracks() {
+        let directory = respawn_only_studio_project();
+        let project = directory.path();
+        fs::write(
+            project.join(format!("{DISPLAY}/respawn-1/init.mp4")),
+            b"corrupt init",
+        )
+        .unwrap();
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project)
+            .expect("Respawn fragments must be inspected before full validation");
+        assert!(RecoveryManager::recover(&recording).is_err());
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+        assert!(!project.join(OUTPUT).exists());
+    }
+
+    const TORN_FIXTURE_FRAMES: u64 = 200;
+
+    fn torn_fixture() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let directory = studio_project_with_frames(
+            StudioRecordingStatus::InProgress,
+            30,
+            (0..TORN_FIXTURE_FRAMES).map(|index| index * 1_000_000 / 30),
+        );
+        let display = directory.path().join(DISPLAY);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(display.join("manifest.json")).unwrap()).unwrap();
+        let fragments: Vec<PathBuf> = manifest["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["is_complete"] == true)
+            .map(|entry| display.join(entry["path"].as_str().unwrap()))
+            .collect();
+        assert!(fragments.len() >= 2, "fixture needs at least two fragments");
+        (directory, fragments)
+    }
+
+    fn tear_fragment(path: &Path) {
+        let length = fs::metadata(path).unwrap().len() as usize;
+        fs::write(path, vec![0; length]).unwrap();
+        assert!(!RecoveryManager::is_m4s_complete(path));
+    }
+
+    fn assert_rejects_torn(project: &Path, torn: &Path) {
+        let error = validate_recovery_manifests(&project.join("content"), true)
+            .expect_err("a torn fragment with media after it must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains(&torn.file_name().unwrap().to_string_lossy().to_string()),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn power_loss_torn_declared_complete_tail_recovers_the_durable_prefix() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        tear_fragment(fragments.last().unwrap());
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        RecoveryManager::recover(&recording)
+            .expect("A torn trailing fragment must not block recovering the frames before it");
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+        let packets = ffmpeg::format::input(&project.join(OUTPUT))
+            .unwrap()
+            .packets()
+            .count() as u64;
+        assert!(
+            (1..TORN_FIXTURE_FRAMES).contains(&packets),
+            "expected only the durable fragments, got {packets} packets"
+        );
+    }
+
+    #[test]
+    fn torn_declared_complete_fragment_before_a_valid_one_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        tear_fragment(&fragments[0]);
+        assert_rejects_torn(project, &fragments[0]);
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert!(RecoveryManager::recover(&recording).is_err());
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+    }
+
+    #[test]
+    fn torn_fragment_before_valid_media_the_manifest_lags_on_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        let torn = &fragments[fragments.len() - 2];
+        tear_fragment(torn);
+        let manifest = project.join(format!("{DISPLAY}/manifest.json"));
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let last = fragments
+            .last()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        for entry in value["segments"].as_array_mut().unwrap() {
+            if entry["path"] == last.as_ref() {
+                entry["is_complete"] = false.into();
+            }
+        }
+        fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_rejects_torn(project, torn);
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert!(RecoveryManager::recover(&recording).is_err());
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+    }
+
+    #[test]
+    fn torn_tail_followed_by_salvageable_pending_fragment_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        let torn = fragments.last().unwrap();
+        let salvageable = fs::read(&fragments[0]).unwrap();
+        tear_fragment(torn);
+        fs::write(
+            project.join(format!("{DISPLAY}/segment_999.m4s.tmp")),
+            salvageable,
+        )
+        .unwrap();
+        assert_rejects_torn(project, torn);
+    }
+
+    #[test]
+    fn torn_tail_before_a_later_recording_segment_with_media_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        let torn = fragments.last().unwrap();
+        tear_fragment(torn);
+        let later = project.join("content/segments/segment-1/display");
+        fs::create_dir_all(&later).unwrap();
+        fs::copy(
+            project.join(format!("{DISPLAY}/init.mp4")),
+            later.join("init.mp4"),
+        )
+        .unwrap();
+        fs::copy(&fragments[0], later.join("segment_001.m4s")).unwrap();
+        assert_rejects_torn(project, torn);
+        fs::rename(
+            later.join("segment_001.m4s"),
+            later.join("segment_001.m4s.tmp"),
+        )
+        .unwrap();
+        assert_rejects_torn(project, torn);
+    }
+
+    #[test]
+    fn torn_tail_before_an_empty_later_recording_segment_recovers() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        tear_fragment(fragments.last().unwrap());
+        let later = project.join("content/segments/segment-1/display");
+        fs::create_dir_all(&later).unwrap();
+        validate_recovery_manifests(&project.join("content"), true)
+            .expect("an empty later track directory holds no media to cut around");
+        fs::write(later.join("init.mp4"), b"init without any fragment").unwrap();
+        validate_recovery_manifests(&project.join("content"), true)
+            .expect("an init segment alone holds no recoverable media");
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        RecoveryManager::recover(&recording)
+            .expect("an interrupted resume must not block recovering the earlier footage");
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+    }
+
+    fn assert_names_fragment(error: &RecoveryError, fragment: &Path) {
+        let named = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        let expected = format!(
+            "{}{}{}",
+            named(fragment.parent().unwrap()),
+            std::path::MAIN_SEPARATOR,
+            named(fragment)
+        );
+        assert!(error.to_string().ends_with(&expected), "{error}");
+    }
+
+    fn recovered_packets(project: &Path) -> u64 {
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+        ffmpeg::format::input(&project.join(OUTPUT))
+            .unwrap()
+            .packets()
+            .count() as u64
+    }
+
+    fn complete_fragments(directory: &Path) -> Vec<PathBuf> {
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("manifest.json")).unwrap()).unwrap();
+        manifest["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry["is_complete"] == true)
+            .map(|entry| directory.join(entry["path"].as_str().unwrap()))
+            .collect()
+    }
+
+    fn respawned_torn_fixture() -> (tempfile::TempDir, PathBuf) {
+        let (directory, _) = torn_fixture();
+        let project = directory.path();
+        let display = project.join(DISPLAY);
+        let successful = project.join("successful-muxer");
+        fs::rename(&display, &successful).unwrap();
+        fs::create_dir(&display).unwrap();
+        fs::copy(successful.join("init.mp4"), display.join("init.mp4")).unwrap();
+        fs::write(
+            display.join("manifest.json"),
+            br#"{"version":5,"type":"m4s_segments","init_segment":"init.mp4","segments":[{"path":"segment_001.m4s","is_complete":false}]}"#,
+        )
+        .unwrap();
+        let respawn = display.join("respawn-1");
+        fs::rename(successful, &respawn).unwrap();
+        (directory, respawn)
+    }
+
+    #[test]
+    fn torn_tail_in_the_last_respawned_muxer_recovers_the_durable_prefix() {
+        let (directory, respawn) = respawned_torn_fixture();
+        let project = directory.path();
+        tear_fragment(complete_fragments(&respawn).last().unwrap());
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        RecoveryManager::recover(&recording)
+            .expect("a torn tail in the newest respawned muxer must not block recovery");
+        assert!((1..TORN_FIXTURE_FRAMES).contains(&recovered_packets(project)));
+    }
+
+    #[test]
+    fn torn_tail_in_a_respawned_muxer_before_a_later_one_still_fails() {
+        let (directory, respawn) = respawned_torn_fixture();
+        let project = directory.path();
+        copy_recovery_input(&respawn, &respawn.with_file_name("respawn-2")).unwrap();
+        let torn = complete_fragments(&respawn).last().unwrap().clone();
+        tear_fragment(&torn);
+        let error = validate_recovery_manifests(&project.join("content"), true)
+            .expect_err("a torn fragment before a later respawned muxer must be rejected");
+        assert_names_fragment(&error, &torn);
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert!(RecoveryManager::recover(&recording).is_err());
+    }
+
+    #[test]
+    fn torn_tail_in_the_last_respawned_muxer_before_a_later_recording_segment_still_fails() {
+        let (directory, respawn) = respawned_torn_fixture();
+        let project = directory.path();
+        let fragments = complete_fragments(&respawn);
+        let torn = fragments.last().unwrap();
+        tear_fragment(torn);
+        let later = project.join("content/segments/segment-1/display");
+        fs::create_dir_all(&later).unwrap();
+        fs::copy(respawn.join("init.mp4"), later.join("init.mp4")).unwrap();
+        fs::copy(&fragments[0], later.join("segment_001.m4s")).unwrap();
+        assert_rejects_torn(project, torn);
+    }
+
+    #[test]
+    fn torn_tail_of_a_track_with_respawned_muxers_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        let torn = fragments.last().unwrap();
+        tear_fragment(torn);
+        fs::create_dir(project.join(DISPLAY).join("respawn-1")).unwrap();
+        assert_rejects_torn(project, torn);
+    }
+
+    #[test]
+    fn short_respawned_fragment_that_still_parses_is_not_skipped() {
+        let (directory, respawn) = respawned_torn_fixture();
+        let project = directory.path();
+        let manifest = respawn.join("manifest.json");
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+        let last = value["segments"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .rfind(|entry| entry["is_complete"] == true)
+            .unwrap();
+        let size = last["file_size"].as_u64().unwrap();
+        last["file_size"] = (size + 1).into();
+        fs::write(&manifest, serde_json::to_vec(&value).unwrap()).unwrap();
+        let torn = complete_fragments(&respawn).last().unwrap().clone();
+        assert!(RecoveryManager::is_m4s_complete(&torn));
+        assert_rejects_torn(project, &torn);
+    }
+
+    #[test]
+    fn missing_declared_complete_tail_recovers_the_durable_prefix() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        fs::remove_file(fragments.last().unwrap()).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        RecoveryManager::recover(&recording)
+            .expect("a lost trailing fragment must not block recovering the frames before it");
+        assert!((1..TORN_FIXTURE_FRAMES).contains(&recovered_packets(project)));
+    }
+
+    #[test]
+    fn missing_declared_complete_fragment_before_a_valid_one_still_fails() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        fs::remove_file(&fragments[0]).unwrap();
+        assert!(validate_recovery_manifests(&project.join("content"), true).is_err());
+        let before = recovery_snapshot(project).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert!(RecoveryManager::recover(&recording).is_err());
+        assert_eq!(recovery_snapshot(project).unwrap(), before);
+    }
+
+    fn pending_after_torn_tail(marker: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        let torn = fragments.last().unwrap().clone();
+        let readable = fs::read(&fragments[0]).unwrap();
+        tear_fragment(&torn);
+        let pending = project.join(format!("{DISPLAY}/segment_999.m4s.tmp"));
+        fs::write(&pending, readable).unwrap();
+        if let Some(reason) = marker {
+            fs::write(pending.with_extension("tmp.corrupt"), reason).unwrap();
+        }
+        (directory, torn)
+    }
+
+    #[test]
+    fn torn_tail_before_a_pending_fragment_the_rescue_skips_is_trimmed() {
+        let (directory, _) = pending_after_torn_tail(Some("Input/output error"));
+        validate_recovery_manifests(&directory.path().join("content"), true)
+            .expect("a pending fragment the rescue never converts holds no media to cut around");
+    }
+
+    #[test]
+    fn torn_tail_before_a_pending_fragment_beside_its_final_name_recovers() {
+        let (directory, _) = pending_after_torn_tail(None);
+        let project = directory.path();
+        fs::write(
+            project.join(format!("{DISPLAY}/segment_999.m4s")),
+            vec![0; 512],
+        )
+        .unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        RecoveryManager::recover(&recording)
+            .expect("a pending fragment the rescue skips must not block recovery");
+        assert!((1..TORN_FIXTURE_FRAMES).contains(&recovered_packets(project)));
+    }
+
+    #[test]
+    fn torn_tail_before_a_truncated_pending_fragment_with_a_prefix_still_fails() {
+        let (directory, torn) = pending_after_torn_tail(Some("truncated_fragment"));
+        assert_rejects_torn(directory.path(), &torn);
+    }
+
+    fn validate_instant_manifests(content: &Path) -> Result<(), RecoveryError> {
+        validate_recovery_manifests(content, false)
+    }
+
+    #[test]
+    fn instant_torn_tail_before_pending_fragments_its_rescue_skips_is_trimmed() {
+        let (directory, _) = pending_after_torn_tail(Some("truncated_fragment"));
+        validate_instant_manifests(&directory.path().join("content"))
+            .expect("the Instant rescue never converts a marked pending fragment");
+
+        let (directory, _) = pending_after_torn_tail(None);
+        let pending = directory
+            .path()
+            .join(format!("{DISPLAY}/segment_999.m4s.tmp"));
+        let mut bytes = fs::read(&pending).unwrap();
+        bytes.extend_from_slice(b"\0\0\0\x20moof\0\0");
+        fs::write(&pending, bytes).unwrap();
+        validate_instant_manifests(&directory.path().join("content"))
+            .expect("the Instant rescue never converts a pending fragment with a torn end");
+    }
+
+    #[test]
+    fn instant_torn_tail_before_a_pending_fragment_its_rescue_converts_still_fails() {
+        let (directory, torn) = pending_after_torn_tail(None);
+        let error = validate_instant_manifests(&directory.path().join("content"))
+            .expect_err("a pending fragment the Instant rescue converts follows the torn tail");
+        assert_names_fragment(&error, &torn);
+    }
+
+    #[test]
+    fn torn_display_tail_keeps_longer_tracks_on_the_display_timeline() {
+        let (directory, fragments) = torn_fixture();
+        let project = directory.path();
+        add_fragmented_audio(project, "audio-input", 320);
+        tear_fragment(fragments.last().unwrap());
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        let recovered = RecoveryManager::recover(&recording).unwrap();
+        let StudioRecordingMeta::MultipleSegments { inner } = recovered.meta else {
+            panic!("Expected segmented Studio metadata");
+        };
+        let mic = inner.segments[0].mic.as_ref().expect("mic track kept");
+        let mic_duration = get_media_duration(&project.join(mic.path.as_str()))
+            .unwrap()
+            .as_secs_f64();
+        let display_duration = get_media_duration(&project.join(OUTPUT))
+            .unwrap()
+            .as_secs_f64();
+        assert!(display_duration + 0.3 < mic_duration);
+        let config = ProjectConfiguration::load(project).unwrap();
+        config.validate().unwrap();
+        let timeline = config.timeline.unwrap();
+        assert_eq!(timeline.segments.len(), 1);
+        assert_eq!(timeline.segments[0].start, 0.0);
+        assert!((timeline.segments[0].end - display_duration).abs() < 0.001);
+    }
+
+    #[test]
+    fn empty_orphan_segment_directory_recovers_every_real_frame() {
+        let directory = playable_studio_project(StudioRecordingStatus::InProgress);
+        let project = directory.path();
+        fs::create_dir_all(project.join("content/segments/segment-1")).unwrap();
+        let recording = RecoveryManager::inspect_recording(project).unwrap();
+        assert_eq!(recording.recoverable_segments.len(), 1);
+        let recovered = RecoveryManager::recover(&recording).unwrap();
+        validate_recovered_track(&project.join(OUTPUT), ffmpeg::media::Type::Video).unwrap();
+        assert_eq!(
+            ffmpeg::format::input(&project.join(OUTPUT))
+                .unwrap()
+                .packets()
+                .count(),
+            60
+        );
+        let StudioRecordingMeta::MultipleSegments { inner } = recovered.meta else {
+            panic!("Expected segmented Studio metadata");
+        };
+        assert_eq!(inner.segments.len(), 1);
+    }
+
     fn completed_preparing_fixture(project: &Path) -> CompletedRecording {
         use crate::studio_recording::CleanStoppedStudio;
 
@@ -4012,6 +6010,7 @@ mod clean_studio_snapshot_tests {
             meta: metadata.studio_meta().unwrap().clone(),
             cursor_data: Default::default(),
             clean_stopped: CleanStoppedStudio::for_test(metadata, configuration),
+            screen_frames: None,
         }
     }
 
@@ -4054,6 +6053,7 @@ mod clean_studio_snapshot_tests {
                     metadata,
                     configuration,
                 ),
+                screen_frames: None,
             };
             PreparingStudioJob::claim(&alternate_completed, 73).unwrap()
         } else {
@@ -4173,7 +6173,6 @@ mod clean_studio_snapshot_tests {
         assert_preparing_entry_point_matches_ordinary(PreparingEntryCase::Supported);
     }
 
-    #[cfg(unix)]
     #[test]
     fn preparing_retirement_preserves_every_encoded_video_packet() {
         fn packets(path: &Path) -> Vec<Vec<u8>> {
@@ -4423,12 +6422,137 @@ mod clean_studio_snapshot_tests {
     }
 
     #[test]
+    fn a_stop_without_a_preparing_editor_retires_the_original_media_backup() {
+        let directory = playable_studio_project(StudioRecordingStatus::NeedsRemux);
+        let project = directory.path();
+
+        assert!(RecoveryManager::remux_if_needed(project).unwrap());
+
+        let workspaces: Vec<_> = fs::read_dir(project)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".recovery-")
+            })
+            .collect();
+        assert_eq!(workspaces.len(), 1);
+        assert!(!workspaces[0].join("original-segments").exists());
+        let meta = RecordingMeta::load_for_project(project).unwrap();
+        let StudioRecordingMeta::MultipleSegments { inner } = meta.studio_meta().unwrap() else {
+            panic!()
+        };
+        let display = meta.path(&inner.segments[0].display.path);
+        assert!(cap_enc_ffmpeg::remux::get_video_fps(&display).is_some());
+    }
+
+    #[test]
+    fn a_stop_whose_preparing_editor_declines_retires_the_original_media_backup() {
+        use super::preparing_observer::PreparingStudioTestTransition;
+        use crate::studio_recording::CleanStoppedStudio;
+
+        let directory = playable_studio_project(StudioRecordingStatus::NeedsRemux);
+        let project = directory.path();
+        let mut completed = completed_preparing_fixture(project);
+        let mut configuration = ProjectConfiguration::load(project).unwrap();
+        configuration.markers = vec![cap_project::TimelineMarker::new(0, 0.5)];
+        configuration.write(project).unwrap();
+        completed.clean_stopped = CleanStoppedStudio::for_test(
+            RecordingMeta::load_for_project(project).unwrap(),
+            configuration,
+        );
+        let (job, observer) = PreparingStudioJob::claim(&completed, 11).unwrap();
+        let transitions = job.test_transitions();
+
+        assert!(RecoveryManager::remux_stopped_with_preparing(&completed, job).unwrap());
+
+        assert_eq!(
+            *transitions.lock().unwrap(),
+            vec![
+                PreparingStudioTestTransition::Unavailable(
+                    "Edited or legacy configuration requires ordinary loading".into(),
+                ),
+                PreparingStudioTestTransition::Ended,
+            ]
+        );
+        assert!(!observer.publication_succeeded());
+        let workspaces: Vec<_> = fs::read_dir(project)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".recovery-")
+            })
+            .collect();
+        assert_eq!(workspaces.len(), 1);
+        assert!(!workspaces[0].join("original-segments").exists());
+        assert!(probe_video_can_decode(&project.join(OUTPUT)).unwrap());
+        assert!(RecoveryLock::acquire(project).is_ok());
+    }
+
+    #[test]
+    fn studio_finalization_keeps_the_recorded_display_fps() {
+        let directory = playable_studio_project(StudioRecordingStatus::NeedsRemux);
+        let project = directory.path();
+        let mut meta = RecordingMeta::load_for_project(project).unwrap();
+        let RecordingMetaInner::Studio(studio) = &mut meta.inner else {
+            panic!()
+        };
+        let StudioRecordingMeta::MultipleSegments { inner } = studio.as_mut() else {
+            panic!()
+        };
+        inner.segments[0].display.fps = 120;
+        meta.save_for_project().unwrap();
+
+        assert!(RecoveryManager::remux_if_needed(project).unwrap());
+        let meta = RecordingMeta::load_for_project(project).unwrap();
+        let StudioRecordingMeta::MultipleSegments { inner } = meta.studio_meta().unwrap() else {
+            panic!()
+        };
+        let display = meta.path(&inner.segments[0].display.path);
+        assert_ne!(cap_enc_ffmpeg::remux::get_video_fps(&display), Some(120));
+        assert_eq!(inner.segments[0].display.fps, 120);
+    }
+
+    #[test]
+    fn studio_finalization_without_a_recorded_fps_uses_the_base_rate_not_the_average() {
+        // A 60 fps capture of a mostly static screen: short bursts on the
+        // 60 fps grid between long holds, averaging well under 60 fps.
+        let times = (0..4u64)
+            .flat_map(|burst| (0..6u64).map(move |k| burst * 500_000 + k * 1_000_000 / 60));
+        let directory = studio_project_with_frames(StudioRecordingStatus::NeedsRemux, 60, times);
+        let project = directory.path();
+        let mut meta = RecordingMeta::load_for_project(project).unwrap();
+        let RecordingMetaInner::Studio(studio) = &mut meta.inner else {
+            panic!()
+        };
+        let StudioRecordingMeta::MultipleSegments { inner } = studio.as_mut() else {
+            panic!()
+        };
+        inner.segments[0].display.fps = 0;
+        meta.save_for_project().unwrap();
+
+        assert!(RecoveryManager::remux_if_needed(project).unwrap());
+        let meta = RecordingMeta::load_for_project(project).unwrap();
+        let StudioRecordingMeta::MultipleSegments { inner } = meta.studio_meta().unwrap() else {
+            panic!()
+        };
+        let display = meta.path(&inner.segments[0].display.path);
+        let average = cap_enc_ffmpeg::remux::get_video_fps(&display).unwrap();
+        assert!(average < 30, "fixture averages {average} fps");
+        assert_eq!(inner.segments[0].display.fps, 60);
+    }
+
+    #[test]
     fn studio_finalization_preserves_encoded_audio_samples_and_offsets() {
         let directory = playable_studio_project(StudioRecordingStatus::NeedsRemux);
         let project = directory.path();
         let microphone = add_fragmented_audio(project, "audio-input", 90);
         let system_audio = add_fragmented_audio(project, "system_audio", 90);
-        let original_bytes = fs::read(&microphone).unwrap();
         let original_audio = cap_audio::AudioData::from_file(&microphone).unwrap();
         let mut meta = RecordingMeta::load_for_project(project).unwrap();
         let RecordingMetaInner::Studio(studio) = &mut meta.inner else {
@@ -4442,12 +6566,14 @@ mod clean_studio_snapshot_tests {
             start_time: Some(-0.125),
             device_id: Some("benchmark microphone".into()),
             gap_summary: None,
+            digital_silence_ms: Some(190_000),
         });
         inner.segments[0].system_audio = Some(AudioMeta {
             path: "content/segments/segment-0/system_audio.m4a".into(),
             start_time: Some(0.25),
             device_id: None,
             gap_summary: None,
+            digital_silence_ms: None,
         });
         meta.save_for_project().unwrap();
 
@@ -4464,6 +6590,7 @@ mod clean_studio_snapshot_tests {
         );
         assert_eq!(mic.start_time, Some(-0.125));
         assert_eq!(mic.device_id.as_deref(), Some("benchmark microphone"));
+        assert_eq!(mic.digital_silence_ms, Some(190_000));
         assert_eq!(
             segment.system_audio.as_ref().unwrap().start_time,
             Some(0.25)
@@ -4483,10 +6610,9 @@ mod clean_studio_snapshot_tests {
                     .starts_with(".recovery-")
             })
             .unwrap();
-        assert_eq!(
-            fs::read(backup.join("original-segments/segment-0/audio-input.m4a")).unwrap(),
-            original_bytes
-        );
+        // A stop without a preparing editor retires the original backup once
+        // the published tracks above are in place.
+        assert!(!backup.join("original-segments").exists());
     }
 
     #[test]
@@ -4511,6 +6637,7 @@ mod clean_studio_snapshot_tests {
             start_time: Some(-0.125),
             device_id: None,
             gap_summary: None,
+            digital_silence_ms: None,
         });
         meta.save_for_project().unwrap();
         let recording = RecoveryManager::analyze_incomplete(project, &meta).unwrap();
@@ -4868,7 +6995,8 @@ mod clean_studio_snapshot_tests {
 mod tests {
     use super::{
         RecoveryManager, RecoveryPurpose, StudioRecordingStatus, VideoValidation, replace_file,
-        start_time_or_display_fallback, valid_recovered_audio, validate_recovery_track,
+        start_time_or_display_fallback, valid_recovered_audio, validate_recovered_audio_in_order,
+        validate_recovery_track,
     };
     use std::fs;
     use tempfile::tempdir;
@@ -4984,6 +7112,60 @@ mod tests {
             fragment.extend_from_slice(&[0; 64]);
         }
         fragment
+    }
+
+    #[test]
+    fn recovery_keeps_a_completed_fragment_listed_pending_after_an_earlier_valid_fragment() {
+        let dir = tempdir().unwrap();
+        let fragment = complete_m4s_fragment();
+        fs::write(dir.path().join("init.mp4"), [0; 128]).unwrap();
+        for name in ["segment_001.m4s", "segment_002.m4s"] {
+            fs::write(dir.path().join(name), &fragment).unwrap();
+        }
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": 5,
+            "type": "m4s_segments",
+            "init_segment": "init.mp4",
+            "segments": [
+                {"path": "segment_001.m4s", "is_complete": true, "file_size": fragment.len()},
+                {"path": "segment_002.m4s", "is_complete": false, "file_size": null}
+            ]
+        }))
+        .unwrap();
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let recovered = RecoveryManager::find_complete_fragments_with_init(dir.path());
+        assert_eq!(
+            recovered.fragments,
+            ["segment_001.m4s", "segment_002.m4s"].map(|name| dir.path().join(name))
+        );
+    }
+
+    #[test]
+    fn recovery_still_rejects_pending_and_mismatched_fragments_that_are_not_complete() {
+        let dir = tempdir().unwrap();
+        let fragment = complete_m4s_fragment();
+        fs::write(dir.path().join("init.mp4"), [0; 128]).unwrap();
+        fs::write(dir.path().join("segment_001.m4s"), &fragment).unwrap();
+        fs::write(dir.path().join("segment_002.m4s"), &fragment).unwrap();
+        fs::write(
+            dir.path().join("segment_003.m4s"),
+            &fragment[..fragment.len() - 1],
+        )
+        .unwrap();
+        let manifest = serde_json::to_vec(&serde_json::json!({
+            "version": 5,
+            "type": "m4s_segments",
+            "init_segment": "init.mp4",
+            "segments": [
+                {"path": "segment_001.m4s", "is_complete": true, "file_size": fragment.len()},
+                {"path": "segment_002.m4s", "is_complete": true, "file_size": fragment.len() + 1},
+                {"path": "segment_003.m4s", "is_complete": false, "file_size": null}
+            ]
+        }))
+        .unwrap();
+        fs::write(dir.path().join("manifest.json"), manifest).unwrap();
+        let recovered = RecoveryManager::find_complete_fragments_with_init(dir.path());
+        assert_eq!(recovered.fragments, [dir.path().join("segment_001.m4s")]);
     }
 
     #[test]
@@ -5165,6 +7347,43 @@ mod tests {
     }
 
     #[test]
+    fn parallel_audio_validation_reports_the_first_failure_in_track_order() {
+        let dir = tempdir().unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&68u32.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&8000u32.to_le_bytes());
+        bytes.extend_from_slice(&16000u32.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&32u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 32]);
+        let tracks = ["valid-0", "missing-1", "valid-2", "missing-3", "missing-4"]
+            .map(|name| dir.path().join(format!("{name}.wav")));
+        for path in tracks
+            .iter()
+            .filter(|path| path.to_string_lossy().contains("valid-"))
+        {
+            fs::write(path, &bytes).unwrap();
+        }
+        let tracks = tracks.iter().collect::<Vec<_>>();
+
+        for _ in 0..16 {
+            let error = validate_recovered_audio_in_order(&tracks)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("missing-1.wav"), "{error}");
+        }
+        assert!(validate_recovered_audio_in_order(&[tracks[0], tracks[2]]).is_ok());
+        assert!(validate_recovered_audio_in_order(&[]).is_ok());
+    }
+
+    #[test]
     fn recovered_audio_rejects_large_corrupt_media() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("corrupt.ogg");
@@ -5194,6 +7413,182 @@ mod tests {
     #[test]
     fn start_time_fallback_returns_none_when_display_missing() {
         assert_eq!(start_time_or_display_fallback(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod empty_orphan_segment_tests {
+    use super::*;
+    use cap_enc_ffmpeg::segmented_stream::{SegmentedVideoEncoder, SegmentedVideoEncoderConfig};
+
+    /// Encode a short fragmented video track so the segment passes the same
+    /// media probes a real recording does.
+    fn write_fragmented_track(segment_path: &Path, track: &str) {
+        ffmpeg::init().unwrap();
+        std::fs::create_dir_all(segment_path).unwrap();
+
+        let mut encoder = SegmentedVideoEncoder::init(
+            segment_path.join(track),
+            cap_media_info::VideoInfo {
+                pixel_format: cap_media_info::Pixel::NV12,
+                width: 320,
+                height: 240,
+                time_base: ffmpeg::Rational(1, 1_000_000),
+                frame_rate: ffmpeg::Rational(30, 1),
+            },
+            SegmentedVideoEncoderConfig {
+                segment_duration: Duration::from_secs(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        for index in 0..60 {
+            let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::NV12, 320, 240);
+            frame.data_mut(0).fill(32 + index as u8);
+            frame.data_mut(1).fill(128);
+            encoder
+                .queue_frame(frame, Duration::from_micros(index * 1_000_000 / 30))
+                .unwrap();
+        }
+
+        encoder.finish().unwrap();
+        assert!(!encoder.completed_segments().is_empty());
+    }
+
+    fn write_recording_meta(project: &Path, segment_count: usize) {
+        let segments = (0..segment_count)
+            .map(|index| MultipleSegment {
+                display: VideoMeta {
+                    path: RelativePathBuf::from(format!(
+                        "content/segments/segment-{index}/display.mp4"
+                    )),
+                    fps: 30,
+                    start_time: None,
+                    device_id: None,
+                },
+                camera: None,
+                mic: None,
+                system_audio: None,
+                cursor: None,
+                keyboard: None,
+                display_notch: None,
+                cursor_shape_version: None,
+            })
+            .collect();
+
+        let meta = RecordingMeta {
+            platform: None,
+            project_path: project.to_path_buf(),
+            pretty_name: "Test Recording".to_string(),
+            sharing: None,
+            upload: None,
+            inner: RecordingMetaInner::Studio(Box::new(StudioRecordingMeta::MultipleSegments {
+                inner: MultipleSegments {
+                    segments,
+                    cursors: Cursors::default(),
+                    status: Some(StudioRecordingStatus::NeedsRemux),
+                    cursor_shape_version: 0,
+                    audio_only: false,
+                },
+            })),
+        };
+
+        std::fs::write(
+            project.join("recording-meta.json"),
+            serde_json::to_string_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A resume that fails after `create_next` has allocated the segment
+    /// directory but before it has written any frames leaves that directory
+    /// behind, empty. Recovery has to ignore it, otherwise the segment that
+    /// does hold footage is thrown away with it.
+    #[test]
+    fn empty_orphan_segment_directory_does_not_block_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+
+        write_fragmented_track(&project.join("content/segments/segment-0"), "display");
+        std::fs::create_dir_all(project.join("content/segments/segment-1")).unwrap();
+        write_recording_meta(project, 1);
+
+        let incomplete = RecoveryManager::inspect_recording(project)
+            .expect("a recording with one recoverable segment must be detected");
+        assert_eq!(
+            incomplete.recoverable_segments.len(),
+            1,
+            "the empty segment directory must not be collected"
+        );
+
+        RecoveryManager::require_recoverable_tracks(&incomplete)
+            .expect("an empty orphan segment directory must not make the recording unrecoverable");
+    }
+
+    /// The guard the fix must not disarm: a segment directory that still holds
+    /// footage but never made it into the recoverable set is a real
+    /// inconsistency, and recovering around it would silently drop that
+    /// footage from the recording.
+    ///
+    /// The metadata deliberately declares a single segment so that validation
+    /// reaches the directory-level guard. Declaring two would fail earlier with
+    /// "Missing display segment 1" and never exercise the check under test.
+    #[test]
+    fn segment_directory_with_footage_outside_the_recoverable_set_is_still_fatal() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+
+        write_fragmented_track(&project.join("content/segments/segment-0"), "display");
+        write_fragmented_track(&project.join("content/segments/segment-1"), "display");
+        write_recording_meta(project, 1);
+
+        let mut incomplete = RecoveryManager::inspect_recording(project)
+            .expect("both populated segments must be detected");
+        assert_eq!(incomplete.recoverable_segments.len(), 2);
+
+        incomplete
+            .recoverable_segments
+            .retain(|segment| segment.index == 0);
+
+        let error = RecoveryManager::require_recoverable_tracks(&incomplete).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Unrecoverable display segment 1"),
+            "a populated but uncollected segment must still fail validation, got: {error}"
+        );
+    }
+
+    /// A directory holding only a track other than the display is not an empty
+    /// orphan. Skipping it would let recovery publish a recording that silently
+    /// omits that footage, so it stays fatal.
+    #[test]
+    fn segment_directory_holding_only_non_display_media_is_still_fatal() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path();
+
+        write_fragmented_track(&project.join("content/segments/segment-0"), "display");
+        write_fragmented_track(&project.join("content/segments/segment-1"), "camera");
+        write_recording_meta(project, 1);
+
+        let incomplete =
+            RecoveryManager::inspect_recording(project).expect("the display segment must be found");
+        assert_eq!(
+            incomplete.recoverable_segments.len(),
+            1,
+            "a camera-only segment has no display fragments to collect"
+        );
+
+        let error = RecoveryManager::require_recoverable_tracks(&incomplete).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("Unrecoverable display segment 1"),
+            "a segment holding camera media must still fail validation, got: {error}"
+        );
     }
 }
 
@@ -5282,15 +7677,31 @@ mod transactional_recovery_tests {
         version: u32,
         had_config: bool,
     ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        publication_fixture_with_receipt(version, had_config, false)
+    }
+
+    fn publication_fixture_with_receipt(
+        version: u32,
+        had_config: bool,
+        apple_double: bool,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let fixture = publication_fixture();
         let (_, project, workspace) = &fixture;
         if !had_config {
             std::fs::remove_file(project.join("project-config.json")).unwrap();
         }
+        if apple_double {
+            std::fs::write(
+                project.join("content/segments/._raw.m4s"),
+                b"\x00\x05\x16\x07",
+            )
+            .unwrap();
+        }
         interrupt_publication(project, workspace, 0);
         let stamp_version = match version {
             1 => RecoveryPublicationStampVersion::V1,
             2 => RecoveryPublicationStampVersion::V2,
+            3 => RecoveryPublicationStampVersion::V3,
             _ => unreachable!(),
         };
         let receipt = RecoveryPublication {
@@ -5312,7 +7723,7 @@ mod transactional_recovery_tests {
 
     #[test]
     fn publication_receipt_versions_reconcile_without_changing_originals() {
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             for had_config in [false, true] {
                 let (_temporary, project, workspace) =
                     publication_fixture_with_version(version, had_config);
@@ -5330,10 +7741,73 @@ mod transactional_recovery_tests {
     }
 
     #[test]
+    fn only_v3_publication_stamps_leave_out_apple_double_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let segments = temporary.path().join("segments");
+        std::fs::create_dir(&segments).unwrap();
+        std::fs::write(segments.join("raw.m4s"), b"original raw").unwrap();
+        let modified = segments.metadata().unwrap().modified().unwrap();
+        let versions = [
+            RecoveryPublicationStampVersion::V1,
+            RecoveryPublicationStampVersion::V2,
+            RecoveryPublicationStampVersion::V3,
+        ];
+        let before = versions.map(|version| {
+            recovery_publication_segments_stamp(&segments, version)
+                .unwrap()
+                .unwrap()
+        });
+
+        std::fs::write(segments.join("._raw.m4s"), b"\x00\x05\x16\x07").unwrap();
+        let mut directory = std::fs::OpenOptions::new();
+        directory.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            directory
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+        }
+        directory
+            .open(&segments)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let after = versions.map(|version| {
+            recovery_publication_segments_stamp(&segments, version)
+                .unwrap()
+                .unwrap()
+        });
+
+        assert_ne!(before[0], after[0]);
+        assert_ne!(before[1], after[1]);
+        assert_eq!(before[2], after[2]);
+    }
+
+    #[test]
+    fn publication_receipts_reconcile_with_apple_double_entries_present() {
+        for version in [1, 2, 3] {
+            let (_temporary, project, workspace) =
+                publication_fixture_with_receipt(version, true, true);
+            let original = recovery_snapshot(&project).unwrap();
+            let receipt = std::fs::read(workspace.join(RECOVERY_PUBLICATION_RECEIPT)).unwrap();
+            let _lock = RecoveryLock::acquire(&project).unwrap();
+            assert_eq!(recovery_snapshot(&project).unwrap(), original);
+            assert!(!project.join(RECOVERY_PUBLICATION).exists());
+            assert_eq!(
+                std::fs::read(workspace.join(RECOVERY_PUBLICATION_RECEIPT)).unwrap(),
+                receipt
+            );
+        }
+    }
+
+    #[test]
     fn publication_receipt_versions_retain_conflict_guards() {
         use std::io::Write;
 
-        for version in [1, 2] {
+        for version in [1, 2, 3] {
             for changed in [
                 "raw", "added", "removed", "metadata", "config", "stamp", "receipt",
             ] {
@@ -5429,6 +7903,8 @@ mod transactional_recovery_tests {
                     segments: Vec::new(),
                     cursors: Cursors::default(),
                     status: Some(StudioRecordingStatus::NeedsRemux),
+                    cursor_shape_version: 0,
+                    audio_only: false,
                 },
             })),
         };
@@ -5653,7 +8129,8 @@ mod transactional_recovery_tests {
             let _lock = RecoveryLock::acquire(&project).unwrap();
             assert!(!project.join(RECOVERY_PUBLICATION).exists());
             assert!(workspace.join(RECOVERY_PUBLICATION_RECEIPT).is_file());
-            if after <= 1 {
+            // Replacing the metadata commits; anything short of it rolls back.
+            if after <= 3 {
                 assert_eq!(recovery_snapshot(&project).unwrap(), original);
             } else {
                 assert_eq!(
@@ -5695,19 +8172,20 @@ mod transactional_recovery_tests {
     }
 
     #[test]
-    fn relaunch_after_segments_install_retains_canonical_data_and_original_status() {
+    fn relaunch_after_segments_install_rolls_back_to_the_original_layout() {
         for after in [2, 3] {
             let (temporary, project, workspace) = scannable_publication_fixture();
-            let original_meta = std::fs::read(project.join("recording-meta.json")).unwrap();
+            let original = recovery_snapshot(&project).unwrap();
             interrupt_publication(&project, &workspace, after);
-            let before_scan = recovery_snapshot(&project).unwrap();
             assert_eq!(RecoveryManager::find_incomplete(temporary.path()).len(), 1);
-            assert_eq!(recovery_snapshot(&project).unwrap(), before_scan);
-            assert_eq!(
-                std::fs::read(project.join("recording-meta.json")).unwrap(),
-                original_meta
+            assert_eq!(recovery_snapshot(&project).unwrap(), original);
+            assert!(!workspace.join("original-segments").exists());
+            assert!(
+                workspace
+                    .join("staged/content/segments/display.mp4")
+                    .is_file()
             );
-            assert!(workspace.join("original-segments/raw.m4s").is_file());
+            assert!(!project.join(RECOVERY_PUBLICATION).exists());
             assert!(workspace.join(RECOVERY_PUBLICATION_RECEIPT).is_file());
         }
     }
@@ -5741,11 +8219,29 @@ mod transactional_recovery_tests {
             std::fs::remove_file(project.join("project-config.json")).unwrap();
             interrupt_publication(&project, &workspace, after);
             let _lock = RecoveryLock::acquire(&project).unwrap();
-            assert_eq!(project.join("project-config.json").exists(), after == 3);
+            assert!(!project.join("project-config.json").exists());
             assert_eq!(
                 std::fs::read(project.join("recording-meta.json")).unwrap(),
                 b"original status"
             );
+        }
+    }
+
+    #[test]
+    fn interrupted_publication_with_an_identical_staged_config_rolls_back() {
+        for after in 1..=3 {
+            let (_temporary, project, workspace) = publication_fixture();
+            std::fs::write(
+                workspace.join("staged/project-config.json"),
+                b"original config",
+            )
+            .unwrap();
+            let original = recovery_snapshot(&project).unwrap();
+            interrupt_publication(&project, &workspace, after);
+            let _lock = RecoveryLock::acquire(&project).unwrap();
+            assert_eq!(recovery_snapshot(&project).unwrap(), original, "{after}");
+            assert!(!project.join(RECOVERY_PUBLICATION).exists());
+            assert!(!workspace.join("original-segments").exists());
         }
     }
 
@@ -6110,6 +8606,8 @@ mod transactional_recovery_tests {
                     segments: Vec::new(),
                     cursors: Cursors::default(),
                     status: Some(StudioRecordingStatus::NeedsRemux),
+                    cursor_shape_version: 0,
+                    audio_only: false,
                 },
             })),
         };
@@ -6210,6 +8708,34 @@ mod transactional_recovery_tests {
             );
             assert_eq!(std::fs::read(&source).unwrap(), b"original");
             assert_eq!(std::fs::read(&destination).unwrap(), b"existing");
+        }
+    }
+
+    #[test]
+    fn recovery_copies_and_snapshots_skip_apple_double_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let segment = project.join("content/segments/segment-0");
+        std::fs::create_dir_all(&segment).unwrap();
+        std::fs::write(segment.join("display.mp4"), b"media").unwrap();
+        let before = recovery_snapshot(&project).unwrap();
+
+        let apple_double = b"\x00\x05\x16\x07";
+        std::fs::write(segment.join("._display.mp4"), apple_double).unwrap();
+        std::fs::write(project.join("content/segments/._segment-0"), apple_double).unwrap();
+        assert_eq!(recovery_snapshot(&project).unwrap(), before);
+
+        let staged = dir.path().join("staged");
+        copy_recovery_input(&project.join("content"), &staged).unwrap();
+        assert_eq!(
+            std::fs::read(staged.join("segments/segment-0/display.mp4")).unwrap(),
+            b"media"
+        );
+        for companion in ["segments/segment-0/._display.mp4", "segments/._segment-0"] {
+            assert_ne!(
+                std::fs::read(staged.join(companion)).ok().as_deref(),
+                Some(&apple_double[..])
+            );
         }
     }
 
@@ -6323,6 +8849,75 @@ mod transactional_recovery_tests {
         assert!(copy_recovery_input(&project.join("content"), &project.join("copy")).is_err());
         assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
     }
+
+    fn large_recovery_project() -> (tempfile::TempDir, Vec<PathBuf>) {
+        let dir = tempfile::tempdir().unwrap();
+        let fragments = dir.path().join("content/segments/segment-0/display");
+        std::fs::create_dir_all(&fragments).unwrap();
+        std::fs::write(dir.path().join("recording-meta.json"), b"{}").unwrap();
+        let mut seed = 0x9e37_79b9_u32;
+        let files = (0..24)
+            .map(|index| {
+                let bytes: Vec<u8> = (0..2 * 1024 * 1024)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed as u8
+                    })
+                    .collect();
+                let path = fragments.join(format!("segment_{index:03}.m4s"));
+                std::fs::write(&path, bytes).unwrap();
+                path
+            })
+            .collect();
+        (dir, files)
+    }
+
+    #[test]
+    fn parallel_recovery_snapshot_matches_sequential_hashes() {
+        let (dir, fragments) = large_recovery_project();
+        let snapshot = recovery_snapshot(dir.path()).unwrap();
+
+        let mut files = fragments.clone();
+        files.push(dir.path().join("recording-meta.json"));
+        let sequential = hash_recovery_files(dir.path(), &files).unwrap();
+        assert_eq!(
+            hash_recovery_files_parallel(dir.path(), &files, 4).unwrap(),
+            sequential
+        );
+        for (path, hash) in &sequential {
+            assert_eq!(snapshot.get(path), Some(hash));
+        }
+        for fragment in &fragments {
+            let relative = fragment.strip_prefix(dir.path()).unwrap();
+            assert_eq!(
+                snapshot.get(relative),
+                Some(&Some(
+                    blake3::hash(&std::fs::read(fragment).unwrap())
+                        .as_bytes()
+                        .to_vec()
+                ))
+            );
+        }
+        assert_eq!(snapshot.get(Path::new("content/segments")), Some(&None));
+        assert_eq!(snapshot.len(), sequential.len() + 4);
+
+        let last = fragments.last().unwrap();
+        let mut bytes = std::fs::read(last).unwrap();
+        bytes[1024] ^= 1;
+        std::fs::write(last, bytes).unwrap();
+        assert_ne!(recovery_snapshot(dir.path()).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn parallel_recovery_hashing_reports_unreadable_inputs() {
+        let (dir, mut fragments) = large_recovery_project();
+        fragments.insert(12, dir.path().join("content/missing.m4s"));
+        assert!(hash_recovery_files_parallel(dir.path(), &fragments, 4).is_err());
+        assert!(hash_recovery_files_parallel(dir.path(), &fragments, 1).is_err());
+    }
+
     #[test]
     fn recovery_declared_complete_missing_or_corrupt_fragment_is_not_skipped() {
         let dir = tempfile::tempdir().unwrap();
@@ -6332,15 +8927,15 @@ mod transactional_recovery_tests {
             br#"{"fragments":[{"path":"missing.mp4","is_complete":true,"file_size":10}]}"#,
         )
         .unwrap();
-        assert!(validate_recovery_manifests(dir.path()).is_err());
+        assert!(validate_recovery_manifests(dir.path(), true).is_err());
         std::fs::write(dir.path().join("missing.mp4"), b"short").unwrap();
-        assert!(validate_recovery_manifests(dir.path()).is_err());
+        assert!(validate_recovery_manifests(dir.path(), true).is_err());
         std::fs::write(
             &manifest,
             br#"{"init_segment":"../outside.mp4","fragments":[]}"#,
         )
         .unwrap();
-        assert!(validate_recovery_manifests(dir.path()).is_err());
+        assert!(validate_recovery_manifests(dir.path(), true).is_err());
     }
 
     #[test]
@@ -6468,3 +9063,158 @@ mod transactional_recovery_tests {
 
 #[cfg(test)]
 mod preparing_canonical_probe;
+
+#[cfg(test)]
+mod needs_remux_tests;
+
+#[cfg(test)]
+mod timed_fragment_tests {
+    use super::*;
+
+    fn boxed(kind: &[u8; 4], values: &[u32]) -> Vec<u8> {
+        let mut bytes = (8 + values.len() as u32 * 4).to_be_bytes().to_vec();
+        bytes.extend(kind);
+        bytes.extend(values.iter().flat_map(|value| value.to_be_bytes()));
+        bytes
+    }
+
+    fn container(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
+        let payload = children.concat();
+        let mut bytes = (8 + payload.len() as u32).to_be_bytes().to_vec();
+        bytes.extend(kind);
+        bytes.extend(payload);
+        bytes
+    }
+
+    fn fixture(directory: &Path) -> (PathBuf, Vec<u8>) {
+        let track = container(
+            b"trak",
+            &[
+                boxed(b"tkhd", &[0, 0, 0, 1]),
+                container(b"mdia", &[boxed(b"mdhd", &[0, 0, 0, 30])]),
+            ],
+        );
+        let defaults = container(b"mvex", &[boxed(b"trex", &[0, 1, 1, 1, 4, 0])]);
+        std::fs::write(
+            directory.join("init.mp4"),
+            container(b"moov", &[track, defaults]),
+        )
+        .unwrap();
+        let moof = container(
+            b"moof",
+            &[container(
+                b"traf",
+                &[
+                    boxed(b"tfhd", &[0x20000, 1]),
+                    boxed(b"tfdt", &[0, 0]),
+                    boxed(b"trun", &[1, 60, 76]),
+                ],
+            )],
+        );
+        assert_eq!(moof.len(), 68);
+        let mut complete = moof;
+        complete.extend(boxed(b"mdat", &[42; 60]));
+        let path = directory.join("segment_001.m4s.tmp");
+        let mut partial = complete.clone();
+        partial.extend(boxed(b"moof", &[0; 10]));
+        partial.extend(&boxed(b"mdat", &[0; 60])[..24]);
+        std::fs::write(&path, partial).unwrap();
+        (path, complete)
+    }
+
+    #[test]
+    fn discovers_pending_prefix_without_mutating_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, _) = fixture(directory.path());
+        let before = recovery_snapshot(directory.path()).unwrap();
+        let info = RecoveryManager::find_studio_fragments_with_init(directory.path());
+        assert_eq!(info.fragments, [source]);
+        assert_eq!(recovery_snapshot(directory.path()).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_pending_fragment_stays_listed_for_a_retry() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let (source, _) = fixture(directory.path());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&source).is_ok() {
+            // Permissions do not apply (running as root).
+            return;
+        }
+        let info = RecoveryManager::find_studio_fragments_with_init(directory.path());
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(info.fragments, [source]);
+    }
+
+    #[test]
+    fn studio_recovery_keeps_complete_prefix_and_original_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, complete) = fixture(directory.path());
+        let original = std::fs::read(&source).unwrap();
+        let marker = directory.path().join("segment_001.m4s.tmp.corrupt");
+        std::fs::write(&marker, "truncated_fragment").unwrap();
+        RecoveryManager::rescue_pending_tmp_fragments(directory.path(), None, true);
+        let output = directory.path().join("segment_001.m4s");
+        assert_eq!(std::fs::read(&output).unwrap(), complete);
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        RecoveryManager::rescue_pending_tmp_fragments(directory.path(), None, true);
+        assert_eq!(std::fs::read(&output).unwrap(), complete);
+        assert_eq!(
+            RecoveryManager::find_studio_fragments_with_init(directory.path()).fragments,
+            [output]
+        );
+    }
+
+    #[test]
+    fn instant_recovery_keeps_existing_partial_tail_policy() {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, _) = fixture(directory.path());
+        let original = std::fs::read(&source).unwrap();
+        RecoveryManager::rescue_pending_tmp_fragments(directory.path(), None, false);
+        assert!(!directory.path().join("segment_001.m4s").exists());
+        assert_eq!(std::fs::read(source).unwrap(), original);
+    }
+
+    #[test]
+    fn failed_prefix_copy_does_not_quarantine_valid_media() {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, complete) = fixture(directory.path());
+        let original = std::fs::read(&source).unwrap();
+        RecoveryManager::rescue_pending_tmp_fragments_with_copy(
+            directory.path(),
+            None,
+            true,
+            |_, _, _| Err(std::io::Error::other("injected storage failure")),
+        );
+        assert!(
+            !directory
+                .path()
+                .join("segment_001.m4s.tmp.corrupt")
+                .exists()
+        );
+        assert!(!directory.path().join("segment_001.m4s").exists());
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        RecoveryManager::rescue_pending_tmp_fragments(directory.path(), None, true);
+        assert_eq!(
+            std::fs::read(directory.path().join("segment_001.m4s")).unwrap(),
+            complete
+        );
+    }
+
+    #[test]
+    fn prefix_copy_never_overwrites_an_existing_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let (source, complete) = fixture(directory.path());
+        let output = directory.path().join("segment_001.m4s");
+        std::fs::write(&output, b"existing").unwrap();
+        assert!(
+            RecoveryManager::copy_recovered_prefix(&source, &output, complete.len() as u64)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(output).unwrap(), b"existing");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 3);
+    }
+}

@@ -6,18 +6,15 @@ import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 
-const desktopDirectory = fileURLToPath(
-	new URL("../apps/desktop/", import.meta.url),
+const gpuiDirectory = fileURLToPath(
+	new URL("../apps/desktop-gpui/", import.meta.url),
 );
 const retryDelays = [15_000, 30_000];
 const outputTailLimit = 64 * 1024;
 
 export function resolveMacosDeploymentTarget(value) {
 	const minimum = JSON.parse(
-		readFileSync(
-			path.join(desktopDirectory, "src-tauri/tauri.conf.json"),
-			"utf8",
-		),
+		readFileSync(path.join(gpuiDirectory, "tauri.conf.json"), "utf8"),
 	).bundle.macOS.minimumSystemVersion;
 	const target = value || minimum;
 	const parseVersion = (version) => {
@@ -69,12 +66,17 @@ function validateArguments(target, args, platform) {
 		/^(?:aarch64|x86_64)-apple-darwin$/.test(target ?? "");
 	for (let index = 0; index < args.length && valid; index++) {
 		const argument = args[index];
-		if (argument === "--config" || argument === "-c") {
+		if (
+			argument === "--config" ||
+			argument === "-c" ||
+			argument === "--bundles" ||
+			argument === "-b"
+		) {
 			const value = args[++index];
 			valid = Boolean(value) && !value.startsWith("-");
 		} else {
 			valid =
-				/^--config=.+/.test(argument) ||
+				/^--(?:config|bundles)=.+/.test(argument) ||
 				argument === "--verbose" ||
 				/^-v{1,2}$/.test(argument);
 		}
@@ -93,7 +95,7 @@ export function executeMacosCommand(
 	signal?.throwIfAborted();
 	return new Promise((resolve, reject) => {
 		const child = spawnProcess("bun", ["run", ...args], {
-			cwd: desktopDirectory,
+			cwd: gpuiDirectory,
 			env,
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
@@ -178,20 +180,17 @@ export async function buildMacosPackages(
 	for (let attempt = 0; ; attempt++) {
 		signal?.throwIfAborted();
 		let outputTail = "";
-		const command =
-			attempt === 0
-				? ["build:tauri", ...commandArguments]
-				: [
-						"dotenv",
-						"-e",
-						"../../.env",
-						"--",
-						"bun",
-						"run",
-						"tauri",
-						"bundle",
-						...commandArguments,
-					];
+		const command = [
+			"dotenv",
+			"-e",
+			"../../.env",
+			"--",
+			"bun",
+			"run",
+			"tauri",
+			"bundle",
+			...commandArguments,
+		];
 		const result = await execute(command, {
 			env: environment,
 			signal,

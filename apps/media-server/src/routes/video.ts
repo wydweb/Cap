@@ -4,7 +4,14 @@ import { file } from "bun";
 import { Hono } from "hono";
 import { z } from "zod";
 import { enhanceLocalRecording } from "../lib/audio-levels";
-import { validateMediaServerSecret } from "../lib/auth";
+import {
+	canReadStatus,
+	hasMediaServerSecret,
+	validateMediaServerSecret,
+} from "../lib/auth";
+import { HLS_LADDER_TIER_NAMES } from "../lib/hls-ladder";
+import { encodeHlsLadder } from "../lib/hls-ladder-encode";
+import { posterThumbnailOptions } from "../lib/infra-poster";
 import type {
 	Job,
 	RecordingErrorCode,
@@ -13,10 +20,12 @@ import type {
 import {
 	beginRecordingProcessing,
 	beginRecordingVerification,
+	canAcceptNewInfraVideoProcess,
 	canAcceptNewVideoProcess,
 	claimRecordingWorker,
 	createJob,
 	deleteJob,
+	extendJobLifetime,
 	forceCleanupActiveJobs,
 	generateJobId,
 	getActiveVideoProcessCount,
@@ -30,11 +39,38 @@ import {
 	touchJob,
 	updateJob,
 } from "../lib/job-manager";
-import { PROCESS_TIMEOUT_MS } from "../lib/media-common";
-import { renderEditedVideo } from "../lib/media-edit";
+import {
+	DRAINING_DETAILS,
+	getIdleTimeoutSeconds,
+	isDraining,
+	setRequestIdleTimeout,
+	trackBackgroundTask,
+} from "../lib/lifecycle";
+import { logReason } from "../lib/log-redaction";
+import { MediaAddressError } from "../lib/media-address-guard";
+import {
+	createGuardedMediaFetch,
+	encodeCapForRequestedLength,
+	exceedsRequestedLength,
+	LENGTH_LIMIT_ERROR_PREFIX,
+	PROCESS_TIMEOUT_MS,
+	runsPastRequestedLength,
+	UPLOAD_TIMEOUT_MS,
+} from "../lib/media-common";
+import {
+	getTimeoutMs as getEditRenderTimeoutMs,
+	renderEditedVideo,
+} from "../lib/media-edit";
+import {
+	INPUT_POLICY_VIOLATION,
+	MediaInputPolicyError,
+} from "../lib/media-input-policy";
 import {
 	canAcceptNewProbeOperation as canAcceptNewProbeProcess,
 	getActiveProbeOperationCount as getActiveProbeProcessCount,
+	isUnreadableMediaInput,
+	MediaInputNotAccessibleError,
+	probeTrackSpans,
 	probeVideo,
 	probeVideoFile,
 } from "../lib/media-probe";
@@ -46,14 +82,19 @@ import {
 	withMediaTransfers,
 } from "../lib/media-transfer";
 import type {
+	PendingStorageUpload,
 	ResilientInputFlags,
+	StorageUploadReceipt,
 	StorageUploadTarget,
 } from "../lib/media-video";
 import {
 	abortStorageUploadTarget,
+	beginStorageUpload,
 	downloadVideoToTemp,
 	generatePreviewGif,
 	generateThumbnail,
+	getProcessTimeoutMs,
+	LOOM_IMPORT_MAX_BYTES,
 	muxMediaTracksToMp4,
 	processVideo,
 	repairContainer,
@@ -61,14 +102,42 @@ import {
 	uploadFileToStorage,
 	uploadToS3,
 } from "../lib/media-video";
+import { encodeAttemptsBudgetMs } from "../lib/nvenc-encoder";
+import {
+	findJobOnPeer,
+	isPeerLookup,
+	lookUpJobOnPeers,
+} from "../lib/peer-jobs";
+import {
+	prefetchLookupSchema,
+	prefetchRequestSchema,
+	processVideoOptionsFor,
+	runProgressivePrefetch,
+	type SpeculativeOutcome,
+	takeSpeculativeOutput,
+} from "../lib/progressive-prefetch";
+import {
+	MAX_PREVERIFIED_RUN_BYTES,
+	type PreverifiedRunPayload,
+	readBoundedText,
+	readPreverifiedRun,
+	resolvePreverifiedRuns,
+	signPreverifiedRun,
+} from "../lib/recording-preverify";
 import { RecordingTimingError } from "../lib/recording-timing";
 import {
+	decodePreverifiedRun,
 	hashRecordingFile,
+	hashRecordingUpload,
 	isRetryableRecordingVerificationError,
+	type PreverifiedVideoRun,
+	verifyDecodeChunks,
+	verifyRecording,
 	verifyRemoteRecording,
 	verifyRemoteRecordingBytes,
 	verifyRemuxedRecording,
 } from "../lib/recording-verification";
+import { getRuntimeReport } from "../lib/runtime-report";
 import type { TempFileHandle } from "../lib/temp-files";
 import { cleanupStaleTempFiles } from "../lib/temp-files";
 import {
@@ -77,6 +146,10 @@ import {
 	tryAcquireDirectVideoProcessSlot,
 	type VideoProcessSlot,
 } from "../lib/video-capacity";
+import {
+	DAMAGED_INPUT_MESSAGE,
+	validateVideoInput,
+} from "../lib/video-input-validation";
 
 const video = new Hono();
 const PROCESSING_HEARTBEAT_MS = 60 * 1000;
@@ -87,11 +160,16 @@ const RECORDING_VERIFICATION_RETRY_ERROR =
 	"Recording verification temporarily unavailable (503)";
 const MEDIA_ENGINE_ERROR_CODE = ["FF", "MPEG_ERROR"].join("");
 const PROBE_ERROR_CODE = ["FF", "PROBE_ERROR"].join("");
+const UNREADABLE_INPUT_CODE = "UNREADABLE_INPUT";
 const VIDEO_BUSY_RETRY_AFTER_SECONDS = 15;
+const PEER_LOOKUP_RETRY_AFTER_SECONDS = 5;
 const VIDEO_MEMORY_PRESSURE_ERROR =
 	"SERVER_BUSY: container memory pressure is too high";
+const MUX_FAILURE_LOG_LENGTH = 1_000;
 const SEGMENT_DOWNLOAD_MAX_ATTEMPTS = 3;
 const SEGMENT_DOWNLOAD_RETRY_BASE_MS = 250;
+const JOB_TRANSFER_ALLOWANCE_MS = 2 * UPLOAD_TIMEOUT_MS;
+const JOB_TRANSFER_BYTES_PER_SECOND = 2 * 1024 ** 2;
 
 const probeSchema = z.object({
 	videoUrl: z.string().url(),
@@ -110,6 +188,31 @@ const convertSchema = z.object({
 	inputExtension: z.string().optional(),
 });
 
+const storageUploadSchema = z.discriminatedUnion("type", [
+	z.object({
+		type: z.literal("put"),
+		url: z.string().url(),
+		ifNoneMatch: z.literal("*").optional(),
+	}),
+	z.object({
+		type: z.literal("multipart"),
+		videoId: z.string(),
+		generation: z.string().min(1).max(200).optional(),
+		attemptId: z.string().min(1).max(200).optional(),
+		key: z.string().min(1),
+		uploadId: z.string().min(1),
+		partSize: z
+			.number()
+			.int()
+			.min(5 * 1024 * 1024),
+		signPartUrl: z.string().url(),
+		completeUrl: z.string().url(),
+		abortUrl: z.string().url(),
+		webhookSecret: z.string().optional(),
+		loomImportAttemptId: z.string().min(1).max(200).optional(),
+	}),
+]);
+
 const processSchema = z.object({
 	audioLevels: z.boolean().optional(),
 	videoId: z.string(),
@@ -117,6 +220,16 @@ const processSchema = z.object({
 	videoUrl: z.string().url(),
 	outputPresignedUrl: z.string().url(),
 	sourcePresignedUrl: z.string().url().optional(),
+	sourceUpload: storageUploadSchema.optional(),
+	outputUpload: storageUploadSchema.optional(),
+	existingOutput: z
+		.object({
+			url: z.string().url(),
+			objectIdentity: z.string().regex(/^"[^"\r\n]+"$/),
+			fileSize: z.number().int().positive().max(LOOM_IMPORT_MAX_BYTES),
+		})
+		.optional(),
+	maxImportBytes: z.literal(LOOM_IMPORT_MAX_BYTES).optional(),
 	thumbnailPresignedUrl: z.string().url().optional(),
 	previewGifPresignedUrl: z.string().url().optional(),
 	webhookUrl: z.string().url().optional(),
@@ -129,7 +242,42 @@ const processSchema = z.object({
 	preset: z.enum(["ultrafast", "fast", "medium", "slow"]).optional(),
 	remuxOnly: z.boolean().optional(),
 	normalizeH264Level: z.boolean().optional(),
+	importedOriginal: z.boolean().optional(),
+	infra: z.boolean().optional(),
+	maxOutputSeconds: z.number().positive().optional(),
+	prefetch: prefetchLookupSchema.optional(),
+	progressiveArm: z.enum(["prefetch", "control"]).optional(),
 });
+
+const ladderSchema = z.object({
+	videoId: z.string(),
+	userId: z.string(),
+	videoUrl: z.string().url(),
+	inputExtension: z.string().optional(),
+	maxTier: z.enum(HLS_LADDER_TIER_NAMES).optional(),
+	range: z
+		.object({
+			startSeconds: z.number().int().min(0),
+			durationSeconds: z.number().int().positive().optional(),
+		})
+		.optional(),
+	includeAudio: z.boolean().optional(),
+	uploads: z.record(
+		z.string().regex(/^[A-Za-z0-9_-]+\.(m3u8|m4s)$/),
+		z.string().url(),
+	),
+	thumbnailPresignedUrl: z.string().url().optional(),
+	webhookUrl: z.string().url().optional(),
+	webhookSecret: z.string().optional(),
+	infra: z.boolean().optional(),
+});
+
+export function isCompleteRecovery(
+	outputDuration: number,
+	inputDuration: number,
+): boolean {
+	return outputDuration >= inputDuration - Math.max(1, inputDuration * 0.01);
+}
 
 const editRangeSchema = z
 	.object({
@@ -219,6 +367,12 @@ function getMuxBusyResponseBody(
 	};
 }
 
+const DRAINING_RESPONSE_BODY = {
+	error: "Server is busy",
+	code: "SERVER_BUSY",
+	details: DRAINING_DETAILS,
+};
+
 function summarizeVideoInput(videoUrl: string, inputExtension?: string) {
 	const extension = inputExtension?.toLowerCase() ?? null;
 	try {
@@ -285,25 +439,26 @@ async function createVideoDownloadResponse(
 		onCleanup?.();
 	};
 
+	const reader = outputFile.stream().getReader();
 	const stream = new ReadableStream<Uint8Array>({
-		async start(controller) {
-			const reader = outputFile.stream().getReader();
-
+		async pull(controller) {
 			try {
-				while (true) {
-					const { done, value } = await reader.read();
-					if (done) break;
-					if (value) controller.enqueue(value);
+				const { done, value } = await reader.read();
+				if (done) {
+					controller.close();
+					reader.releaseLock();
+					await cleanup();
+				} else if (value) {
+					controller.enqueue(value);
 				}
-				controller.close();
 			} catch (error) {
 				controller.error(error);
-			} finally {
 				reader.releaseLock();
 				await cleanup();
 			}
 		},
 		async cancel() {
+			await reader.cancel().catch(() => {});
 			await cleanup();
 		},
 	});
@@ -344,6 +499,23 @@ async function withJobHeartbeat<T>(
 	}
 }
 
+function extendJobLifetimeForWork(
+	jobId: string,
+	workTimeoutMs: number,
+	transferBytes: number,
+): void {
+	extendJobLifetime(
+		jobId,
+		encodeAttemptsBudgetMs(workTimeoutMs) +
+			JOB_TRANSFER_ALLOWANCE_MS +
+			POST_VERIFICATION_ASSET_BUDGET_MS +
+			Math.ceil(
+				(Math.max(0, transferBytes || 0) / JOB_TRANSFER_BYTES_PER_SECOND) *
+					1000,
+			),
+	);
+}
+
 async function withMuxMemoryGuard<T>(
 	abortController: AbortController,
 	operation: () => Promise<T>,
@@ -372,13 +544,18 @@ async function withMuxMemoryGuard<T>(
 	}
 }
 
-video.get("/status", (c) => {
+video.get("/status", async (c) => {
+	if (!canReadStatus(c)) {
+		return c.json({ error: "Unauthorized" }, 401);
+	}
 	const jobs = getAllJobs();
 	const resources = getSystemResources();
 	const now = Date.now();
 	return c.json({
 		instanceId: getInstanceId(),
 		pid: process.pid,
+		loomImportMaxBytes: LOOM_IMPORT_MAX_BYTES,
+		loomMultipartUploads: true,
 		activeVideoProcesses: getActiveVideoProcessCount(),
 		maxConcurrentVideoProcesses: getMaxConcurrentVideoProcesses(),
 		effectiveMaxVideoProcesses: resources.effectiveMax,
@@ -389,17 +566,20 @@ video.get("/status", (c) => {
 		resources,
 		activeDirectVideoProcesses: getActiveDirectVideoProcessCount(),
 		jobCount: jobs.length,
-		jobs: jobs.map((j) => ({
-			jobId: j.jobId,
-			videoId: j.videoId,
-			phase: j.phase,
-			progress: j.progress,
-			createdAt: j.createdAt,
-			updatedAt: j.updatedAt,
-			ageMinutes: Math.round((now - j.createdAt) / 60000),
-			stalenessMinutes: Math.round((now - j.updatedAt) / 60000),
-			error: j.error,
-		})),
+		...(hasMediaServerSecret(c) && {
+			jobs: jobs.map((j) => ({
+				jobId: j.jobId,
+				videoId: j.videoId,
+				phase: j.phase,
+				progress: j.progress,
+				createdAt: j.createdAt,
+				updatedAt: j.updatedAt,
+				ageMinutes: Math.round((now - j.createdAt) / 60000),
+				stalenessMinutes: Math.round((now - j.updatedAt) / 60000),
+				error: j.error,
+			})),
+			runtime: await getRuntimeReport(),
+		}),
 	});
 });
 
@@ -422,10 +602,31 @@ video.post("/probe", async (c) => {
 		);
 	}
 
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(DRAINING_RESPONSE_BODY, 503);
+	}
+
 	try {
 		const metadata = await probeVideo(result.data.videoUrl);
 		return c.json({ metadata });
 	} catch (err) {
+		if (isUnreadableMediaInput(err)) {
+			const details = err instanceof Error ? err.message : String(err);
+			console.warn("[video/probe] Unreadable input:", details);
+			return c.json(
+				{
+					error: "Media input cannot be used",
+					code:
+						err instanceof MediaInputPolicyError
+							? INPUT_POLICY_VIOLATION
+							: UNREADABLE_INPUT_CODE,
+					details,
+				},
+				422,
+			);
+		}
+
 		console.error("[video/probe] Error:", err);
 
 		if (isBusyError(err)) {
@@ -480,18 +681,23 @@ video.post("/thumbnail", async (c) => {
 		);
 	}
 
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(DRAINING_RESPONSE_BODY, 503);
+	}
+
 	try {
 		const metadata = await probeVideo(result.data.videoUrl);
 
+		// Only the options the caller set: an explicit undefined would replace
+		// the default and reach FFmpeg as NaN.
+		const { videoUrl, ...requested } = result.data;
 		const thumbnailData = await generateThumbnail(
-			result.data.videoUrl,
+			videoUrl,
 			metadata.duration,
-			{
-				timestamp: result.data.timestamp,
-				width: result.data.width,
-				height: result.data.height,
-				quality: result.data.quality,
-			},
+			Object.fromEntries(
+				Object.entries(requested).filter(([, value]) => value !== undefined),
+			),
 		);
 
 		return new Response(Buffer.from(thumbnailData), {
@@ -501,6 +707,43 @@ video.post("/thumbnail", async (c) => {
 			},
 		});
 	} catch (err) {
+		const details = err instanceof Error ? err.message : String(err);
+		if (isUnreadableMediaInput(err) || err instanceof MediaAddressError) {
+			console.warn("[video/thumbnail] Unusable input:", details);
+			return c.json(
+				{
+					error: "Media input cannot be used",
+					code:
+						err instanceof MediaInputPolicyError ||
+						err instanceof MediaAddressError
+							? INPUT_POLICY_VIOLATION
+							: UNREADABLE_INPUT_CODE,
+					details,
+				},
+				422,
+			);
+		}
+		// The host answered that the file is not there or not ours to read,
+		// which asking again will not change.
+		if (
+			err instanceof MediaInputNotAccessibleError &&
+			err.status !== null &&
+			err.status >= 400 &&
+			err.status < 500 &&
+			err.status !== 408 &&
+			err.status !== 429
+		) {
+			console.warn("[video/thumbnail] Input not accessible:", err.status);
+			return c.json(
+				{
+					error: "Media input cannot be used",
+					code: "INPUT_NOT_ACCESSIBLE",
+					details: `${details} (HTTP ${err.status})`,
+				},
+				422,
+			);
+		}
+
 		console.error("[video/thumbnail] Error:", err);
 
 		if (isBusyError(err)) {
@@ -561,6 +804,17 @@ video.post("/convert", async (c) => {
 	const requestId = crypto.randomUUID();
 	const startedAt = Date.now();
 
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{
+				...getBusyResponseBody(getVideoCapacitySnapshot()),
+				details: DRAINING_DETAILS,
+			},
+			503,
+		);
+	}
+
 	try {
 		slot = tryAcquireDirectVideoProcessSlot(canAcceptNewVideoProcess);
 		const capacity = getVideoCapacitySnapshot();
@@ -582,6 +836,7 @@ video.post("/convert", async (c) => {
 			),
 			...capacity,
 		});
+		setRequestIdleTimeout(c.env, c.req.raw, 0);
 
 		inputTempFile = await downloadVideoToTemp(
 			result.data.videoUrl,
@@ -617,12 +872,14 @@ video.post("/convert", async (c) => {
 			...getVideoCapacitySnapshot(),
 		});
 
+		setRequestIdleTimeout(c.env, c.req.raw, getIdleTimeoutSeconds());
 		return await createVideoDownloadResponse(
 			outputTempFile,
 			[inputTempFile, outputTempFile],
 			slot.release,
 		);
 	} catch (err) {
+		setRequestIdleTimeout(c.env, c.req.raw, getIdleTimeoutSeconds());
 		slot?.release();
 		await cleanupTempFiles([outputTempFile, inputTempFile]);
 		logVideoEvent("video_convert_failed", {
@@ -675,7 +932,10 @@ video.on("POST", ["/process", "/import"], async (c) => {
 	const body = await c.req.json();
 	const result = (
 		c.req.path.endsWith("/import")
-			? processSchema.extend({ sourcePresignedUrl: z.string().url() })
+			? processSchema.refine(
+					(input) => input.sourcePresignedUrl || input.sourceUpload,
+					{ message: "An original video upload target is required" },
+				)
 			: processSchema
 	).safeParse(body);
 
@@ -690,12 +950,38 @@ video.on("POST", ["/process", "/import"], async (c) => {
 		);
 	}
 
+	if (
+		result.data.existingOutput &&
+		(result.data.sourceUpload ||
+			result.data.sourcePresignedUrl ||
+			result.data.outputUpload ||
+			result.data.maxImportBytes !== LOOM_IMPORT_MAX_BYTES)
+	) {
+		return c.json(
+			{
+				error: "Existing output cannot be combined with upload targets",
+				code: "INVALID_REQUEST",
+			},
+			400,
+		);
+	}
 	const capacity = getVideoCapacitySnapshot();
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{ ...getBusyResponseBody(capacity), details: DRAINING_DETAILS },
+			503,
+		);
+	}
 	const bulkCapacityReached =
 		result.data.priority === "bulk" &&
 		capacity.effectiveMaxVideoProcesses > 1 &&
 		capacity.activeVideoProcesses >= capacity.effectiveMaxVideoProcesses - 1;
-	if (bulkCapacityReached || !canAcceptNewVideoProcess()) {
+	if (
+		bulkCapacityReached ||
+		!canAcceptNewVideoProcess() ||
+		(result.data.infra === true && !canAcceptNewInfraVideoProcess(false))
+	) {
 		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
 		return c.json(getBusyResponseBody(capacity), 503);
 	}
@@ -713,40 +999,216 @@ video.on("POST", ["/process", "/import"], async (c) => {
 
 	const jobId = generateJobId();
 	const job = createJob(jobId, videoId, userId, webhookUrl, webhookSecret);
+	if (result.data.infra === true) job.infraMp4 = true;
 
-	withMediaTransfers(32 * 1024 ** 3, () =>
-		processVideoAsync(
-			job.jobId,
-			videoUrl,
-			outputPresignedUrl,
-			thumbnailPresignedUrl,
-			previewGifPresignedUrl,
-			result.data,
-		),
-	).catch((err) => {
-		console.error(
-			`[video/process] Async processing error for job ${jobId}:`,
-			err,
-		);
-		const currentJob = getJob(jobId);
-		if (
-			currentJob &&
-			currentJob.phase !== "error" &&
-			currentJob.phase !== "complete" &&
-			currentJob.phase !== "cancelled"
-		) {
-			updateJob(jobId, {
-				phase: "error",
-				error: err instanceof Error ? err.message : String(err),
-				message: "Processing failed (unhandled)",
-			});
-		}
-	});
+	void trackBackgroundTask(
+		withMediaTransfers(32 * 1024 ** 3, () =>
+			processVideoAsync(
+				job.jobId,
+				videoUrl,
+				outputPresignedUrl,
+				thumbnailPresignedUrl,
+				previewGifPresignedUrl,
+				result.data,
+			),
+		).catch((err) => {
+			console.error(
+				`[video/process] Async processing error for job ${jobId}:`,
+				err,
+			);
+			const currentJob = getJob(jobId);
+			if (
+				currentJob &&
+				currentJob.phase !== "error" &&
+				currentJob.phase !== "complete" &&
+				currentJob.phase !== "cancelled"
+			) {
+				updateJob(jobId, {
+					phase: "error",
+					error: err instanceof Error ? err.message : String(err),
+					message: "Processing failed (unhandled)",
+				});
+			}
+		}),
+	);
 
 	return c.json({
 		jobId,
 		status: "queued",
 		message: "Video processing started",
+	});
+});
+
+const DEFAULT_MAX_PREFETCHES = 8;
+const PREFETCH_DRAIN_CHECK_MS = 1_000;
+interface ActivePrefetch {
+	controller: AbortController;
+	sourceComplete: boolean;
+}
+const activePrefetches = new Set<ActivePrefetch>();
+let prefetchDrainWatch: ReturnType<typeof setInterval> | undefined;
+
+export function maxPrefetchesFromEnv(
+	env: Record<string, string | undefined> = process.env,
+): number {
+	const value = Number.parseInt(env.MEDIA_SERVER_MAX_PREFETCHES ?? "", 10);
+	return Number.isFinite(value) && value >= 0 ? value : DEFAULT_MAX_PREFETCHES;
+}
+
+// A prefetch runs as long as the recording it follows, so it is not one of the
+// tasks a shutdown waits for: draining cancels every prefetch. A worker with no
+// room for another job cancels the ones still following a recording, which are
+// the long-running ones; a prefetch that has its whole upload is about to be
+// taken by its own job and is left to finish.
+export function prefetchesToCancel<T extends { sourceComplete: boolean }>(
+	prefetches: Iterable<T>,
+	worker: { draining: boolean; full: boolean },
+): T[] {
+	return [...prefetches].filter(
+		(prefetch) => worker.draining || (worker.full && !prefetch.sourceComplete),
+	);
+}
+
+function watchPrefetches() {
+	if (prefetchDrainWatch) return;
+	prefetchDrainWatch = setInterval(() => {
+		for (const prefetch of prefetchesToCancel(activePrefetches, {
+			draining: isDraining(),
+			full: !canAcceptNewVideoProcess(),
+		}))
+			prefetch.controller.abort();
+		if (activePrefetches.size === 0) {
+			clearInterval(prefetchDrainWatch);
+			prefetchDrainWatch = undefined;
+		}
+	}, PREFETCH_DRAIN_CHECK_MS);
+}
+
+video.post("/prefetch", async (c) => {
+	if (!validateMediaServerSecret(c)) {
+		return c.json({ error: "Unauthorized" }, 401);
+	}
+	const parsed = prefetchRequestSchema.safeParse(await c.req.json());
+	if (!parsed.success) {
+		return c.json({ error: "Invalid request", code: "INVALID_REQUEST" }, 400);
+	}
+	if (
+		isDraining() ||
+		!canAcceptNewVideoProcess() ||
+		activePrefetches.size >= maxPrefetchesFromEnv()
+	) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json({ error: "Prefetch capacity reached", code: "BUSY" }, 503);
+	}
+	const request = parsed.data;
+	const prefetch: ActivePrefetch = {
+		controller: new AbortController(),
+		sourceComplete: false,
+	};
+	activePrefetches.add(prefetch);
+	watchPrefetches();
+	void runProgressivePrefetch(request, prefetch.controller.signal, {
+		onSourceComplete: () => {
+			prefetch.sourceComplete = true;
+		},
+	})
+		.then((result) => {
+			logVideoEvent("video_prefetch_finished", {
+				videoId: request.videoId,
+				...result,
+			});
+		})
+		.catch((error: unknown) => {
+			logVideoEvent("video_prefetch_finished", {
+				videoId: request.videoId,
+				outcome: "failed",
+				reason: logReason(error),
+			});
+		})
+		.finally(() => {
+			activePrefetches.delete(prefetch);
+		});
+	return c.json({ accepted: true }, 202);
+});
+
+video.post("/ladder", async (c) => {
+	if (!validateMediaServerSecret(c)) {
+		return c.json({ error: "Unauthorized" }, 401);
+	}
+
+	let body: unknown;
+	try {
+		body = await c.req.json();
+	} catch {
+		return c.json({ error: "Invalid request", code: "INVALID_REQUEST" }, 400);
+	}
+	const result = ladderSchema.safeParse(body);
+	if (!result.success) {
+		return c.json(
+			{
+				error: "Invalid request",
+				code: "INVALID_REQUEST",
+				details: result.error.message,
+			},
+			400,
+		);
+	}
+
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{
+				...getBusyResponseBody(getVideoCapacitySnapshot()),
+				details: DRAINING_DETAILS,
+			},
+			503,
+		);
+	}
+	const infraHeavyLadder =
+		result.data.infra === true &&
+		(result.data.maxTier === "1440p" || result.data.maxTier === "2160p");
+	if (
+		!canAcceptNewVideoProcess() ||
+		(result.data.infra === true &&
+			!canAcceptNewInfraVideoProcess(
+				infraHeavyLadder,
+				result.data.range !== undefined,
+			))
+	) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(getBusyResponseBody(getVideoCapacitySnapshot()), 503);
+	}
+
+	const { videoId, userId, webhookUrl, webhookSecret } = result.data;
+	const jobId = generateJobId();
+	const job = createJob(jobId, videoId, userId, webhookUrl, webhookSecret);
+	if (infraHeavyLadder) job.infraHeavyLadder = true;
+
+	void trackBackgroundTask(
+		withMediaTransfers(32 * 1024 ** 3, () =>
+			encodeLadderAsync(job.jobId, result.data),
+		).catch((err) => {
+			console.error(`[video/ladder] Async error for job ${jobId}:`, err);
+			const currentJob = getJob(jobId);
+			if (
+				currentJob &&
+				currentJob.phase !== "error" &&
+				currentJob.phase !== "complete" &&
+				currentJob.phase !== "cancelled"
+			) {
+				updateJob(jobId, {
+					phase: "error",
+					error: err instanceof Error ? err.message : String(err),
+					message: "Encoding failed (unhandled)",
+				});
+			}
+		}),
+	);
+
+	return c.json({
+		jobId,
+		status: "queued",
+		message: "Ladder encoding started",
 	});
 });
 
@@ -774,6 +1236,17 @@ video.post("/edit", async (c) => {
 		);
 	}
 
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{
+				...getBusyResponseBody(getVideoCapacitySnapshot()),
+				details: DRAINING_DETAILS,
+			},
+			503,
+		);
+	}
+
 	if (!canAcceptNewVideoProcess()) {
 		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
 		return c.json(getBusyResponseBody(getVideoCapacitySnapshot()), 503);
@@ -793,31 +1266,33 @@ video.post("/edit", async (c) => {
 	const jobId = generateJobId();
 	const job = createJob(jobId, videoId, userId, webhookUrl, webhookSecret);
 
-	withMediaTransfers(32 * 1024 ** 3, () =>
-		editVideoAsync(
-			job.jobId,
-			sourceUrl,
-			outputPresignedUrl,
-			thumbnailPresignedUrl,
-			previewGifPresignedUrl,
-			result.data,
-		),
-	).catch((err) => {
-		console.error(`[video/edit] Async edit error for job ${jobId}:`, err);
-		const currentJob = getJob(jobId);
-		if (
-			currentJob &&
-			currentJob.phase !== "error" &&
-			currentJob.phase !== "complete" &&
-			currentJob.phase !== "cancelled"
-		) {
-			updateJob(jobId, {
-				phase: "error",
-				error: err instanceof Error ? err.message : String(err),
-				message: "Edit failed (unhandled)",
-			});
-		}
-	});
+	void trackBackgroundTask(
+		withMediaTransfers(32 * 1024 ** 3, () =>
+			editVideoAsync(
+				job.jobId,
+				sourceUrl,
+				outputPresignedUrl,
+				thumbnailPresignedUrl,
+				previewGifPresignedUrl,
+				result.data,
+			),
+		).catch((err) => {
+			console.error(`[video/edit] Async edit error for job ${jobId}:`, err);
+			const currentJob = getJob(jobId);
+			if (
+				currentJob &&
+				currentJob.phase !== "error" &&
+				currentJob.phase !== "complete" &&
+				currentJob.phase !== "cancelled"
+			) {
+				updateJob(jobId, {
+					phase: "error",
+					error: err instanceof Error ? err.message : String(err),
+					message: "Edit failed (unhandled)",
+				});
+			}
+		}),
+	);
 
 	return c.json({
 		jobId,
@@ -918,14 +1393,7 @@ async function processWithResilientRetry(
 	outputFile: TempFileHandle;
 	lastResortRepairFile: TempFileHandle | null;
 }> {
-	const processOptions = {
-		maxWidth: options.maxWidth,
-		maxHeight: options.maxHeight,
-		crf: options.crf,
-		preset: options.preset,
-		remuxOnly: options.remuxOnly,
-		normalizeH264Level: options.normalizeH264Level,
-	};
+	const processOptions = processVideoOptionsFor(options);
 
 	const onProgress = (progress: number, message: string) => {
 		const scaledProgress = 10 + progress * 0.7;
@@ -962,6 +1430,11 @@ async function processWithResilientRetry(
 				progress: 10,
 				message: "Retrying with error recovery...",
 			});
+			extendJobLifetimeForWork(
+				jobId,
+				getProcessTimeoutMs(metadata.duration, PROCESS_TIMEOUT_MS),
+				metadata.fileSize,
+			);
 
 			try {
 				const outputFile = await processVideo(
@@ -987,6 +1460,11 @@ async function processWithResilientRetry(
 				progress: 10,
 				message: "Attempting full repair...",
 			});
+			extendJobLifetimeForWork(
+				jobId,
+				getProcessTimeoutMs(metadata.duration, PROCESS_TIMEOUT_MS),
+				metadata.fileSize,
+			);
 
 			let lastResortRepairFile: TempFileHandle | null = null;
 			try {
@@ -1031,15 +1509,30 @@ async function generateAndUploadPreviewGif(
 ): Promise<void> {
 	if (!previewGifPresignedUrl) return;
 
-	let previewGifFile: TempFileHandle | null = null;
-
+	const render = generatePreviewGif(inputPath, duration, {}, abortSignal);
 	try {
-		previewGifFile = await generatePreviewGif(
-			inputPath,
-			duration,
-			{},
+		await uploadRenderedPreviewGif(
+			render,
+			previewGifPresignedUrl,
 			abortSignal,
+			logPrefix,
 		);
+	} finally {
+		await render.then(
+			(gif) => gif.cleanup(),
+			() => {},
+		);
+	}
+}
+
+async function uploadRenderedPreviewGif(
+	render: Promise<TempFileHandle>,
+	previewGifPresignedUrl: string,
+	abortSignal: AbortSignal | undefined,
+	logPrefix: string,
+): Promise<void> {
+	try {
+		const previewGifFile = await render;
 		await uploadFileToS3(
 			previewGifFile.path,
 			previewGifPresignedUrl,
@@ -1053,8 +1546,6 @@ async function generateAndUploadPreviewGif(
 				: new Error("Preview GIF generation aborted");
 		}
 		console.warn(`[${logPrefix}] Preview GIF generation failed:`, previewErr);
-	} finally {
-		await previewGifFile?.cleanup();
 	}
 }
 
@@ -1074,21 +1565,25 @@ function isDurationClose(actual: number, expected: number) {
 	);
 }
 
-async function waitForVerificationRetry(attempt: number) {
-	await new Promise((resolve) =>
-		setTimeout(resolve, UPLOAD_VERIFICATION_RETRY_MS * (attempt + 1)),
-	);
+async function waitForVerificationRetry(
+	attempt: number,
+	abortSignal?: AbortSignal,
+) {
+	await Bun.sleep(UPLOAD_VERIFICATION_RETRY_MS * (attempt + 1));
+	abortSignal?.throwIfAborted();
 }
 
 async function verifyUploadedVideo(
 	outputVerificationUrl: string | undefined,
 	expectedMetadata: VideoMetadata,
+	abortSignal?: AbortSignal,
 ) {
 	if (!outputVerificationUrl) return;
 
 	let lastError: Error | undefined;
 
 	for (let attempt = 0; attempt < UPLOAD_VERIFICATION_ATTEMPTS; attempt++) {
+		abortSignal?.throwIfAborted();
 		try {
 			const actualMetadata = await probeVideo(outputVerificationUrl);
 			if (isDurationClose(actualMetadata.duration, expectedMetadata.duration)) {
@@ -1103,11 +1598,158 @@ async function verifyUploadedVideo(
 		}
 
 		if (attempt < UPLOAD_VERIFICATION_ATTEMPTS - 1) {
-			await waitForVerificationRetry(attempt);
+			await waitForVerificationRetry(attempt, abortSignal);
 		}
 	}
 
 	throw lastError ?? new Error("Uploaded video verification failed");
+}
+
+async function encodeLadderAsync(
+	jobId: string,
+	options: z.infer<typeof ladderSchema>,
+): Promise<void> {
+	if (!getJob(jobId)) return;
+
+	const abortController = new AbortController();
+	const signal = abortController.signal;
+	updateJob(jobId, { abortController });
+	let inputTempFile: TempFileHandle | null = null;
+	let cleanupLadder: (() => Promise<void>) | null = null;
+
+	try {
+		updateJob(jobId, {
+			phase: "downloading",
+			progress: 0,
+			message: "Downloading source video...",
+		});
+		const downloadingJob = getJob(jobId);
+		if (downloadingJob) void sendWebhook(downloadingJob);
+
+		const input = await withJobHeartbeat(jobId, () =>
+			downloadVideoToTemp(options.videoUrl, options.inputExtension, signal),
+		);
+		inputTempFile = input;
+		updateJob(jobId, { inputTempFile: input });
+
+		updateJob(jobId, {
+			phase: "probing",
+			progress: 5,
+			message: "Analyzing source video...",
+		});
+		const metadata = await withJobHeartbeat(jobId, () =>
+			probeVideoFile(input.path),
+		);
+		signal.throwIfAborted();
+		updateJob(jobId, { metadata });
+		extendJobLifetimeForWork(
+			jobId,
+			getProcessTimeoutMs(metadata.duration, PROCESS_TIMEOUT_MS),
+			metadata.fileSize,
+		);
+
+		updateJob(jobId, {
+			phase: "processing",
+			progress: 10,
+			message: "Encoding renditions...",
+		});
+		const processingJob = getJob(jobId);
+		if (processingJob) void sendWebhook(processingJob);
+
+		const ladder = await withJobHeartbeat(jobId, () =>
+			encodeHlsLadder(
+				input.path,
+				metadata,
+				{
+					maxTier: options.maxTier,
+					range: options.range,
+					includeAudio: options.includeAudio,
+				},
+				(progress, message) => {
+					updateJob(jobId, {
+						progress: Math.min(80, 10 + progress * 0.7),
+						message,
+					});
+				},
+				signal,
+			),
+		);
+		cleanupLadder = ladder.cleanup;
+
+		const missing = ladder.files.filter((file) => !options.uploads[file.name]);
+		if (missing.length > 0) {
+			throw new Error(
+				`No upload target for ${missing.map((file) => file.name).join(", ")}`,
+			);
+		}
+
+		updateJob(jobId, {
+			phase: "uploading",
+			progress: 80,
+			message: "Uploading renditions...",
+		});
+		const uploadingJob = getJob(jobId);
+		if (uploadingJob) void sendWebhook(uploadingJob);
+
+		await withJobHeartbeat(jobId, async () => {
+			const uploadsStopped = new AbortController();
+			const uploadSignal = AbortSignal.any([signal, uploadsStopped.signal]);
+			const uploads = ladder.files.map((file) =>
+				uploadFileToS3(
+					file.path,
+					options.uploads[file.name] as string,
+					file.contentType,
+					uploadSignal,
+				).catch((error) => {
+					uploadsStopped.abort();
+					throw error;
+				}),
+			);
+			const posterUrl = options.thumbnailPresignedUrl;
+			const poster = posterUrl
+				? generateThumbnail(
+						ladder.poster.path,
+						ladder.poster.durationSeconds,
+						posterThumbnailOptions(options.infra),
+						uploadSignal,
+					)
+						.then((image) =>
+							uploadToS3(image, posterUrl, "image/jpeg", uploadSignal),
+						)
+						.catch((error) => {
+							uploadsStopped.abort();
+							throw error;
+						})
+				: null;
+			const failed = (await Promise.allSettled([...uploads, poster])).find(
+				(upload) => upload.status === "rejected",
+			);
+			if (failed?.status === "rejected") throw failed.reason;
+		});
+		signal.throwIfAborted();
+
+		updateJob(jobId, {
+			phase: "complete",
+			progress: 100,
+			message: "Encoding complete",
+			ladder: ladder.result,
+		});
+		const completedJob = getJob(jobId);
+		if (completedJob) await sendWebhook(completedJob);
+	} catch (err) {
+		if (!signal.aborted) {
+			console.error(`[video/ladder] Error encoding job ${jobId}:`, err);
+		}
+		const updatedJob = updateJob(jobId, {
+			phase: "error",
+			error: err instanceof Error ? err.message : String(err),
+			message: "Encoding failed",
+		});
+		if (updatedJob) await sendWebhook(updatedJob);
+	} finally {
+		await cleanupLadder?.();
+		await cleanupTempFiles([inputTempFile]);
+	}
 }
 
 async function editVideoAsync(
@@ -1123,7 +1765,10 @@ async function editVideoAsync(
 	}
 
 	const abortController = new AbortController();
+	const signal = abortController.signal;
 	updateJob(jobId, { abortController });
+	let inputTempFile: TempFileHandle | null = null;
+	let outputTempFile: TempFileHandle | null = null;
 
 	try {
 		updateJob(jobId, {
@@ -1136,10 +1781,11 @@ async function editVideoAsync(
 			await sendWebhook(downloadingJob);
 		}
 
-		const inputTempFile = await withJobHeartbeat(jobId, () =>
-			downloadVideoToTemp(sourceUrl, ".mp4", abortController.signal),
+		const input = await withJobHeartbeat(jobId, () =>
+			downloadVideoToTemp(sourceUrl, ".mp4", signal),
 		);
-		updateJob(jobId, { inputTempFile });
+		inputTempFile = input;
+		updateJob(jobId, { inputTempFile: input });
 
 		updateJob(jobId, {
 			phase: "probing",
@@ -1151,7 +1797,15 @@ async function editVideoAsync(
 			await sendWebhook(probingJob);
 		}
 
-		const sourceMetadata = await probeVideoFile(inputTempFile.path);
+		const sourceMetadata = await withJobHeartbeat(jobId, () =>
+			probeVideoFile(input.path),
+		);
+		signal.throwIfAborted();
+		extendJobLifetimeForWork(
+			jobId,
+			getEditRenderTimeoutMs(options.keepRanges),
+			sourceMetadata.fileSize,
+		);
 
 		updateJob(jobId, {
 			phase: "processing",
@@ -1163,12 +1817,12 @@ async function editVideoAsync(
 			await sendWebhook(processingJob);
 		}
 
-		const outputTempFile = await withJobHeartbeat(jobId, () =>
+		const output = await withJobHeartbeat(jobId, () =>
 			renderEditedVideo({
-				inputPath: inputTempFile.path,
+				inputPath: input.path,
 				keepRanges: options.keepRanges,
 				metadata: sourceMetadata,
-				abortSignal: abortController.signal,
+				abortSignal: signal,
 				onProgress: (progress, message) => {
 					updateJob(jobId, {
 						progress: Math.min(80, 10 + progress * 0.9),
@@ -1186,9 +1840,13 @@ async function editVideoAsync(
 				},
 			}),
 		);
-		updateJob(jobId, { outputTempFile });
+		outputTempFile = output;
+		updateJob(jobId, { outputTempFile: output });
 
-		const outputMetadata = await probeVideoFile(outputTempFile.path);
+		const outputMetadata = await withJobHeartbeat(jobId, () =>
+			probeVideoFile(output.path),
+		);
+		signal.throwIfAborted();
 		updateJob(jobId, { metadata: outputMetadata });
 
 		updateJob(jobId, {
@@ -1201,8 +1859,19 @@ async function editVideoAsync(
 			await sendWebhook(uploadingJob);
 		}
 
-		await uploadFileToS3(outputTempFile.path, outputPresignedUrl, "video/mp4");
-		await verifyUploadedVideo(options.outputVerificationUrl, outputMetadata);
+		await withJobHeartbeat(jobId, async () => {
+			await uploadFileToS3(
+				output.path,
+				outputPresignedUrl,
+				"video/mp4",
+				signal,
+			);
+			await verifyUploadedVideo(
+				options.outputVerificationUrl,
+				outputMetadata,
+				signal,
+			);
+		});
 
 		if (thumbnailPresignedUrl || previewGifPresignedUrl) {
 			updateJob(jobId, {
@@ -1216,21 +1885,31 @@ async function editVideoAsync(
 			}
 		}
 
-		if (thumbnailPresignedUrl) {
-			const thumbnailData = await generateThumbnail(
-				outputTempFile.path,
-				outputMetadata.duration,
-			);
-			await uploadToS3(thumbnailData, thumbnailPresignedUrl, "image/jpeg");
-		}
+		await withJobHeartbeat(jobId, async () => {
+			if (thumbnailPresignedUrl) {
+				const thumbnailData = await generateThumbnail(
+					output.path,
+					outputMetadata.duration,
+					{},
+					signal,
+				);
+				await uploadToS3(
+					thumbnailData,
+					thumbnailPresignedUrl,
+					"image/jpeg",
+					signal,
+				);
+			}
 
-		await generateAndUploadPreviewGif(
-			outputTempFile.path,
-			outputMetadata.duration,
-			previewGifPresignedUrl,
-			abortController.signal,
-			"video/edit",
-		);
+			await generateAndUploadPreviewGif(
+				output.path,
+				outputMetadata.duration,
+				previewGifPresignedUrl,
+				signal,
+				"video/edit",
+			);
+		});
+		signal.throwIfAborted();
 
 		updateJob(jobId, {
 			phase: "complete",
@@ -1241,13 +1920,10 @@ async function editVideoAsync(
 		if (completedJob) {
 			await sendWebhook(completedJob);
 		}
-
-		await inputTempFile.cleanup();
-		await outputTempFile.cleanup();
-
-		setTimeout(() => deleteJob(jobId), 5 * 60 * 1000);
 	} catch (err) {
-		console.error(`[video/edit] Error editing job ${jobId}:`, err);
+		if (!signal.aborted) {
+			console.error(`[video/edit] Error editing job ${jobId}:`, err);
+		}
 
 		const updatedJob = updateJob(jobId, {
 			phase: "error",
@@ -1255,21 +1931,11 @@ async function editVideoAsync(
 			message: "Edit failed",
 		});
 
-		try {
-			if (updatedJob) {
-				await sendWebhook(updatedJob);
-			}
-		} finally {
-			const currentJob = getJob(jobId);
-			if (currentJob) {
-				await Promise.allSettled([
-					currentJob.inputTempFile?.cleanup(),
-					currentJob.outputTempFile?.cleanup(),
-				]);
-			}
-
-			setTimeout(() => deleteJob(jobId), 5 * 60 * 1000);
+		if (updatedJob) {
+			await sendWebhook(updatedJob);
 		}
+	} finally {
+		await cleanupTempFiles([inputTempFile, outputTempFile]);
 	}
 }
 
@@ -1287,10 +1953,41 @@ async function processVideoAsync(
 	}
 
 	const abortController = new AbortController();
+	const signal = abortController.signal;
 	updateJob(jobId, { abortController });
 
+	let inputTempFile: TempFileHandle | null = null;
+	let outputTempFile: TempFileHandle | null = null;
 	let repairedTempFile: TempFileHandle | null = null;
 	let lastResortRepairFile: TempFileHandle | null = null;
+	let sourceUploaded = false;
+	let outputUploaded = false;
+	let sourceValidation: Promise<boolean> = Promise.resolve(false);
+	const validationStopped = new AbortController();
+	const validationSkipped = new AbortController();
+	const sourceRejected = new AbortController();
+	const abortPendingUploads = async () => {
+		const targets = [
+			!sourceUploaded ? options.sourceUpload : undefined,
+			!outputUploaded ? options.outputUpload : undefined,
+		].filter((target): target is StorageUploadTarget => target !== undefined);
+		await Promise.all(
+			targets.map((target) =>
+				abortStorageUploadTarget(target).catch((error) => {
+					console.warn("Loom multipart cleanup failed", error);
+				}),
+			),
+		);
+	};
+
+	const timing = {
+		startedAt: performance.now(),
+		downloadedAt: 0,
+		probedAt: 0,
+		processedAt: 0,
+	};
+	let prefetchOutcome: SpeculativeOutcome | undefined;
+	let prefetchWaitMs: number | undefined;
 
 	try {
 		updateJob(jobId, {
@@ -1298,51 +1995,132 @@ async function processVideoAsync(
 			progress: 0,
 			message: "Downloading video...",
 		});
-		await sendWebhook(job);
+		// Progress webhooks only update the upload row, so don't wait on cap.so between stages. sendWebhook keeps one
+		// delivery in flight per job and always sends the latest state, so the awaited terminal webhook still lands last.
+		void sendWebhook(job);
 
-		const inputTempFile = await withJobHeartbeat(jobId, () =>
+		const input = await withJobHeartbeat(jobId, () =>
 			downloadVideoToTemp(
-				videoUrl,
+				options.existingOutput?.url ?? videoUrl,
 				options.inputExtension,
-				abortController.signal,
+				signal,
+				options.maxImportBytes,
 			),
 		);
-		updateJob(jobId, { inputTempFile });
+		inputTempFile = input;
+		timing.downloadedAt = performance.now();
+		updateJob(jobId, { inputTempFile: input });
+		if (options.existingOutput) {
+			const existing = options.existingOutput;
+			await withJobHeartbeat(jobId, async () => {
+				await verifyRecording(input.path, {
+					requireAudio: false,
+					allowObservedDuration: true,
+					abortSignal: signal,
+				});
+				await verifyRemoteRecordingBytes(existing.url, {
+					expectedObjectIdentity: existing.objectIdentity,
+					expectedFileSize: existing.fileSize,
+					expectedSha256: await hashRecordingFile(input.path, signal),
+					abortSignal: signal,
+				});
+			});
+		}
 
 		const sourcePresignedUrl = options.sourcePresignedUrl;
-		if (sourcePresignedUrl) {
+		if (sourcePresignedUrl || options.sourceUpload) {
 			updateJob(jobId, { message: "Saving original video..." });
-			await sendWebhook(job);
+			void sendWebhook(job);
 			await withJobHeartbeat(jobId, () =>
-				uploadFileToS3(
-					inputTempFile.path,
-					sourcePresignedUrl,
-					"video/mp4",
-					abortController.signal,
-				),
+				options.sourceUpload
+					? uploadFileToStorage(
+							input.path,
+							options.sourceUpload,
+							"video/mp4",
+							signal,
+						)
+					: uploadFileToS3(
+							input.path,
+							sourcePresignedUrl as string,
+							"video/mp4",
+							signal,
+						),
 			);
+			sourceUploaded = true;
 		}
 
 		const isWebm = isWebmInput(options.inputExtension);
+		// The strict decode only decides how a failure is reported and whether the output gets the recovery checks,
+		// so it runs beside the probe and transcode instead of in front of them. A source it rejects outright (no
+		// video, unreadable) stops the transcode and still fails the job with its own message.
+		const workSignal = AbortSignal.any([signal, sourceRejected.signal]);
+		if (isWebm && !options.importedOriginal) {
+			sourceValidation = withJobHeartbeat(jobId, () =>
+				validateVideoInput(
+					input.path,
+					AbortSignal.any([
+						signal,
+						validationStopped.signal,
+						validationSkipped.signal,
+					]),
+				),
+			).then(
+				(condition) => {
+					if (condition === "damaged")
+						console.warn("[video/process] Recovering damaged source frames", {
+							jobId,
+							videoId: options.videoId,
+						});
+					return condition === "damaged";
+				},
+				(error) => {
+					if (!validationSkipped.signal.aborted) sourceRejected.abort();
+					throw error;
+				},
+			);
+			sourceValidation.catch(() => {});
+		}
+		let recoveringDamagedSource = false;
+		const rejectUnrecoverableSource = async (
+			error: unknown,
+		): Promise<never> => {
+			recoveringDamagedSource = await sourceValidation;
+			if (recoveringDamagedSource && !signal.aborted && !isBusyError(error))
+				throw new Error(DAMAGED_INPUT_MESSAGE);
+			throw error;
+		};
 
 		updateJob(jobId, {
 			phase: "probing",
 			progress: 5,
 			message: "Analyzing video...",
 		});
-		await sendWebhook(job);
+		void sendWebhook(job);
 
-		const { metadata, repairedFile } = await probeWithRepairFallback(
-			inputTempFile.path,
-			isWebm,
-			abortController.signal,
-		);
+		const { metadata, repairedFile } = await withJobHeartbeat(jobId, () =>
+			options.existingOutput
+				? probeVideoFile(input.path).then((metadata) => ({
+						metadata,
+						repairedFile: null,
+					}))
+				: probeWithRepairFallback(input.path, isWebm, workSignal),
+		).catch(rejectUnrecoverableSource);
 		repairedTempFile = repairedFile;
+		signal.throwIfAborted();
+		timing.probedAt = performance.now();
 		updateJob(jobId, { metadata });
+		if (exceedsRequestedLength(metadata, options.maxOutputSeconds)) {
+			throw new Error(
+				`${LENGTH_LIMIT_ERROR_PREFIX}: the source runs longer than ${options.maxOutputSeconds} seconds`,
+			);
+		}
+		extendJobLifetimeForWork(
+			jobId,
+			getProcessTimeoutMs(metadata.duration, PROCESS_TIMEOUT_MS),
+			metadata.fileSize,
+		);
 
-		const processingInputPath = repairedFile
-			? repairedFile.path
-			: inputTempFile.path;
+		const processingInputPath = repairedFile ? repairedFile.path : input.path;
 
 		updateJob(jobId, {
 			phase: "processing",
@@ -1351,81 +2129,249 @@ async function processVideoAsync(
 				? "Processing repaired video..."
 				: "Processing video...",
 		});
-		await sendWebhook(job);
+		void sendWebhook(job);
 
-		const { outputFile: outputTempFile, lastResortRepairFile: lrrf } =
-			await processWithResilientRetry(
-				processingInputPath,
-				inputTempFile.path,
-				metadata,
-				options,
-				isWebm,
-				jobId,
-				abortController.signal,
+		const encodeOptions = options.maxOutputSeconds
+			? {
+					...options,
+					maxOutputSeconds: encodeCapForRequestedLength(
+						options.maxOutputSeconds,
+					),
+				}
+			: options;
+		const lookup = options.existingOutput ? undefined : options.prefetch;
+		const speculative = lookup
+			? await withJobHeartbeat(jobId, () =>
+					takeSpeculativeOutput({
+						lookup,
+						sourcePath: input.path,
+						processingInputPath,
+						metadata,
+						options: processVideoOptionsFor(encodeOptions),
+						signal: workSignal,
+					}),
+				).catch((error: unknown) => {
+					signal.throwIfAborted();
+					console.warn("[video/process] Prefetch lookup failed", {
+						jobId,
+						videoId: options.videoId,
+						reason: logReason(error),
+					});
+					return { outcome: "error" as const, output: null, waitedMs: 0 };
+				})
+			: null;
+		if (speculative) {
+			prefetchOutcome = speculative.outcome;
+			prefetchWaitMs = Math.round(speculative.waitedMs);
+		}
+		// The prefetch decoded these same bytes as strictly while they uploaded,
+		// so its verdict stands in for the decode this job started.
+		if (
+			speculative?.output &&
+			speculative.sourceCondition &&
+			isWebm &&
+			!options.importedOriginal
+		) {
+			validationSkipped.abort();
+			sourceValidation = Promise.resolve(
+				speculative.sourceCondition === "damaged",
 			);
-		lastResortRepairFile = lrrf;
-		updateJob(jobId, { outputTempFile });
+		}
+
+		const processed = options.existingOutput
+			? { outputFile: input, lastResortRepairFile: null }
+			: speculative?.output
+				? { outputFile: speculative.output, lastResortRepairFile: null }
+				: await processWithResilientRetry(
+						processingInputPath,
+						input.path,
+						metadata,
+						encodeOptions,
+						isWebm,
+						jobId,
+						workSignal,
+					).catch(rejectUnrecoverableSource);
+		outputTempFile = processed.outputFile;
+		lastResortRepairFile = processed.lastResortRepairFile;
+		const outputPath = processed.outputFile.path;
+		timing.processedAt = performance.now();
+		updateJob(jobId, { outputTempFile: processed.outputFile });
+		recoveringDamagedSource = await sourceValidation;
+		if (options.importedOriginal || recoveringDamagedSource) {
+			const recovered = await withJobHeartbeat(jobId, () =>
+				probeVideoFile(outputPath),
+			).catch(rejectUnrecoverableSource);
+			if (!isCompleteRecovery(recovered.duration, metadata.duration))
+				throw new Error(
+					options.importedOriginal
+						? "The imported original could not be fully recovered. The original has been preserved."
+						: DAMAGED_INPUT_MESSAGE,
+				);
+		}
+		if (recoveringDamagedSource) {
+			// The container duration is the longest track, so a recovered video or audio
+			// track that stops early hides behind the other one. Each track is compared on
+			// its own against the file that was transcoded; when that file cannot be read
+			// track by track, the container duration stands in for the video span.
+			const [source, recovered] = await withJobHeartbeat(jobId, () =>
+				Promise.all([
+					probeTrackSpans(processingInputPath).catch((error) => {
+						if (isBusyError(error)) throw error;
+						return null;
+					}),
+					probeTrackSpans(outputPath),
+				]),
+			).catch(rejectUnrecoverableSource);
+			const audioIncomplete =
+				source?.audio != null &&
+				!isCompleteRecovery(recovered.audio ?? 0, source.audio);
+			if (
+				!isCompleteRecovery(
+					recovered.video,
+					source?.video ?? metadata.duration,
+				) ||
+				audioIncomplete
+			)
+				throw new Error(DAMAGED_INPUT_MESSAGE);
+		}
+		// The encode stops just past the requested length, so an output that
+		// runs past it came from a source longer than its probe showed: it is
+		// refused, not published cut short.
+		if (options.maxOutputSeconds && !options.existingOutput) {
+			const output = await withJobHeartbeat(jobId, () =>
+				probeVideoFile(outputPath),
+			);
+			if (runsPastRequestedLength(output.duration, options.maxOutputSeconds))
+				throw new Error(
+					`${LENGTH_LIMIT_ERROR_PREFIX}: the source runs longer than ${options.maxOutputSeconds} seconds`,
+				);
+		}
+		if (
+			options.maxImportBytes &&
+			file(outputPath).size > options.maxImportBytes
+		) {
+			throw new Error("Loom imports are limited to 10 GB");
+		}
 
 		updateJob(jobId, {
 			phase: "uploading",
 			progress: 80,
 			message: "Uploading processed video...",
 		});
-		await sendWebhook(job);
+		void sendWebhook(job);
 
-		const uploadReceipt = await uploadFileToS3(
-			outputTempFile.path,
-			outputPresignedUrl,
-			"video/mp4",
-			abortController.signal,
-		);
-
-		if (thumbnailPresignedUrl || previewGifPresignedUrl) {
-			updateJob(jobId, {
-				phase: "generating_thumbnail",
-				progress: 90,
-				message: "Generating preview assets...",
-			});
-			await sendWebhook(job);
-		}
-
-		if (thumbnailPresignedUrl) {
-			// The uploaded MP4 has not been independently verified, so decode failures must still fail the job.
-			const thumbnailData = await generateThumbnail(
-				outputTempFile.path,
-				metadata.duration,
-				{},
-				abortController.signal,
+		// Previews only read the finished output, so render them while it uploads; they are still
+		// uploaded after the output, so a failed upload never leaves previews behind.
+		let uploadReceipt: StorageUploadReceipt;
+		const previewAbort = new AbortController();
+		const previewSignal = AbortSignal.any([signal, previewAbort.signal]);
+		const thumbnailRender = thumbnailPresignedUrl
+			? generateThumbnail(
+					outputPath,
+					metadata.duration,
+					posterThumbnailOptions(options.infra),
+					previewSignal,
+				)
+			: undefined;
+		const previewGifRender = previewGifPresignedUrl
+			? generatePreviewGif(outputPath, metadata.duration, {}, previewSignal)
+			: undefined;
+		thumbnailRender?.catch(() => {});
+		previewGifRender?.catch(() => {});
+		try {
+			uploadReceipt = await withJobHeartbeat(jobId, async () =>
+				options.existingOutput
+					? { objectIdentity: options.existingOutput.objectIdentity }
+					: options.outputUpload
+						? uploadFileToStorage(
+								outputPath,
+								options.outputUpload,
+								"video/mp4",
+								signal,
+							)
+						: uploadFileToS3(
+								outputPath,
+								outputPresignedUrl,
+								"video/mp4",
+								signal,
+							),
 			);
-			try {
-				await uploadToS3(
-					thumbnailData,
-					thumbnailPresignedUrl,
-					"image/jpeg",
-					abortController.signal,
-				);
-			} catch (error) {
-				abortController.signal.throwIfAborted();
-				console.warn(
-					`[video/process] Thumbnail upload failed for ${jobId}:`,
-					error,
-				);
-			}
-		}
+			outputUploaded = true;
 
-		await generateAndUploadPreviewGif(
-			outputTempFile.path,
-			metadata.duration,
-			previewGifPresignedUrl,
-			abortController.signal,
-			"video/process",
-		);
-		abortController.signal.throwIfAborted();
+			if (thumbnailPresignedUrl || previewGifPresignedUrl) {
+				updateJob(jobId, {
+					phase: "generating_thumbnail",
+					progress: 90,
+					message: "Generating preview assets...",
+				});
+				void sendWebhook(job);
+			}
+
+			await withJobHeartbeat(jobId, async () => {
+				if (thumbnailRender && thumbnailPresignedUrl) {
+					// Only the fully verified reuse path can finish without a decoded preview.
+					const thumbnailData = await thumbnailRender.catch((error) => {
+						signal.throwIfAborted();
+						if (!options.existingOutput) throw error;
+						console.warn(
+							"Verified Loom output preview could not be generated",
+							error,
+						);
+						return undefined;
+					});
+					try {
+						if (thumbnailData)
+							await uploadToS3(
+								thumbnailData,
+								thumbnailPresignedUrl,
+								"image/jpeg",
+								signal,
+							);
+					} catch (error) {
+						signal.throwIfAborted();
+						console.warn(
+							`[video/process] Thumbnail upload failed for ${jobId}:`,
+							error,
+						);
+					}
+				}
+
+				if (previewGifRender && previewGifPresignedUrl)
+					await uploadRenderedPreviewGif(
+						previewGifRender,
+						previewGifPresignedUrl,
+						signal,
+						"video/process",
+					);
+			});
+		} finally {
+			previewAbort.abort();
+			await Promise.allSettled([
+				thumbnailRender,
+				previewGifRender?.then((gif) => gif.cleanup()),
+			]);
+		}
+		signal.throwIfAborted();
 
 		updateJob(jobId, {
 			phase: "complete",
 			progress: 100,
 			message: "Processing complete",
+		});
+		const completedAt = performance.now();
+		logVideoEvent("video_process_completed", {
+			jobId,
+			videoId: options.videoId,
+			durationMs: Math.round(completedAt - timing.startedAt),
+			downloadMs: Math.round(timing.downloadedAt - timing.startedAt),
+			probeMs: Math.round(timing.probedAt - timing.downloadedAt),
+			processMs: Math.round(timing.processedAt - timing.probedAt),
+			finishMs: Math.round(completedAt - timing.processedAt),
+			progressiveArm: options.progressiveArm,
+			prefetch: prefetchOutcome,
+			prefetchWaitMs,
+			mediaSeconds: metadata.duration,
+			sourceBytes: metadata.fileSize,
 		});
 		const completedJob = getJob(jobId);
 		if (completedJob) {
@@ -1434,7 +2380,7 @@ async function processVideoAsync(
 
 		if (options.audioLevels)
 			await enhanceLocalRecording({
-				path: outputTempFile.path,
+				path: outputPath,
 				videoId: options.videoId,
 				userId: options.userId,
 				jobId,
@@ -1444,15 +2390,9 @@ async function processVideoAsync(
 				webhookUrl: options.webhookUrl,
 				webhookSecret: options.webhookSecret,
 			});
-
-		await inputTempFile.cleanup();
-		await outputTempFile.cleanup();
-		await repairedTempFile?.cleanup();
-		await lastResortRepairFile?.cleanup();
-
-		setTimeout(() => deleteJob(jobId), 5 * 60 * 1000);
 	} catch (err) {
-		if (!abortController.signal.aborted) {
+		await abortPendingUploads();
+		if (!signal.aborted) {
 			console.error(`[video/process] Error processing job ${jobId}:`, err);
 		}
 		const failedJob = getJob(jobId);
@@ -1462,7 +2402,7 @@ async function processVideoAsync(
 			failedJob.phase !== "cancelled" &&
 			failedJob.phase !== "error"
 		) {
-			const cancelled = abortController.signal.aborted;
+			const cancelled = signal.aborted;
 			const updatedJob = updateJob(jobId, {
 				phase: cancelled ? "cancelled" : "error",
 				error: cancelled
@@ -1476,22 +2416,56 @@ async function processVideoAsync(
 				await sendWebhook(updatedJob);
 			}
 		}
-
-		const currentJob = getJob(jobId);
-		if (currentJob) {
-			await currentJob.inputTempFile?.cleanup();
-			await currentJob.outputTempFile?.cleanup();
-		}
-		await repairedTempFile?.cleanup();
-		await lastResortRepairFile?.cleanup();
+	} finally {
+		validationStopped.abort();
+		await sourceValidation.catch(() => {});
+		await cleanupTempFiles([
+			inputTempFile,
+			outputTempFile,
+			repairedTempFile,
+			lastResortRepairFile,
+		]);
 	}
 }
 
 video.get("/process/:jobId/status", async (c) => {
+	if (!canReadStatus(c)) {
+		return c.json({ error: "Unauthorized" }, 401);
+	}
 	const jobId = c.req.param("jobId");
 	const job = getJob(jobId);
+	const accept = c.req.header("Accept");
+	const progressFor = hasMediaServerSecret(c)
+		? getJobProgress
+		: (current: NonNullable<ReturnType<typeof getJob>>) => {
+				const { jobId, phase, progress } = getJobProgress(current);
+				return { jobId, phase, progress };
+			};
 
 	if (!job) {
+		if (
+			hasMediaServerSecret(c) &&
+			!isPeerLookup(c.req.raw) &&
+			!accept?.includes("text/event-stream")
+		) {
+			const lookup = await lookUpJobOnPeers(
+				`/video/process/${encodeURIComponent(jobId)}/status`,
+				"GET",
+			);
+			if (lookup.found) return lookup.found;
+			if (lookup.outcome === "unavailable") {
+				c.header("Retry-After", PEER_LOOKUP_RETRY_AFTER_SECONDS.toString());
+				return c.json(
+					{
+						error: "Could not ask every media server about this job",
+						code: "PEER_LOOKUP_FAILED",
+						instanceId: getInstanceId(),
+						pid: process.pid,
+					},
+					503,
+				);
+			}
+		}
 		return c.json(
 			{
 				error: "Job not found",
@@ -1502,8 +2476,6 @@ video.get("/process/:jobId/status", async (c) => {
 			404,
 		);
 	}
-
-	const accept = c.req.header("Accept");
 
 	if (accept?.includes("text/event-stream")) {
 		const stream = new ReadableStream({
@@ -1522,7 +2494,7 @@ video.get("/process/:jobId/status", async (c) => {
 						return false;
 					}
 
-					const progress = getJobProgress(currentJob);
+					const progress = progressFor(currentJob);
 					controller.enqueue(
 						encoder.encode(`data: ${JSON.stringify(progress)}\n\n`),
 					);
@@ -1563,7 +2535,7 @@ video.get("/process/:jobId/status", async (c) => {
 		});
 	}
 
-	return c.json(getJobProgress(job));
+	return c.json(progressFor(job));
 });
 
 video.post("/process/:jobId/cancel", async (c) => {
@@ -1574,6 +2546,13 @@ video.post("/process/:jobId/cancel", async (c) => {
 	const job = getJob(jobId);
 
 	if (!job) {
+		if (!isPeerLookup(c.req.raw)) {
+			const owner = await findJobOnPeer(
+				`/video/process/${encodeURIComponent(jobId)}/cancel`,
+				"POST",
+			);
+			if (owner) return owner;
+		}
 		return c.json(
 			{
 				error: "Job not found",
@@ -1640,30 +2619,6 @@ video.post("/force-cleanup", (c) => {
 		message: `Force-cleaned ${cleaned} active jobs`,
 	});
 });
-
-const muxSegmentsOutputUploadSchema = z.discriminatedUnion("type", [
-	z.object({
-		type: z.literal("put"),
-		url: z.string().url(),
-		ifNoneMatch: z.literal("*").optional(),
-	}),
-	z.object({
-		type: z.literal("multipart"),
-		videoId: z.string(),
-		generation: z.string().min(1).max(200).optional(),
-		attemptId: z.string().min(1).max(200).optional(),
-		key: z.string().min(1),
-		uploadId: z.string().min(1),
-		partSize: z
-			.number()
-			.int()
-			.min(5 * 1024 * 1024),
-		signPartUrl: z.string().url(),
-		completeUrl: z.string().url(),
-		abortUrl: z.string().url(),
-		webhookSecret: z.string().optional(),
-	}),
-]);
 
 const strongObjectIdentitySchema = z
 	.string()
@@ -1838,6 +2793,16 @@ video.post("/verify-recording", async (c) => {
 			);
 		return c.json(recordingWorkerResponse(existing, ownerJobId));
 	}
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{
+				...getMuxBusyResponseBody(getVideoCapacitySnapshot()),
+				details: DRAINING_DETAILS,
+			},
+			503,
+		);
+	}
 	if (!canAcceptNewVideoProcess(body.processingPriority)) {
 		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
 		return c.json(getMuxBusyResponseBody(getVideoCapacitySnapshot()), 503);
@@ -1870,19 +2835,34 @@ video.post("/verify-recording", async (c) => {
 		deleteJob(jobId);
 		return c.json(recordingWorkerResponse(job, ownerJobId));
 	}
-	void withMediaTransfers(body.downloadBudgetBytes ?? body.fileSize * 3, () =>
-		verifyUploadedRecordingAsync(jobId, body),
-	).catch((error: unknown) => {
-		const current = getJob(jobId);
-		if (!current || ["complete", "error", "cancelled"].includes(current.phase))
-			return;
-		updateJob(jobId, {
-			phase: "error",
-			error: "Recording transfer could not complete",
-			errorCode: classifySourceError(error),
-		});
-		sendCurrentJobWebhook(jobId);
-	});
+	void trackBackgroundTask(
+		withMediaTransfers(body.downloadBudgetBytes ?? body.fileSize * 3, () =>
+			verifyUploadedRecordingAsync(jobId, body),
+		).catch((error: unknown) => {
+			const current = getJob(jobId);
+			if (
+				!current ||
+				["complete", "error", "cancelled"].includes(current.phase)
+			)
+				return;
+			const errorCode = classifySourceError(error);
+			logVideoEvent("recording_verification_failed", {
+				jobId,
+				videoId: body.videoId,
+				phase: "error",
+				errorCode,
+				retryable: errorCode === "processing-unavailable",
+				stage: "transfer",
+				reason: logReason(error),
+			});
+			updateJob(jobId, {
+				phase: "error",
+				error: "Recording transfer could not complete",
+				errorCode,
+			});
+			sendCurrentJobWebhook(jobId);
+		}),
+	);
 	return c.json(recordingWorkerResponse(job, jobId));
 });
 
@@ -1893,21 +2873,35 @@ async function verifyUploadedRecordingAsync(
 	const abortController = new AbortController();
 	if (!updateJob(jobId, { abortController, phase: "processing", progress: 0 }))
 		return;
+	let stage = "probe";
+	let cause: unknown;
+	let mismatch: Record<string, unknown> | undefined;
 	try {
 		const metadata = await probeVideo(body.videoUrl).catch((error: unknown) => {
 			if (error instanceof MediaTransferBudgetError) throw error;
+			cause = error;
 			throw new Error(RECORDING_VERIFICATION_RETRY_ERROR);
 		});
+		stage = "metadata";
 		if (
 			metadata.fileSize !== body.fileSize ||
 			(body.duration !== undefined &&
 				!isDurationClose(metadata.duration, body.duration)) ||
 			(body.requiredAudio && !metadata.audioCodec)
 		) {
+			mismatch = {
+				expectedFileSize: body.fileSize,
+				actualFileSize: metadata.fileSize,
+				expectedDuration: body.duration,
+				actualDuration: metadata.duration,
+				requiredAudio: body.requiredAudio,
+				audioCodec: metadata.audioCodec,
+			};
 			throw new Error(
 				"Uploaded recording does not match the completed local file",
 			);
 		}
+		stage = "decode";
 		if (
 			!beginRecordingVerification(
 				jobId,
@@ -1926,10 +2920,12 @@ async function verifyUploadedRecordingAsync(
 						body.sourceObjectIdentity ?? body.objectIdentity,
 					expectedFileSize: body.fileSize,
 					hashContent: Boolean(body.generation),
+					hashDecodedContent: false,
 					abortSignal: abortController.signal,
 				}),
 			),
 		);
+		stage = "identity";
 		if (verified.fileSize !== body.fileSize)
 			throw new Error("Verified recording size does not match the local file");
 		if (body.generation && !verified.remoteSha256)
@@ -1967,15 +2963,27 @@ async function verifyUploadedRecordingAsync(
 			(error instanceof Error &&
 				(error.message === VIDEO_MEMORY_PRESSURE_ERROR ||
 					error.message === RECORDING_VERIFICATION_RETRY_ERROR));
+		const phase =
+			!retryable && abortController.signal.aborted ? "cancelled" : "error";
+		const errorCode = retryable
+			? "processing-unavailable"
+			: classifySourceError(error);
+		logVideoEvent("recording_verification_failed", {
+			jobId,
+			videoId: body.videoId,
+			phase,
+			errorCode,
+			retryable: errorCode === "processing-unavailable",
+			stage,
+			reason: logReason(cause ?? error),
+			...(mismatch && { mismatch }),
+		});
 		updateJob(jobId, {
-			phase:
-				!retryable && abortController.signal.aborted ? "cancelled" : "error",
+			phase,
 			error: retryable
 				? RECORDING_VERIFICATION_RETRY_ERROR
 				: "Uploaded recording content could not be verified; retain the local recording",
-			errorCode: retryable
-				? "processing-unavailable"
-				: classifySourceError(error),
+			errorCode,
 		});
 	}
 	const job = getJob(jobId);
@@ -2006,7 +3014,7 @@ const muxSegmentsSchema = z
 		videoId: z.string(),
 		userId: z.string(),
 		outputPresignedUrl: z.string().url().optional(),
-		outputUpload: muxSegmentsOutputUploadSchema.optional(),
+		outputUpload: storageUploadSchema.optional(),
 		thumbnailPresignedUrl: z.string().url().optional(),
 		previewGifPresignedUrl: z.string().url().optional(),
 		webhookUrl: z.string().url().optional(),
@@ -2015,6 +3023,7 @@ const muxSegmentsSchema = z
 		videoSegmentUrls: z.array(z.string().url()),
 		audioInitUrl: z.string().url().optional(),
 		audioSegmentUrls: z.array(z.string().url()).optional(),
+		preverifiedRunUrls: z.array(z.string().url()).max(4_096).optional(),
 	})
 	.refine((body) => body.outputPresignedUrl || body.outputUpload, {
 		message: "outputPresignedUrl or outputUpload is required",
@@ -2107,6 +3116,7 @@ type MuxContext = Pick<
 	| "sourceObjects"
 	| "requiredAudio"
 	| "audioLevels"
+	| "preverifiedRunUrls"
 >;
 
 function getMuxSegmentsOutputUpload(
@@ -2167,6 +3177,17 @@ video.post("/mux-segments", async (c) => {
 		});
 	}
 
+	if (isDraining()) {
+		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
+		return c.json(
+			{
+				...getMuxBusyResponseBody(getVideoCapacitySnapshot()),
+				details: DRAINING_DETAILS,
+			},
+			503,
+		);
+	}
+
 	if (!canAcceptNewVideoProcess(body.data.processingPriority)) {
 		c.header("Retry-After", VIDEO_BUSY_RETRY_AFTER_SECONDS.toString());
 		return c.json(getMuxBusyResponseBody(getVideoCapacitySnapshot()), 503);
@@ -2208,36 +3229,38 @@ video.post("/mux-segments", async (c) => {
 		});
 	}
 
-	withMediaTransfers(body.data.downloadBudgetBytes ?? 32 * 1024 ** 3, () =>
-		muxSegmentsAsync(
-			jobId,
-			videoId,
-			outputUpload,
-			thumbnailPresignedUrl,
-			previewGifPresignedUrl,
-			videoInitUrl,
-			videoSegUrls,
-			audioInitUrl ?? null,
-			audioSegUrls ?? null,
-			body.data.outputVerificationUrl,
-			body.data,
-		),
-	).catch((err) => {
-		console.error(`[mux-segments] Async mux error for job ${jobId}:`, err);
-		const currentJob = getJob(jobId);
-		if (
-			currentJob &&
-			currentJob.phase !== "error" &&
-			currentJob.phase !== "complete" &&
-			currentJob.phase !== "cancelled"
-		) {
-			updateJob(jobId, {
-				phase: "error",
-				error: err instanceof Error ? err.message : String(err),
-			});
-			sendCurrentJobWebhook(jobId);
-		}
-	});
+	void trackBackgroundTask(
+		withMediaTransfers(body.data.downloadBudgetBytes ?? 32 * 1024 ** 3, () =>
+			muxSegmentsAsync(
+				jobId,
+				videoId,
+				outputUpload,
+				thumbnailPresignedUrl,
+				previewGifPresignedUrl,
+				videoInitUrl,
+				videoSegUrls,
+				audioInitUrl ?? null,
+				audioSegUrls ?? null,
+				body.data.outputVerificationUrl,
+				body.data,
+			),
+		).catch((err) => {
+			console.error(`[mux-segments] Async mux error for job ${jobId}:`, err);
+			const currentJob = getJob(jobId);
+			if (
+				currentJob &&
+				currentJob.phase !== "error" &&
+				currentJob.phase !== "complete" &&
+				currentJob.phase !== "cancelled"
+			) {
+				updateJob(jobId, {
+					phase: "error",
+					error: err instanceof Error ? err.message : String(err),
+				});
+				sendCurrentJobWebhook(jobId);
+			}
+		}),
+	);
 
 	return c.json({
 		...recordingWorkerResponse(job, jobId),
@@ -2245,6 +3268,198 @@ video.post("/mux-segments", async (c) => {
 		videoId,
 	});
 });
+
+const preverifySourceSchema = z.object({
+	url: z.string().url(),
+	objectIdentity: strongObjectIdentitySchema,
+	size: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+});
+const preverifySchema = z.object({
+	videoId: z.string().min(1).max(200),
+	init: preverifySourceSchema,
+	segments: z.array(preverifySourceSchema).min(1).max(256),
+	resultUploadUrl: z.string().url(),
+});
+const MAX_ACTIVE_PREVERIFY_RUNS = 2;
+const PREVERIFIED_RUN_LOAD_BUDGET_MS = 10_000;
+const PREVERIFY_RUN_TIMEOUT_MS = 5 * 60 * 1000;
+let activePreverifyRuns = 0;
+
+// Decodes fragments while the recording is still going, so the final verification only decodes the tail.
+// The work is optional: a busy or draining server declines it and the final verification does it instead.
+video.post("/preverify-segments", async (c) => {
+	if (!validateMediaServerSecret(c)) {
+		return c.json({ error: "Unauthorized" }, 401);
+	}
+	const body = preverifySchema.safeParse(await c.req.json());
+	if (!body.success) {
+		return c.json(
+			{ error: "Invalid request", details: body.error.issues },
+			400,
+		);
+	}
+	const secret = process.env.MEDIA_SERVER_WEBHOOK_SECRET;
+	if (
+		!secret ||
+		isDraining() ||
+		activePreverifyRuns >= MAX_ACTIVE_PREVERIFY_RUNS
+	) {
+		return c.json({ error: "Server busy", code: "SERVER_BUSY" }, 503);
+	}
+	activePreverifyRuns++;
+	void trackBackgroundTask(
+		preverifySegments(body.data, secret)
+			.catch((error: unknown) => {
+				logVideoEvent("recording_preverify_failed", {
+					videoId: body.data.videoId,
+					segments: body.data.segments.length,
+					error: logReason(error, MUX_FAILURE_LOG_LENGTH),
+				});
+			})
+			.finally(() => {
+				activePreverifyRuns--;
+			}),
+	);
+	return c.json({ status: "queued" }, 202);
+});
+
+async function preverifySegments(
+	body: z.infer<typeof preverifySchema>,
+	secret: string,
+): Promise<void> {
+	const { ensureTempDir, getTempDir, retainTempPath } = await import(
+		"../lib/temp-files"
+	);
+	const { mkdir, rm } = await import("node:fs/promises");
+	const { join } = await import("node:path");
+	const startedAt = Date.now();
+	const signal = AbortSignal.timeout(PREVERIFY_RUN_TIMEOUT_MS);
+	await ensureTempDir();
+	const workDir = join(getTempDir(), `preverify-${randomUUID()}`);
+	const releaseWorkDir = retainTempPath(workDir);
+	try {
+		await mkdir(workDir, { recursive: true });
+		const initPath = join(workDir, "init.mp4");
+		const segmentPaths = body.segments.map((_, index) =>
+			join(workDir, `segment-${index}.m4s`),
+		);
+		const downloads = [
+			{ source: body.init, path: initPath },
+			...body.segments.map((source, index) => ({
+				source,
+				path: segmentPaths[index] as string,
+			})),
+		];
+		// One failed download stops the others, and the run only ends once none is still writing.
+		const downloadAbort = new AbortController();
+		const downloadSignal = AbortSignal.any([signal, downloadAbort.signal]);
+		let next = 0;
+		const workers = await Promise.allSettled(
+			Array.from({ length: Math.min(8, downloads.length) }, async () => {
+				while (next < downloads.length && !downloadSignal.aborted) {
+					const download = downloads[next++];
+					if (!download) return;
+					try {
+						await downloadUrlToFile(
+							download.source.url,
+							download.path,
+							downloadSignal,
+							download.source,
+						);
+					} catch (error) {
+						downloadAbort.abort();
+						throw error;
+					}
+				}
+			}),
+		);
+		const failed = workers.find((worker) => worker.status === "rejected");
+		if (failed?.status === "rejected") throw failed.reason;
+		const lines = await decodePreverifiedRun(
+			initPath,
+			segmentPaths,
+			workDir,
+			signal,
+		);
+		if (!lines) {
+			logVideoEvent("recording_preverify_skipped", {
+				videoId: body.videoId,
+				segments: body.segments.length,
+				durationMs: Date.now() - startedAt,
+			});
+			return;
+		}
+		const run = signPreverifiedRun(
+			{
+				version: 1,
+				init: {
+					objectIdentity: body.init.objectIdentity,
+					size: body.init.size,
+				},
+				segments: body.segments.map(({ objectIdentity, size }) => ({
+					objectIdentity,
+					size,
+				})),
+				lines,
+			},
+			secret,
+		);
+		await uploadToS3(
+			new TextEncoder().encode(run),
+			body.resultUploadUrl,
+			"application/json",
+			signal,
+		);
+		logVideoEvent("recording_preverify_complete", {
+			videoId: body.videoId,
+			segments: body.segments.length,
+			frames: lines.filter((line) => !line.startsWith("#")).length,
+			durationMs: Date.now() - startedAt,
+		});
+	} finally {
+		await rm(workDir, { recursive: true, force: true }).catch(() => {});
+		releaseWorkDir();
+	}
+}
+
+async function loadPreverifiedRuns(
+	urls: string[],
+	secret: string,
+	signal: AbortSignal,
+): Promise<PreverifiedRunPayload[]> {
+	const runs: PreverifiedRunPayload[] = [];
+	// Cached runs only save decoding, so loading them never holds a job back for long.
+	const budget = AbortSignal.any([
+		signal,
+		AbortSignal.timeout(PREVERIFIED_RUN_LOAD_BUDGET_MS),
+	]);
+	let next = 0;
+	await Promise.all(
+		Array.from({ length: Math.min(16, urls.length) }, async () => {
+			while (next < urls.length && !budget.aborted) {
+				const url = urls[next++];
+				if (!url) return;
+				try {
+					const response = await createGuardedMediaFetch(url, {
+						fetchImpl: fetch,
+					})(url, { signal: budget });
+					const text = response.ok
+						? await readBoundedText(response, MAX_PREVERIFIED_RUN_BYTES)
+						: null;
+					if (text === null) {
+						await response.body?.cancel().catch(() => {});
+						continue;
+					}
+					const run = readPreverifiedRun(text, secret);
+					if (run) runs.push(run);
+				} catch {
+					signal.throwIfAborted();
+				}
+			}
+		}),
+	);
+	return runs;
+}
 
 async function streamConcatFiles(
 	inputPaths: string[],
@@ -2469,40 +3684,68 @@ async function downloadUrlToFile(
 	throw lastError ?? new Error("Download failed");
 }
 
-async function downloadSegmentsBatchTracked(
-	urls: string[],
-	dir: string,
+// Storage that struggles with this many small concurrent reads can lower it through the env.
+const SEGMENT_DOWNLOAD_CONCURRENCY = 64;
+
+export function segmentDownloadConcurrencyFromEnv(
+	env: Record<string, string | undefined> = process.env,
+): number {
+	const value = Number.parseInt(
+		env.MEDIA_SERVER_SEGMENT_DOWNLOAD_CONCURRENCY ?? "",
+		10,
+	);
+	return Number.isFinite(value) && value > 0
+		? Math.min(value, SEGMENT_DOWNLOAD_CONCURRENCY)
+		: SEGMENT_DOWNLOAD_CONCURRENCY;
+}
+
+interface SegmentTrackDownload {
+	urls: string[];
+	dir: string;
+}
+
+// Recordings are thousands of small segments, so latency per request dominates; video and audio
+// share one pool so neither track waits for the other to finish.
+export async function downloadSegmentTracks(
+	tracks: SegmentTrackDownload[],
 	jobId: string,
 	progressBase: number,
 	progressRange: number,
 	abortSignal?: AbortSignal,
 	sources?: Map<string, MuxSourceObject>,
-): Promise<string[]> {
+): Promise<string[][]> {
 	const { join } = await import("node:path");
 	let completed = 0;
 	let fatalError: Error | undefined;
-	const total = urls.length;
-	const indexWidth = Math.max(3, String(total).length);
-	const outputPaths = new Array<string>(total);
-	const pending = [...urls.entries()];
+	const outputPaths = tracks.map(
+		(track) => new Array<string>(track.urls.length),
+	);
+	const pending = tracks.flatMap((track, trackIndex) => {
+		const indexWidth = Math.max(3, String(track.urls.length).length);
+		return track.urls.map((url, i) => ({
+			trackIndex,
+			i,
+			url,
+			outputPath: join(
+				track.dir,
+				`segment_${String(i + 1).padStart(indexWidth, "0")}.m4s`,
+			),
+		}));
+	});
+	const total = pending.length;
 	let pendingIndex = 0;
 	const batchAbortController = new AbortController();
 	const batchSignal = abortSignal
 		? AbortSignal.any([abortSignal, batchAbortController.signal])
 		: batchAbortController.signal;
-	const CONCURRENCY = 10;
 
 	async function worker() {
 		while (pendingIndex < pending.length && !fatalError) {
 			const entry = pending[pendingIndex++];
 			if (!entry) break;
-			const [i, url] = entry;
+			const { trackIndex, i, url, outputPath } = entry;
 			try {
-				const outputPath = join(
-					dir,
-					`segment_${String(i + 1).padStart(indexWidth, "0")}.m4s`,
-				);
-				outputPaths[i] = outputPath;
+				outputPaths[trackIndex][i] = outputPath;
 				await downloadUrlToFile(
 					url,
 					outputPath,
@@ -2515,7 +3758,7 @@ async function downloadSegmentsBatchTracked(
 					pendingIndex = pending.length;
 					batchAbortController.abort();
 					console.error(
-						`[mux-segments] Failed to download segment ${i + 1}/${total}:`,
+						`[mux-segments] Failed to download segment ${i + 1}/${tracks[trackIndex].urls.length}:`,
 						err instanceof Error ? err.message : err,
 					);
 				}
@@ -2533,10 +3776,29 @@ async function downloadSegmentsBatchTracked(
 	}
 
 	await Promise.all(
-		Array.from({ length: Math.min(CONCURRENCY, total) }, () => worker()),
+		Array.from(
+			{ length: Math.min(segmentDownloadConcurrencyFromEnv(), total) },
+			() => worker(),
+		),
 	);
 	if (fatalError) throw fatalError;
 	return outputPaths;
+}
+
+function muxFailureErrorCode(
+	error: unknown,
+	stageErrorCode: RecordingErrorCode,
+): RecordingErrorCode {
+	if (error instanceof MediaTransferBudgetError)
+		return "processing-budget-exhausted";
+	if (error instanceof MediaDownloadError) return error.errorCode;
+	if (
+		isRetryableRecordingVerificationError(error) ||
+		isBusyError(error) ||
+		isTimeoutError(error)
+	)
+		return "processing-unavailable";
+	return stageErrorCode;
 }
 
 function sendCurrentJobWebhook(jobId: string): void {
@@ -2561,24 +3823,36 @@ async function muxSegmentsAsync(
 	outputVerificationUrl?: string,
 	context: MuxContext = {},
 ): Promise<void> {
-	const { ensureTempDir } = await import("../lib/temp-files");
+	const { ensureTempDir, getTempDir, retainTempPath } = await import(
+		"../lib/temp-files"
+	);
 	const { lstat, mkdir, rm } = await import("node:fs/promises");
 	const { join } = await import("node:path");
 
-	const workDir = join(
-		(await import("node:os")).tmpdir(),
-		"cap-media-server",
-		`mux-${jobId}`,
-	);
+	const workDir = join(getTempDir(), `mux-${jobId}`);
+	const releaseWorkDir = retainTempPath(workDir);
 	const abortController = new AbortController();
 	updateJob(jobId, { abortController });
 	let outputUploadStarted = false;
+	let pendingOutputUpload: PendingStorageUpload | undefined;
+	let pendingOutputHash:
+		| {
+				promise: Promise<{ sha256: string; contentIdentity?: string }>;
+				abort: AbortController;
+		  }
+		| undefined;
+	let pendingVerification:
+		| { promise: Promise<unknown>; abort: AbortController }
+		| undefined;
 	let processingTimeout: ReturnType<typeof setTimeout> | undefined;
 	let errorCode: RecordingErrorCode = "processing-unavailable";
 	const sources = context.sourceObjects
 		? new Map(context.sourceObjects.map((source) => [source.url, source]))
 		: undefined;
 	const startedAt = Date.now();
+	let previewAssets: Promise<PreviewAssets> | undefined;
+	let previewUploads: Promise<void> | undefined;
+	const previewAbort = new AbortController();
 
 	try {
 		if (!beginRecordingProcessing(jobId, SEGMENTED_RECORDING_TIMEOUT_MS))
@@ -2598,6 +3872,15 @@ async function muxSegmentsAsync(
 		await ensureTempDir();
 		updateJob(jobId, { phase: "downloading", progress: 0 });
 		sendCurrentJobWebhook(jobId);
+		const webhookSecret = process.env.MEDIA_SERVER_WEBHOOK_SECRET;
+		const preverifiedRuns =
+			sources && webhookSecret && context.preverifiedRunUrls?.length
+				? loadPreverifiedRuns(
+						context.preverifiedRunUrls,
+						webhookSecret,
+						abortController.signal,
+					).catch((): PreverifiedRunPayload[] => [])
+				: Promise.resolve([]);
 
 		await mkdir(workDir, { recursive: true });
 		const videoDir = join(workDir, "video");
@@ -2605,49 +3888,62 @@ async function muxSegmentsAsync(
 		await mkdir(videoDir, { recursive: true });
 		await mkdir(audioDir, { recursive: true });
 
-		await downloadUrlToFile(
-			videoInitUrl,
-			join(videoDir, "init.mp4"),
-			abortController.signal,
-			sources?.get(videoInitUrl),
-		);
-		updateJob(jobId, { phase: "downloading", progress: 5 });
-		sendCurrentJobWebhook(jobId);
-
-		const videoSegmentFiles = await downloadSegmentsBatchTracked(
-			videoSegmentUrls,
-			videoDir,
-			jobId,
-			5,
-			45,
-			abortController.signal,
-			sources,
-		);
-
 		const audioInput =
 			audioInitUrl !== null &&
 			audioSegmentUrls !== null &&
 			audioSegmentUrls.length > 0
 				? { initUrl: audioInitUrl, segmentUrls: audioSegmentUrls }
 				: null;
-		let audioSegmentFiles: string[] = [];
-		if (audioInput) {
-			await downloadUrlToFile(
-				audioInput.initUrl,
-				join(audioDir, "init.mp4"),
-				abortController.signal,
-				sources?.get(audioInput.initUrl),
-			);
-			audioSegmentFiles = await downloadSegmentsBatchTracked(
-				audioInput.segmentUrls,
-				audioDir,
+		// Both init segments download together; a failure cancels the other and waits for it, so nothing
+		// keeps writing into the work directory after the job has failed.
+		const initAbort = new AbortController();
+		const initSignal = AbortSignal.any([
+			abortController.signal,
+			initAbort.signal,
+		]);
+		const initDownloads = [
+			downloadUrlToFile(
+				videoInitUrl,
+				join(videoDir, "init.mp4"),
+				initSignal,
+				sources?.get(videoInitUrl),
+			),
+			...(audioInput
+				? [
+						downloadUrlToFile(
+							audioInput.initUrl,
+							join(audioDir, "init.mp4"),
+							initSignal,
+							sources?.get(audioInput.initUrl),
+						),
+					]
+				: []),
+		];
+		let initFailure: { error: unknown } | undefined;
+		for (const download of initDownloads)
+			download.catch((error: unknown) => {
+				initFailure ??= { error };
+				initAbort.abort();
+			});
+		await Promise.allSettled(initDownloads);
+		if (initFailure) throw initFailure.error;
+		updateJob(jobId, { phase: "downloading", progress: 5 });
+		sendCurrentJobWebhook(jobId);
+
+		const [videoSegmentFiles, audioSegmentFiles = []] =
+			await downloadSegmentTracks(
+				[
+					{ urls: videoSegmentUrls, dir: videoDir },
+					...(audioInput
+						? [{ urls: audioInput.segmentUrls, dir: audioDir }]
+						: []),
+				],
 				jobId,
-				50,
-				10,
+				5,
+				55,
 				abortController.signal,
 				sources,
 			);
-		}
 
 		updateJob(jobId, {
 			phase: "processing",
@@ -2659,12 +3955,29 @@ async function muxSegmentsAsync(
 		const combinedVideoPath = join(workDir, "combined_video.mp4");
 		const videoInitPath = join(videoDir, "init.mp4");
 
-		await streamConcatFiles(
-			[videoInitPath, ...videoSegmentFiles],
-			combinedVideoPath,
-			abortController.signal,
+		await withJobHeartbeat(jobId, () =>
+			streamConcatFiles(
+				[videoInitPath, ...videoSegmentFiles],
+				combinedVideoPath,
+				abortController.signal,
+			),
 		);
-		await rm(videoDir, { recursive: true, force: true });
+		const initSource = sources?.get(videoInitUrl);
+		const segmentSources = videoSegmentUrls.map((url) => sources?.get(url));
+		const preverified: PreverifiedVideoRun[] =
+			initSource && segmentSources.every((source) => source !== undefined)
+				? resolvePreverifiedRuns(
+						await preverifiedRuns,
+						initSource,
+						segmentSources as MuxSourceObject[],
+					)
+				: [];
+		// Parallel verification decodes runs of these fragments; otherwise free them now.
+		const videoChunks =
+			verifyDecodeChunks() > 1 || preverified.length > 0
+				? { init: videoInitPath, segments: videoSegmentFiles }
+				: undefined;
+		if (!videoChunks) await rm(videoDir, { recursive: true, force: true });
 
 		let combinedAudioPath: string | null = null;
 
@@ -2672,10 +3985,13 @@ async function muxSegmentsAsync(
 			combinedAudioPath = join(workDir, "combined_audio.mp4");
 			const audioInitPath = join(audioDir, "init.mp4");
 
-			await streamConcatFiles(
-				[audioInitPath, ...audioSegmentFiles],
-				combinedAudioPath,
-				abortController.signal,
+			const audioOutputPath = combinedAudioPath;
+			await withJobHeartbeat(jobId, () =>
+				streamConcatFiles(
+					[audioInitPath, ...audioSegmentFiles],
+					audioOutputPath,
+					abortController.signal,
+				),
 			);
 			await rm(audioDir, { recursive: true, force: true });
 		}
@@ -2696,7 +4012,7 @@ async function muxSegmentsAsync(
 		errorCode = "output-invalid";
 		updateJob(jobId, { progress: 65, message: "Combining video and audio..." });
 		sendCurrentJobWebhook(jobId);
-		await withJobHeartbeat(jobId, () =>
+		const muxed = withJobHeartbeat(jobId, () =>
 			withMuxMemoryGuard(abortController, () =>
 				muxMediaTracksToMp4(
 					combinedVideoPath,
@@ -2710,16 +4026,11 @@ async function muxSegmentsAsync(
 				errorCode = classifySourceError(error);
 			throw error;
 		});
-		const beforeDecode = await lstat(resultPath, { bigint: true });
-		if (!beforeDecode.isFile())
-			throw new Error("Recording verification requires a local regular file");
-		updateJob(jobId, {
-			progress: 70,
-			message: "Checking the processed recording...",
-		});
-		sendCurrentJobWebhook(jobId);
-		const verificationStartedAt = Date.now();
-		const localVerified = await withJobHeartbeat(jobId, () =>
+		// The fragment decode reads only the downloaded fragments, so it runs while the remux writes the output;
+		// the packet proof and audio decode wait for the output, and a failed remux still fails as one.
+		const verificationAbort = new AbortController();
+		let outputWritten = false;
+		const verification = withJobHeartbeat(jobId, () =>
 			withMuxMemoryGuard(abortController, () =>
 				verifyRemuxedRecording(
 					combinedVideoPath,
@@ -2727,8 +4038,12 @@ async function muxSegmentsAsync(
 					resultPath,
 					{
 						requireAudio: requiredAudio,
-						abortSignal: abortController.signal,
+						abortSignal: AbortSignal.any([
+							abortController.signal,
+							verificationAbort.signal,
+						]),
 						onProgress: ({ frames, totalFrames }) => {
+							if (!outputWritten) return;
 							updateJob(jobId, {
 								progress: totalFrames
 									? 70 + Math.min(4, Math.floor((5 * frames) / totalFrames))
@@ -2737,13 +4052,55 @@ async function muxSegmentsAsync(
 							});
 						},
 					},
+					videoChunks,
+					preverified,
+					muxed,
 				),
 			),
 		);
+		verification.catch(() => {});
+		pendingVerification = { promise: verification, abort: verificationAbort };
+		await muxed;
+		outputWritten = true;
+		const beforeDecode = await lstat(resultPath, { bigint: true });
+		if (!beforeDecode.isFile())
+			throw new Error("Recording verification requires a local regular file");
+		// Hashing and multipart parts only read the finished file, so they run during the decode check; the
+		// upload is only completed (the object only exists) after everything below has passed.
+		pendingOutputUpload = beginStorageUpload(
+			resultPath,
+			outputUpload,
+			"video/mp4",
+			abortController.signal,
+		);
+		const hashAbort = new AbortController();
+		const outputHash = hashRecordingUpload(
+			resultPath,
+			outputUpload.type === "multipart"
+				? { partSize: Math.floor(outputUpload.partSize) }
+				: {},
+			AbortSignal.any([abortController.signal, hashAbort.signal]),
+		);
+		outputHash.catch(() => {});
+		pendingOutputHash = { promise: outputHash, abort: hashAbort };
+		updateJob(jobId, {
+			progress: 70,
+			message: "Checking the processed recording...",
+		});
+		sendCurrentJobWebhook(jobId);
+		const verificationStartedAt = Date.now();
+		const outputProbe = probeVideoFile(resultPath);
+		outputProbe.catch(() => {});
+		const localVerified = await verification;
+		if (videoChunks) await rm(videoDir, { recursive: true, force: true });
 		logVideoEvent("video_mux_verification_complete", {
 			jobId,
 			videoId,
 			durationMs: Date.now() - verificationStartedAt,
+			preverifiedSegments: preverified.reduce(
+				(total, run) => total + run.segments,
+				0,
+			),
 			method: localVerified.integrity ? "decoded-source" : "encoded-packets",
 			frames: localVerified.video.frameCount,
 			recordingDuration: localVerified.video.duration,
@@ -2756,9 +4113,8 @@ async function muxSegmentsAsync(
 			message: "Verifying the recording file...",
 		});
 		sendCurrentJobWebhook(jobId);
-		const outputSha256 = await withJobHeartbeat(jobId, () =>
-			hashRecordingFile(resultPath, abortController.signal),
-		);
+		const { sha256: outputSha256, contentIdentity: outputContentIdentity } =
+			await withJobHeartbeat(jobId, () => outputHash);
 		const afterHash = await lstat(resultPath, { bigint: true });
 		if (
 			!afterHash.isFile() ||
@@ -2781,8 +4137,35 @@ async function muxSegmentsAsync(
 			durationMs: Date.now() - startedAt,
 			resources: getSystemResources(),
 		});
+		const outputReadyAt = Date.now();
+		// The result is final here, so render previews while the upload and its
+		// remote check run; they are still only uploaded once the recording passes.
+		previewAssets = renderPreviewAssets(
+			resultPath,
+			localVerified.video.duration,
+			Boolean(thumbnailPresignedUrl),
+			Boolean(previewGifPresignedUrl),
+			AbortSignal.any([abortController.signal, previewAbort.signal]),
+			videoId,
+		);
+		// Previews go to this attempt's own keys, which nothing reads before the recording is published, so
+		// they upload while the recording uploads; the job still only completes once both are done.
+		const previewSignal = AbortSignal.any([
+			abortController.signal,
+			previewAbort.signal,
+		]);
+		previewUploads = previewAssets.then((assets) =>
+			uploadPreviewAssets(
+				assets,
+				thumbnailPresignedUrl,
+				previewGifPresignedUrl,
+				previewSignal,
+				videoId,
+			),
+		);
+		previewUploads.catch(() => {});
 
-		let metadata = await probeVideoFile(resultPath);
+		let metadata = await withJobHeartbeat(jobId, () => outputProbe);
 		if (
 			!Number.isFinite(metadata.duration) ||
 			metadata.duration <= 0 ||
@@ -2808,13 +4191,11 @@ async function muxSegmentsAsync(
 
 		outputUploadStarted = true;
 		errorCode = "processing-unavailable";
+		const startedOutputUpload = pendingOutputUpload;
+		if (!startedOutputUpload)
+			throw new Error("Recording output upload was not started");
 		const uploadReceipt = await withJobHeartbeat(jobId, () =>
-			uploadFileToStorage(
-				resultPath,
-				outputUpload,
-				"video/mp4",
-				abortController.signal,
-			),
+			startedOutputUpload.finish(),
 		);
 		if (outputVerificationUrl) {
 			errorCode = "output-invalid";
@@ -2838,6 +4219,7 @@ async function muxSegmentsAsync(
 					expectedSha256: outputSha256,
 					expectedFileSize: metadata.fileSize,
 					expectedObjectIdentity: uploadObjectIdentity,
+					uploadedContentIdentity: outputContentIdentity,
 					abortSignal: abortController.signal,
 				}),
 			);
@@ -2896,37 +4278,11 @@ async function muxSegmentsAsync(
 			sendCurrentJobWebhook(jobId);
 		}
 
-		if (thumbnailPresignedUrl) {
-			try {
-				const duration = metadata?.duration ?? 0;
-				const thumbnailData = await generateThumbnail(
-					resultPath,
-					duration,
-					{},
-					abortController.signal,
-				);
-				await uploadToS3(
-					thumbnailData,
-					thumbnailPresignedUrl,
-					"image/jpeg",
-					abortController.signal,
-				);
-			} catch (thumbErr) {
-				abortController.signal.throwIfAborted();
-				console.warn(
-					`[mux-segments] Thumbnail generation failed for ${videoId}:`,
-					thumbErr,
-				);
-			}
-		}
-
-		await generateAndUploadPreviewGif(
-			resultPath,
-			metadata?.duration ?? 0,
-			previewGifPresignedUrl,
-			abortController.signal,
-			"mux-segments",
-		);
+		const uploadedAt = Date.now();
+		await withJobHeartbeat(jobId, async () => {
+			await previewUploads;
+			abortController.signal.throwIfAborted();
+		});
 
 		abortController.signal.throwIfAborted();
 		updateJob(jobId, {
@@ -2940,6 +4296,8 @@ async function muxSegmentsAsync(
 			jobId,
 			videoId,
 			durationMs: Date.now() - startedAt,
+			uploadMs: uploadedAt - outputReadyAt,
+			previewMs: Date.now() - uploadedAt,
 			metadata,
 			resources: getSystemResources(),
 		});
@@ -2970,10 +4328,20 @@ async function muxSegmentsAsync(
 			jobId,
 			videoId,
 			durationMs: Date.now() - startedAt,
-			error: error instanceof Error ? error.message : String(error),
+			errorCode: muxFailureErrorCode(error, errorCode),
+			error: logReason(error, MUX_FAILURE_LOG_LENGTH),
 			resources: getSystemResources(),
 		});
+		// Stop a hash or decode still reading the work directory before it is removed.
+		pendingOutputHash?.abort.abort();
+		pendingVerification?.abort.abort();
+		await Promise.all([
+			pendingOutputHash?.promise.catch(() => {}),
+			pendingVerification?.promise.catch(() => {}),
+		]);
 		if (!outputUploadStarted) {
+			// Parts still in flight could land after the abort, so let them settle first.
+			await pendingOutputUpload?.cancel();
 			await abortStorageUploadTarget(outputUpload).catch((abortError) => {
 				console.warn(
 					`[mux-segments] Failed to abort output upload for ${videoId}:`,
@@ -2987,16 +4355,7 @@ async function muxSegmentsAsync(
 				abortController.signal.aborted && !isBusyError(error)
 					? "cancelled"
 					: "error",
-			errorCode:
-				error instanceof MediaTransferBudgetError
-					? "processing-budget-exhausted"
-					: error instanceof MediaDownloadError
-						? error.errorCode
-						: isRetryableRecordingVerificationError(error) ||
-								isBusyError(error) ||
-								isTimeoutError(error)
-							? "processing-unavailable"
-							: errorCode,
+			errorCode: muxFailureErrorCode(error, errorCode),
 			error: isRetryableRecordingVerificationError(error)
 				? "Recording verification temporarily unavailable (503)"
 				: error instanceof Error
@@ -3006,8 +4365,90 @@ async function muxSegmentsAsync(
 		sendCurrentJobWebhook(jobId);
 	} finally {
 		if (processingTimeout) clearTimeout(processingTimeout);
+		// Previews still rendering or uploading here belong to a job that failed before using them.
+		previewAbort.abort();
+		await previewUploads?.catch(() => {});
+		await (await previewAssets)?.previewGif?.cleanup();
 		await rm(workDir, { recursive: true, force: true }).catch(() => {});
+		releaseWorkDir();
 	}
+}
+
+interface PreviewAssets {
+	thumbnail: Uint8Array | null;
+	previewGif: TempFileHandle | null;
+}
+
+// A failed preview upload only costs the asset; an abort still fails the job.
+async function uploadPreviewAssets(
+	assets: PreviewAssets,
+	thumbnailPresignedUrl: string | undefined,
+	previewGifPresignedUrl: string | undefined,
+	signal: AbortSignal,
+	videoId: string,
+): Promise<void> {
+	signal.throwIfAborted();
+	await Promise.all([
+		thumbnailPresignedUrl && assets.thumbnail
+			? uploadToS3(
+					assets.thumbnail,
+					thumbnailPresignedUrl,
+					"image/jpeg",
+					signal,
+				).catch((thumbErr) => {
+					signal.throwIfAborted();
+					console.warn(
+						`[mux-segments] Thumbnail generation failed for ${videoId}:`,
+						thumbErr,
+					);
+				})
+			: undefined,
+		previewGifPresignedUrl && assets.previewGif
+			? uploadFileToS3(
+					assets.previewGif.path,
+					previewGifPresignedUrl,
+					"image/gif",
+					signal,
+				).catch((previewErr) => {
+					signal.throwIfAborted();
+					console.warn(
+						"[mux-segments] Preview GIF generation failed:",
+						previewErr,
+					);
+				})
+			: undefined,
+	]);
+}
+
+// Never rejects: a failed preview only costs the asset, and the caller checks for abort.
+async function renderPreviewAssets(
+	resultPath: string,
+	duration: number,
+	thumbnail: boolean,
+	previewGif: boolean,
+	signal: AbortSignal,
+	videoId: string,
+): Promise<PreviewAssets> {
+	const [thumbnailResult, previewGifResult] = await Promise.allSettled([
+		thumbnail ? generateThumbnail(resultPath, duration, {}, signal) : null,
+		previewGif ? generatePreviewGif(resultPath, duration, {}, signal) : null,
+	]);
+	if (thumbnailResult.status === "rejected" && !signal.aborted)
+		console.warn(
+			`[mux-segments] Thumbnail generation failed for ${videoId}:`,
+			thumbnailResult.reason,
+		);
+	if (previewGifResult.status === "rejected" && !signal.aborted)
+		console.warn(
+			"[mux-segments] Preview GIF generation failed:",
+			previewGifResult.reason,
+		);
+	return {
+		thumbnail:
+			thumbnailResult.status === "fulfilled" ? thumbnailResult.value : null,
+		previewGif:
+			previewGifResult.status === "fulfilled" ? previewGifResult.value : null,
+	};
 }
 
 export default video;

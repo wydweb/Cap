@@ -6,7 +6,7 @@ import {
 	Storage,
 	Videos,
 } from "@cap/web-backend";
-import { Video } from "@cap/web-domain";
+import { CurrentUser, Video } from "@cap/web-domain";
 import {
 	HttpApi,
 	HttpApiBuilder,
@@ -17,12 +17,36 @@ import {
 } from "@effect/platform";
 import { eq } from "drizzle-orm";
 import { Effect, Layer, Option, Schema } from "effect";
+import { declaredPlaylistSeconds } from "@/lib/free-plan-declared-length";
+import { exceedsFreePlanMeasuredDuration } from "@/lib/free-plan-duration";
+import {
+	isVideoOverFreePlanDuration,
+	recordFreePlanOverLength,
+} from "@/lib/free-plan-measure";
+import {
+	firstViewDecision,
+	measureFreePlanObjectIfNeeded,
+	remeasureHeldVideoIfNeeded,
+	runAfterResponse,
+} from "@/lib/free-plan-measure-probe";
 import {
 	resolveMobileRequestOrigin,
 	resolveMobileWebResourceUrl,
 } from "@/lib/mobile-request-origin";
-import { getSegmentPlaybackState } from "@/lib/segment-playback";
+import {
+	getEarlySegmentTracks,
+	getSegmentPlaybackState,
+	isAbandonedSegmentUpload,
+	readRecordedLength,
+	totalSegmentDuration,
+} from "@/lib/segment-playback";
 import { apiToHandler } from "@/lib/server";
+import { isVideoLockedByShareableLinkLimit } from "@/lib/shareable-link-quota";
+import {
+	playbackUrlValidity,
+	streamUrlValidity,
+} from "@/lib/signed-url-validity";
+import { isEditSourceObjectKey } from "@/lib/video-edit-processing";
 import { CACHE_CONTROL_HEADERS } from "@/utils/helpers";
 import {
 	generateM3U8Playlist,
@@ -30,6 +54,8 @@ import {
 } from "@/utils/video/ffmpeg/helpers";
 
 export const dynamic = "force-dynamic";
+
+const MAX_LEGACY_PLAYLIST_URIS = 10_000;
 
 const GetPlaylistParams = Schema.Struct({
 	videoId: Video.VideoId,
@@ -45,6 +71,7 @@ const GetPlaylistParams = Schema.Struct({
 		"segments-status",
 	),
 	requireComplete: Schema.OptionFromUndefinedOr(Schema.String),
+	earlyPlayback: Schema.OptionFromUndefinedOr(Schema.String),
 	thumbnail: Schema.OptionFromUndefinedOr(Schema.String),
 	fileType: Schema.OptionFromUndefinedOr(Schema.String),
 });
@@ -57,7 +84,8 @@ class Api extends HttpApi.make("CapWebApi").add(
 			.addError(HttpApiError.BadRequest)
 			.addError(HttpApiError.Unauthorized)
 			.addError(HttpApiError.InternalServerError)
-			.addError(HttpApiError.NotFound),
+			.addError(HttpApiError.NotFound)
+			.addError(HttpApiError.ServiceUnavailable),
 	),
 ) {}
 
@@ -91,6 +119,37 @@ const ApiLive = HttpApiBuilder.api(Api).pipe(
 								),
 							);
 
+						const viewer = yield* Effect.serviceOption(CurrentUser);
+						if (!Option.exists(viewer, (user) => user.id === video.ownerId)) {
+							const locked = yield* Effect.tryPromise(() =>
+								isVideoLockedByShareableLinkLimit(video.id),
+							).pipe(
+								Effect.tapError(Effect.logError),
+								Effect.orElseSucceed(() => false),
+							);
+							if (locked)
+								return yield* Effect.fail(new HttpApiError.Forbidden());
+							const overDurationLimit = yield* Effect.tryPromise(() =>
+								isVideoOverFreePlanDuration({
+									id: video.id,
+									ownerId: video.ownerId,
+									orgId: video.orgId,
+									metadata: Option.getOrNull(video.metadata),
+								}),
+							).pipe(
+								Effect.tapError(Effect.logError),
+								Effect.orElseSucceed(() => false),
+							);
+							if (overDurationLimit) {
+								remeasureHeldVideoIfNeeded({
+									id: video.id,
+									createdAt: video.createdAt,
+									metadata: Option.getOrNull(video.metadata),
+								});
+								return yield* Effect.fail(new HttpApiError.Forbidden());
+							}
+						}
+
 						return yield* getPlaylistResponse(
 							video,
 							urlParams,
@@ -99,6 +158,7 @@ const ApiLive = HttpApiBuilder.api(Api).pipe(
 								requestUrl,
 								requestHost,
 							),
+							Option.exists(viewer, (user) => user.id === video.ownerId),
 						);
 					}).pipe(
 						provideOptionalAuth,
@@ -134,6 +194,9 @@ const resolveRawPreviewKey = (video: Video.Video) =>
 		);
 
 		if (uploadRecord?.rawFileKey) {
+			if (isEditSourceObjectKey(uploadRecord.rawFileKey)) {
+				return yield* Effect.fail(new HttpApiError.NotFound());
+			}
 			return uploadRecord.rawFileKey;
 		}
 
@@ -163,20 +226,102 @@ const resolveRawPreviewKey = (video: Video.Video) =>
 		return yield* Effect.fail(new HttpApiError.NotFound());
 	});
 
+const runFreePlanCheck = (check: () => void) =>
+	Effect.sync(() => {
+		try {
+			check();
+		} catch (error) {
+			console.error("[playlist] Free plan check failed:", error);
+		}
+	});
+
+const scheduleFreePlanMeasure = (video: Video.Video, key: string) =>
+	runFreePlanCheck(() =>
+		measureFreePlanObjectIfNeeded(
+			{
+				id: video.id,
+				createdAt: video.createdAt,
+				metadata: Option.getOrNull(video.metadata),
+			},
+			key,
+		),
+	);
+
+const measureBeforeServing = (
+	video: Video.Video,
+	key: string,
+	viewerIsOwner: boolean,
+) =>
+	viewerIsOwner
+		? scheduleFreePlanMeasure(video, key)
+		: Effect.tryPromise(() =>
+				firstViewDecision(
+					{
+						id: video.id,
+						createdAt: video.createdAt,
+						metadata: Option.getOrNull(video.metadata),
+					},
+					key,
+				),
+			).pipe(
+				Effect.orElseSucceed(() => "play" as const),
+				Effect.flatMap(
+					(
+						decision,
+					): Effect.Effect<
+						void,
+						HttpApiError.Forbidden | HttpApiError.ServiceUnavailable
+					> =>
+						decision === "held"
+							? Effect.fail(new HttpApiError.Forbidden())
+							: decision === "pending"
+								? Effect.fail(new HttpApiError.ServiceUnavailable())
+								: Effect.void,
+				),
+			);
+
+// A playlist declares its own length. Over the limit, it is held before any
+// media URL in it is signed for someone other than the owner.
+const holdDeclaredOverLength = (
+	video: Video.Video,
+	key: string,
+	seconds: () => number,
+	viewerIsOwner: boolean,
+) =>
+	Effect.gen(function* () {
+		const length = yield* Effect.try(seconds).pipe(
+			Effect.orElseSucceed(() => 0),
+		);
+		if (!exceedsFreePlanMeasuredDuration(length)) return;
+		if (viewerIsOwner) {
+			runAfterResponse(() => recordFreePlanOverLength(video.id, key, length));
+			return;
+		}
+		const held = yield* Effect.promise(() =>
+			recordFreePlanOverLength(video.id, key, length),
+		);
+		if (held) return yield* Effect.fail(new HttpApiError.Forbidden());
+	});
+
 const getPlaylistResponse = (
 	video: Video.Video,
 	urlParams: (typeof GetPlaylistParams)["Type"],
 	publicOrigin: string,
+	viewerIsOwner: boolean,
 ) =>
 	Effect.gen(function* () {
 		const [bucket, customBucket] = yield* Storage.getAccessForVideo(video);
-		const isMp4Source =
-			video.source.type === "desktopMP4" || video.source.type === "webMP4";
+		const source = Video.Video.getSource(video);
+		const isMp4Source = source instanceof Video.Mp4Source;
+		const mp4Key = isMp4Source
+			? source.getFileKey()
+			: `${video.ownerId}/${video.id}/result.mp4`;
 
 		if (urlParams.videoType === "raw-preview") {
 			const rawFileKey = yield* resolveRawPreviewKey(video);
+			yield* measureBeforeServing(video, rawFileKey, viewerIsOwner);
 			return yield* bucket
-				.getSignedObjectUrl(rawFileKey)
+				.getSignedObjectUrl(rawFileKey, playbackUrlValidity())
 				.pipe(Effect.map(HttpServerResponse.redirect));
 		}
 
@@ -211,6 +356,15 @@ const getPlaylistResponse = (
 			let manifest = yield* Schema.decodeUnknown(Video.SegmentManifest)(
 				parsed,
 			).pipe(Effect.mapError(() => new HttpApiError.InternalServerError()));
+			yield* holdDeclaredOverLength(
+				video,
+				manifestKey,
+				() =>
+					totalSegmentDuration(
+						manifest.video_segments.map(Video.normalizeSegmentEntry),
+					),
+				viewerIsOwner,
+			);
 			if (
 				manifest.version === 1 &&
 				manifest.is_complete &&
@@ -241,21 +395,62 @@ const getPlaylistResponse = (
 				onNone: () => false,
 				onSome: (value) => value === "1" || value === "true",
 			});
+			const earlyPlayback =
+				!requireComplete &&
+				Option.match(urlParams.earlyPlayback, {
+					onNone: () => false,
+					onSome: (value) => value === "1",
+				});
+			const earlyTracks = earlyPlayback
+				? getEarlySegmentTracks(manifest)
+				: null;
+			const waitsForComplete = requireComplete || earlyPlayback;
 			const hasVideoSegments =
 				manifest.video_init_uploaded && manifest.video_segments.length > 0;
 			if (urlParams.videoType === "segments-status") {
-				return HttpServerResponse.empty({
-					status:
-						hasVideoSegments && (!requireComplete || playbackState === "ready")
-							? 204
-							: 202,
-					headers: {
-						...CACHE_CONTROL_HEADERS,
-						"X-Cap-Recording-Complete": playbackState === "ready" ? "1" : "0",
-					},
-				});
+				const status =
+					earlyTracks !== null ||
+					(hasVideoSegments && (!waitsForComplete || playbackState === "ready"))
+						? 204
+						: 202;
+				const headers: Record<string, string> = {
+					...CACHE_CONTROL_HEADERS,
+					"X-Cap-Recording-Complete": playbackState === "ready" ? "1" : "0",
+				};
+				if (earlyPlayback && status === 204) {
+					const complete = playbackState === "ready";
+					const fullLength = totalSegmentDuration(
+						manifest.video_segments.map(Video.normalizeSegmentEntry),
+					);
+					const readyDuration = earlyTracks
+						? Math.min(
+								totalSegmentDuration(earlyTracks.video),
+								totalSegmentDuration(earlyTracks.audio),
+							)
+						: fullLength;
+					const recordedDuration = complete
+						? fullLength
+						: yield* bucket
+								.getObject(
+									`${video.ownerId}/${video.id}/segments/recording.json`,
+								)
+								.pipe(
+									Effect.map(
+										Option.match({
+											onNone: () => null,
+											onSome: (content) =>
+												readRecordedLength(content, readyDuration),
+										}),
+									),
+									Effect.catchAll(() => Effect.succeed(null)),
+								);
+					headers["X-Cap-Ready-Duration"] = readyDuration.toFixed(3);
+					if (recordedDuration !== null)
+						headers["X-Cap-Recorded-Duration"] = recordedDuration.toFixed(3);
+				}
+				return HttpServerResponse.empty({ status, headers });
 			}
-			if (requireComplete && !manifest.is_complete) {
+			if (waitsForComplete && !manifest.is_complete && earlyTracks === null) {
 				return yield* Effect.fail(new HttpApiError.NotFound());
 			}
 
@@ -267,14 +462,18 @@ const getPlaylistResponse = (
 				const videoPlaylistUrl = `/api/playlist?videoId=${video.id}&videoType=segments-video`;
 				const requireCompleteSuffix = requireComplete
 					? "&requireComplete=1"
-					: "";
+					: earlyPlayback
+						? "&earlyPlayback=1"
+						: "";
 				const audioPlaylistUrl =
-					manifest.audio_init_uploaded && manifest.audio_segments.length > 0
+					earlyTracks !== null ||
+					(manifest.audio_init_uploaded && manifest.audio_segments.length > 0)
 						? `/api/playlist?videoId=${video.id}&videoType=segments-audio${requireCompleteSuffix}`
 						: null;
 
 				let playlist =
 					"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n";
+				if (earlyPlayback) playlist += "#EXT-X-START:TIME-OFFSET=0\n";
 				if (audioPlaylistUrl) {
 					playlist += `#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="default",DEFAULT=YES,AUTOSELECT=YES,URI="${audioPlaylistUrl}"\n`;
 					playlist += `#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="audio"\n`;
@@ -295,10 +494,13 @@ const getPlaylistResponse = (
 			const initKey = isVideo
 				? segSource.getVideoInitKey()
 				: segSource.getAudioInitKey();
-			const rawSegments = isVideo
-				? manifest.video_segments
-				: manifest.audio_segments;
-			const segments = rawSegments.map(Video.normalizeSegmentEntry);
+			const segments = earlyTracks
+				? isVideo
+					? earlyTracks.video
+					: earlyTracks.audio
+				: (isVideo ? manifest.video_segments : manifest.audio_segments).map(
+						Video.normalizeSegmentEntry,
+					);
 			const initUploaded = isVideo
 				? manifest.video_init_uploaded
 				: manifest.audio_init_uploaded;
@@ -307,7 +509,11 @@ const getPlaylistResponse = (
 				return yield* Effect.fail(new HttpApiError.NotFound());
 			}
 
-			const signedInitUrl = yield* bucket.getSignedObjectUrl(initKey);
+			const streamValidity = streamUrlValidity();
+			const signedInitUrl = yield* bucket.getSignedObjectUrl(
+				initKey,
+				streamValidity,
+			);
 			const initUrl = resolveMobileWebResourceUrl(
 				signedInitUrl,
 				serverEnv().WEB_URL,
@@ -319,7 +525,7 @@ const getPlaylistResponse = (
 						? segSource.getVideoSegmentKey(seg.index)
 						: segSource.getAudioSegmentKey(seg.index);
 					return bucket
-						.getSignedObjectUrl(key)
+						.getSignedObjectUrl(key, streamValidity)
 						.pipe(
 							Effect.map((url) =>
 								resolveMobileWebResourceUrl(
@@ -338,7 +544,11 @@ const getPlaylistResponse = (
 			);
 
 			let playlist = `#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${Math.max(targetDuration, 1)}\n#EXT-X-MEDIA-SEQUENCE:0\n`;
-			if (manifest.is_complete) {
+			if (earlyPlayback) {
+				// A playlist type must not change, and EVENT lets players seek
+				// anywhere from the first segment while it grows.
+				playlist += "#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-START:TIME-OFFSET=0\n";
+			} else if (manifest.is_complete) {
 				playlist += "#EXT-X-PLAYLIST-TYPE:VOD\n";
 			}
 			playlist += `#EXT-X-MAP:URI="${initUrl}"\n`;
@@ -349,7 +559,24 @@ const getPlaylistResponse = (
 				playlist += `${segmentUrls[i]}\n`;
 			}
 
-			if (manifest.is_complete) {
+			// An upload that stopped mid-recording never completes its manifest,
+			// and players reload an unended playlist forever, so end it once the
+			// manifest has gone quiet. A resumed upload rewrites the manifest and
+			// the next load is live again.
+			const uploadAbandoned =
+				!manifest.is_complete &&
+				(yield* bucket.listObjects({ prefix: manifestKey, maxKeys: 1 }).pipe(
+					Effect.map((objects) =>
+						isAbandonedSegmentUpload(
+							objects.Contents?.find((object) => object.Key === manifestKey)
+								?.LastModified,
+							Date.now(),
+						),
+					),
+					Effect.orElseSucceed(() => false),
+				));
+
+			if (manifest.is_complete || uploadAbandoned) {
 				playlist += "#EXT-X-ENDLIST\n";
 			}
 
@@ -361,17 +588,95 @@ const getPlaylistResponse = (
 			});
 		}
 
-		if (bucket.provider === "s3" && Option.isNone(customBucket)) {
-			let redirect = `${video.ownerId}/${video.id}/combined-source/stream.m3u8`;
+		const defaultStorage =
+			bucket.provider === "s3" && Option.isNone(customBucket);
+		const servesSidecar = Option.exists(
+			urlParams.fileType,
+			(fileType) =>
+				fileType === "transcription" || fileType === "enhanced-audio",
+		);
+		if (
+			(isMp4Source || urlParams.videoType === "mp4") &&
+			(defaultStorage || !servesSidecar)
+		)
+			yield* measureBeforeServing(video, mp4Key, viewerIsOwner);
 
-			if (isMp4Source || urlParams.videoType === "mp4")
-				redirect = `${video.ownerId}/${video.id}/result.mp4`;
-			else if (video.source.type === "MediaConvert")
-				redirect = `${video.ownerId}/${video.id}/output/video_recording_000.m3u8`;
+		if (defaultStorage) {
+			if (isMp4Source || urlParams.videoType === "mp4") {
+				return HttpServerResponse.redirect(
+					yield* bucket.getSignedObjectUrl(mp4Key, playbackUrlValidity()),
+				);
+			}
 
-			return HttpServerResponse.redirect(
-				yield* bucket.getSignedObjectUrl(redirect),
+			const readPlaylist = (key: string) =>
+				bucket.getObject(key).pipe(
+					Effect.flatMap(
+						Option.match({
+							onNone: () => Effect.fail(new HttpApiError.NotFound()),
+							onSome: (text) => Effect.succeed({ key, text }),
+						}),
+					),
+				);
+
+			let playlist = yield* readPlaylist(
+				video.source.type === "MediaConvert"
+					? `${video.ownerId}/${video.id}/output/video_recording_000.m3u8`
+					: `${video.ownerId}/${video.id}/combined-source/stream.m3u8`,
 			);
+
+			// Each URI resolves against the playlist's own folder, and a signed
+			// playlist URL does not carry over to them, so every one is signed here.
+			const resolveUri = (uri: string) =>
+				`${playlist.key.slice(0, playlist.key.lastIndexOf("/") + 1)}${uri}`;
+			const isUriLine = (line: string) =>
+				line.length > 0 && !line.startsWith("#") && !/^[a-z]+:/i.test(line);
+
+			// A multivariant playlist would hand the player relative child
+			// playlists, so its first rendition is served in its place.
+			if (playlist.text.includes("#EXT-X-STREAM-INF")) {
+				const variant = playlist.text
+					.split("\n")
+					.map((line) => line.trim())
+					.find(isUriLine);
+				if (!variant) return yield* Effect.fail(new HttpApiError.NotFound());
+				playlist = yield* readPlaylist(resolveUri(variant));
+			}
+
+			yield* holdDeclaredOverLength(
+				video,
+				playlist.key,
+				() => declaredPlaylistSeconds(playlist.text),
+				viewerIsOwner,
+			);
+
+			const playlistLines = playlist.text.split("\n");
+			// Legacy segments run 3-4 s, so this covers recordings of several
+			// hours while bounding the signing work a single request can cause.
+			if (
+				playlistLines.filter((line) => isUriLine(line.trim())).length >
+				MAX_LEGACY_PLAYLIST_URIS
+			) {
+				return yield* Effect.fail(new HttpApiError.BadRequest());
+			}
+
+			const streamValidity = streamUrlValidity();
+			const lines = yield* Effect.forEach(
+				playlistLines,
+				(line) => {
+					const uri = line.trim();
+					return isUriLine(uri)
+						? bucket.getSignedObjectUrl(resolveUri(uri), streamValidity)
+						: Effect.succeed(line);
+				},
+				{ concurrency: 16 },
+			);
+
+			return HttpServerResponse.text(lines.join("\n"), {
+				headers: {
+					...CACHE_CONTROL_HEADERS,
+					"Content-Type": "application/vnd.apple.mpegurl",
+				},
+			});
 		}
 
 		if (
@@ -402,13 +707,15 @@ const getPlaylistResponse = (
 			urlParams.fileType.value === "enhanced-audio"
 		) {
 			const enhancedAudioKey = `${video.ownerId}/${video.id}/enhanced-audio.mp3`;
-			return yield* bucket.getSignedObjectUrl(enhancedAudioKey).pipe(
-				Effect.map(HttpServerResponse.redirect),
-				Effect.catchTag("StorageError", () =>
-					Effect.fail(new HttpApiError.NotFound()),
-				),
-				Effect.withSpan("fetchEnhancedAudio"),
-			);
+			return yield* bucket
+				.getSignedObjectUrl(enhancedAudioKey, playbackUrlValidity())
+				.pipe(
+					Effect.map(HttpServerResponse.redirect),
+					Effect.catchTag("StorageError", () =>
+						Effect.fail(new HttpApiError.NotFound()),
+					),
+					Effect.withSpan("fetchEnhancedAudio"),
+				);
 		}
 
 		yield* Effect.log("Resolving path with custom bucket");
@@ -418,17 +725,24 @@ const getPlaylistResponse = (
 
 		return yield* Effect.gen(function* () {
 			if (video.source.type === "local") {
+				const playlistKey = `${video.ownerId}/${video.id}/combined-source/stream.m3u8`;
 				const playlistText =
-					(yield* bucket.getObject(
-						`${video.ownerId}/${video.id}/combined-source/stream.m3u8`,
-					)).pipe(Option.getOrNull) ?? "";
+					(yield* bucket.getObject(playlistKey)).pipe(Option.getOrNull) ?? "";
+				yield* holdDeclaredOverLength(
+					video,
+					playlistKey,
+					() => declaredPlaylistSeconds(playlistText),
+					viewerIsOwner,
+				);
 
 				const lines = playlistText.split("\n");
+				const streamValidity = streamUrlValidity();
 
 				for (const [index, line] of lines.entries()) {
 					if (line.endsWith(".ts")) {
 						const url = yield* bucket.getSignedObjectUrl(
 							`${video.ownerId}/${video.id}/combined-source/${line}`,
+							streamValidity,
 						);
 						lines[index] = url;
 					}
@@ -443,11 +757,9 @@ const getPlaylistResponse = (
 					},
 				});
 			} else if (isMp4Source) {
-				yield* Effect.log(
-					`Returning path ${`${video.ownerId}/${video.id}/result.mp4`}`,
-				);
+				yield* Effect.log(`Returning path ${mp4Key}`);
 				return yield* bucket
-					.getSignedObjectUrl(`${video.ownerId}/${video.id}/result.mp4`)
+					.getSignedObjectUrl(mp4Key, playbackUrlValidity())
 					.pipe(Effect.map(HttpServerResponse.redirect));
 			}
 
@@ -503,10 +815,14 @@ const getPlaylistResponse = (
 				maxKeys: urlParams.thumbnail ? 1 : undefined,
 			});
 
+			const streamValidity = streamUrlValidity();
 			const chunksUrls = yield* Effect.all(
 				(objects.Contents || []).map((object) =>
 					Effect.gen(function* () {
-						const url = yield* bucket.getSignedObjectUrl(object.Key ?? "");
+						const url = yield* bucket.getSignedObjectUrl(
+							object.Key ?? "",
+							streamValidity,
+						);
 						const metadata = yield* bucket.headObject(object.Key ?? "");
 
 						return {
@@ -523,6 +839,12 @@ const getPlaylistResponse = (
 			);
 
 			const generatedPlaylist = generateM3U8Playlist(chunksUrls);
+			yield* holdDeclaredOverLength(
+				video,
+				prefix,
+				() => declaredPlaylistSeconds(generatedPlaylist),
+				viewerIsOwner,
+			);
 
 			return HttpServerResponse.text(generatedPlaylist, {
 				headers: {

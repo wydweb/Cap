@@ -194,11 +194,7 @@ export const employeeOnboardingContent: SeoPageContent = {
 		],
 	},
 
-	video: {
-		url: "/videos/employee-onboarding-demo.mp4",
-		thumbnail: "/videos/employee-onboarding-thumbnail.png",
-		alt: "Cap screen recorder demonstration for employee onboarding",
-	},
+	video: {},
 
 	cta: {
 		title: "Ready to Transform Your Employee Onboarding Experience?",

@@ -5,18 +5,21 @@ use gpui::{ForegroundExecutor, Window, WindowAppearance};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE,
-    SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindowAsync, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
-    WM_CLOSE, WM_NCACTIVATE,
+    DefWindowProcW, GWL_EXSTYLE, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongPtrW,
+    GetWindowRect, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsIconic, IsWindowVisible, IsZoomed,
+    LWA_ALPHA, PostMessageW, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_CLOSE, WM_NCACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use super::{ForcedAppearance, MaterialKind, PanelBehavior};
 
 mod capture_exclusion;
 mod hidden_frame;
+mod session_end;
+mod url_scheme;
 
 #[derive(Clone, Copy)]
 pub struct NativeWindow(isize);
@@ -53,6 +56,11 @@ struct DisplayGeometry {
 }
 
 fn native_handle(window: &Window) -> Option<isize> {
+    // Test builds only ever have gpui's test windows, which panic when asked
+    // for a platform handle instead of returning an error.
+    if cfg!(test) {
+        return None;
+    }
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return None;
@@ -66,6 +74,13 @@ pub fn native_window(window: &Window) -> Option<NativeWindow> {
 
 pub fn install_main_window_frame_policy(native: &NativeWindow) -> std::io::Result<()> {
     hidden_frame::install(native.hwnd())
+}
+
+pub fn install_session_end_handler(
+    native: &NativeWindow,
+    on_session_end: fn(),
+) -> std::io::Result<()> {
+    session_end::install(native.hwnd(), on_session_end)
 }
 
 #[link(name = "dwmapi")]
@@ -134,12 +149,23 @@ pub fn target_overlay_level() -> isize {
     1
 }
 
+pub fn recording_area_level() -> isize {
+    1
+}
+
 pub fn teleprompter_level() -> isize {
     1
 }
 
 pub fn set_window_alpha(_native: &NativeWindow, _alpha: f64) -> f64 {
     1.
+}
+
+/// Whether the window is already left out of screen captures.
+pub fn window_capture_hidden(native: &NativeWindow) -> bool {
+    let mut current = WDA_NONE;
+    let read = unsafe { GetWindowDisplayAffinity(native.hwnd(), &mut current) != 0 };
+    read && current == WDA_EXCLUDEFROMCAPTURE
 }
 
 pub fn set_window_capture_hidden(native: &NativeWindow, hidden: bool) -> usize {
@@ -166,9 +192,43 @@ pub fn set_window_capture_hidden(native: &NativeWindow, hidden: bool) -> usize {
     }
 }
 
-pub fn set_window_click_through(_native: &NativeWindow, _click_through: bool) -> bool {
-    false
+/// Let the mouse fall through to whatever is under the window. Windows hit
+/// tests past a window only when it is both layered and transparent; full
+/// opacity keeps a layered window drawn exactly as before. Restyling sends
+/// the window messages, so call it with no gpui borrow held.
+pub fn set_window_click_through(native: &NativeWindow, click_through: bool) -> bool {
+    let hwnd = native.hwnd();
+    let bits = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let wanted = if click_through {
+            style | bits
+        } else {
+            style & !bits
+        };
+        if wanted != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+            if click_through {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+            }
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        (style & bits == bits) == click_through
+    }
 }
+
+pub fn set_draw_cursor() {}
+
+pub fn reset_cursor() {}
 
 pub fn restore_borderless_style(_native: &NativeWindow) {}
 
@@ -311,21 +371,35 @@ fn window_physical_frame(native: &NativeWindow) -> Option<Rect> {
     }
 }
 
-fn set_physical_frame(native: &NativeWindow, rect: Rect) {
+fn apply_physical_frame(hwnd: HWND, insert_after: HWND, rect: Rect, flags: u32) {
     if !rect.is_valid() {
         return;
     }
+    let x = rect.x.round() as i32;
+    let y = rect.y.round() as i32;
+    let width = rect.width.round() as i32;
+    let height = rect.height.round() as i32;
     unsafe {
-        SetWindowPos(
-            native.hwnd(),
-            HWND_TOP,
-            rect.x.round() as i32,
-            rect.y.round() as i32,
-            rect.width.round() as i32,
-            rect.height.round() as i32,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
-        );
+        SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+        let mut actual = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut actual) != 0
+            && (actual.left != x
+                || actual.top != y
+                || actual.right - actual.left != width
+                || actual.bottom - actual.top != height)
+        {
+            SetWindowPos(hwnd, insert_after, x, y, width, height, flags);
+        }
     }
+}
+
+fn set_physical_frame(native: &NativeWindow, rect: Rect) {
+    apply_physical_frame(native.hwnd(), HWND_TOP, rect, SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
 pub fn window_frame(native: &NativeWindow) -> (f64, f64, f64, f64) {
@@ -377,20 +451,12 @@ pub fn place_overlay_panel(
     let physical = select_logical_display(logical, &displays, true)
         .map(|display| logical_to_physical(logical, display))
         .unwrap_or(logical);
-    if !physical.is_valid() {
-        return;
-    }
-    unsafe {
-        SetWindowPos(
-            native.hwnd(),
-            HWND_TOPMOST,
-            physical.x.round() as i32,
-            physical.y.round() as i32,
-            physical.width.round() as i32,
-            physical.height.round() as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
-        );
-    }
+    apply_physical_frame(
+        native.hwnd(),
+        HWND_TOPMOST,
+        physical,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
 }
 
 pub fn apply_panel_behavior(window: &Window, behavior: PanelBehavior) {
@@ -418,6 +484,8 @@ pub fn apply_panel_behavior(window: &Window, behavior: PanelBehavior) {
 
 pub fn kick_display_link(_window: &Window) {}
 
+pub fn take_key_only_on_click(_window: &Window) {}
+
 pub fn hide_native(native: &NativeWindow) {
     unsafe {
         ShowWindowAsync(native.hwnd(), SW_HIDE);
@@ -435,6 +503,20 @@ pub fn show_native(native: &NativeWindow) {
     }
 }
 
+/// [`show_native`] without activating the window: it is shown (restored if
+/// minimized) and put on top, and the app in use keeps the foreground.
+pub fn show_native_quietly(native: &NativeWindow) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    unsafe {
+        ShowWindowAsync(native.hwnd(), SW_SHOWNOACTIVATE);
+        // Windows keeps another app's foreground window above a plain HWND_TOP
+        // from a background app; through the topmost band and straight back
+        // lands it on top of the ordinary windows, still not activated.
+        SetWindowPos(native.hwnd(), HWND_TOPMOST, 0, 0, 0, 0, flags);
+        SetWindowPos(native.hwnd(), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+    }
+}
+
 pub fn order_front_native(native: &NativeWindow) {
     unsafe {
         SetWindowPos(
@@ -445,6 +527,24 @@ pub fn order_front_native(native: &NativeWindow) {
             0,
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+        );
+    }
+}
+
+pub fn set_panel_level(_native: &NativeWindow, _level: isize) {}
+
+/// Synchronous on purpose: `order_front_native`'s posted `HWND_TOP` lands
+/// after an overlay's own activation and loses to it.
+pub fn raise_panel_native(native: &NativeWindow, _level: isize) {
+    unsafe {
+        SetWindowPos(
+            native.hwnd(),
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
 }
@@ -518,6 +618,10 @@ pub fn window_is_visible(window: &Window) -> bool {
     native_handle(window).is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd as HWND) != 0 })
 }
 
+pub fn window_is_minimized(window: &Window) -> bool {
+    native_handle(window).is_some_and(|hwnd| unsafe { IsIconic(hwnd as HWND) != 0 })
+}
+
 pub fn show_window_without_focus(window: &Window) {
     let Some(native) = native_window(window) else {
         return;
@@ -543,14 +647,17 @@ pub fn window_number(window: &Window) -> Option<isize> {
 pub fn open_image_panel(extensions: &[&str]) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new();
     if !extensions.is_empty() {
-        dialog = dialog.add_filter("Images", extensions);
+        dialog = dialog.add_filter(crate::i18n::tr::dialog::file::images_filter(), extensions);
     }
     dialog.pick_file()
 }
 
 pub fn open_audio_panel() -> Option<PathBuf> {
     rfd::FileDialog::new()
-        .add_filter("Audio", &["mp3", "wav", "m4a", "ogg", "flac", "aac"])
+        .add_filter(
+            crate::i18n::tr::dialog::file::audio_filter(),
+            &["mp3", "wav", "m4a", "ogg", "flac", "aac"],
+        )
         .pick_file()
 }
 
@@ -605,14 +712,14 @@ pub fn focus_capture_target_window(id: &scap_targets::WindowId) -> bool {
     }
 }
 
-pub fn install_url_scheme_handler() {}
-
-pub fn set_dock_icon(_png: &[u8]) {}
+pub fn install_url_scheme_handler() {
+    url_scheme::install();
+}
 
 pub fn save_file_panel(suggested: &str, extensions: &[&str]) -> Option<PathBuf> {
     let mut dialog = rfd::FileDialog::new().set_file_name(suggested);
     if !extensions.is_empty() {
-        dialog = dialog.add_filter("Export", extensions);
+        dialog = dialog.add_filter(crate::i18n::tr::dialog::file::export_filter(), extensions);
     }
     dialog.save_file()
 }
@@ -625,25 +732,53 @@ pub fn copy_file_to_clipboard(path: &Path, _cx: &gpui::App) -> Result<(), String
         .to_str()
         .ok_or("The clipboard file path is not valid Unicode")?;
     ClipboardContext::new()
-        .map_err(|error| format!("Clipboard unavailable: {error}"))?
+        .map_err(crate::i18n::tr::dialog::clipboard::unavailable_error)?
         .set_files(vec![path.to_owned()])
-        .map_err(|error| format!("Could not copy the file to the clipboard: {error}"))
+        .map_err(crate::i18n::tr::dialog::clipboard::copy_file)
 }
 
-pub fn copy_image_bytes_to_clipboard(bytes: &[u8], _cx: &gpui::App) -> Result<(), String> {
-    use clipboard_rs::common::RustImage;
-    use clipboard_rs::{Clipboard, ClipboardContext, RustImageData};
+pub struct ClipboardImage(clipboard_rs::RustImageData);
 
-    let image = RustImageData::from_bytes(bytes)
-        .map_err(|error| format!("Could not load the clipboard image: {error}"))?;
+pub fn prepare_clipboard_image(bytes: Vec<u8>) -> Result<ClipboardImage, String> {
+    use clipboard_rs::RustImageData;
+    use clipboard_rs::common::RustImage;
+
+    RustImageData::from_bytes(&bytes)
+        .map(ClipboardImage)
+        .map_err(|error| format!("Could not load the clipboard image: {error}"))
+}
+
+pub fn write_clipboard_image(image: ClipboardImage, _cx: &gpui::App) -> Result<(), String> {
+    use clipboard_rs::{Clipboard, ClipboardContext};
+
     ClipboardContext::new()
-        .map_err(|error| format!("Clipboard unavailable: {error}"))?
-        .set_image(image)
-        .map_err(|error| format!("Could not copy the image to the clipboard: {error}"))
+        .map_err(crate::i18n::tr::dialog::clipboard::unavailable_error)?
+        .set_image(image.0)
+        .map_err(crate::i18n::tr::dialog::clipboard::copy_image)
 }
 
 pub fn desktop_picture_path() -> Option<PathBuf> {
-    None
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETDESKWALLPAPER, SystemParametersInfoW,
+    };
+
+    let mut buffer = vec![0u16; 32_768];
+    let success = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            buffer.len() as u32,
+            buffer.as_mut_ptr().cast(),
+            0,
+        )
+    };
+    if success == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "failed to read desktop wallpaper path");
+        return None;
+    }
+    let length = buffer.iter().position(|character| *character == 0)?;
+    (length > 0).then(|| PathBuf::from(OsString::from_wide(&buffer[..length])))
 }
 
 pub fn set_activation_policy(_regular: bool) -> bool {
@@ -708,4 +843,25 @@ mod tests {
         ));
         assert!(!overlap_is_visible(to_rect(0., 0., 0., 100.), monitor));
     }
+}
+
+pub fn begin_file_drag(_window: &Window, _path: &std::path::Path) -> bool {
+    false
+}
+
+pub fn system_settings_frame() -> Option<(f64, f64, f64, f64)> {
+    None
+}
+
+/// macOS raises an app-control prompt; Windows has no such prompt.
+pub fn app_control_prompt_visible() -> bool {
+    false
+}
+
+pub fn system_settings_frontmost() -> bool {
+    false
+}
+
+pub fn window_is_closable(_window: &Window) -> bool {
+    false
 }

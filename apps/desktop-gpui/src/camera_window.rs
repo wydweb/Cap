@@ -35,11 +35,9 @@
 //! Known deviations (also in the README): no 150ms opacity/translate
 //! transitions on the toolbar and resize brackets (no animation pass in this
 //! port), no `backdrop-blur-xs` behind the issue overlay (no per-element
-//! backdrop blur hook in this gpui rev), no "Camera disconnected" overlay on
-//! recording input loss (the Tauri `recordingEvent` InputLost seam has no
-//! counterpart in this app yet), no `cursor-move` on the drag surface (gpui
-//! has no 4-way move cursor; the resize handles do get their diagonal resize
-//! cursors), and chrome state persists to `gpui-state.json` rather than
+//! backdrop blur hook in this gpui rev), no `cursor-move` on the drag surface
+//! (gpui has no 4-way move cursor; the resize handles do get their diagonal
+//! resize cursors), and chrome state persists to `gpui-state.json` rather than
 //! `localStorage`.
 
 use std::sync::{
@@ -57,7 +55,11 @@ use gpui::{
 };
 use serde_json::Value;
 
+use crate::i18n::tr;
+use crate::theme::LocaleFont as _;
+use crate::ui::{Hint, HintSide};
 use crate::{
+    camera_loading,
     feeds::Feeds,
     platform,
     store::{self, BlurMode, CameraShape, CameraWindowState},
@@ -75,26 +77,46 @@ pub const CAMERA_PRESET_LARGE: f32 = 400.;
 pub const CAMERA_TOOLBAR_HEIGHT: f32 = 56.;
 /// `CAMERA_WIDE_ASPECT_RATIO`.
 const WIDE_ASPECT: f32 = 16. / 9.;
+const LOADING_FADE_OUT_SECONDS: f32 = 0.28;
+const CUTOUT_REVEAL_SECONDS: f32 = 0.45;
 
 pub fn clamp_size(scale: f32) -> f32 {
     scale.clamp(CAMERA_MIN_SIZE, CAMERA_MAX_SIZE)
 }
 
+/// What the `full` shape follows. A camera is shown at least 16:9 wide; a
+/// picture keeps its own aspect, the one the editor's `source` shape draws
+/// it at, so the bubble shows exactly what the recording will.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum BubbleAspect {
+    Camera(Option<f32>),
+    Picture(f32),
+}
+
 /// `cameraPreviewDimensions`: height is the size; width follows the aspect
 /// ratio (1 unless the shape is `full`).
-pub fn preview_dimensions(state: &CameraWindowState, frame_aspect: Option<f32>) -> (f32, f32) {
+fn bubble_dimensions(state: &CameraWindowState, aspect: BubbleAspect) -> (f32, f32) {
     let base = clamp_size(state.size);
-    let aspect = match state.shape {
-        CameraShape::Full => frame_aspect
-            .filter(|aspect| aspect.is_finite() && *aspect > 0.)
+    let valid = |aspect: &f32| aspect.is_finite() && *aspect > 0.;
+    let aspect = match (state.shape, aspect) {
+        (CameraShape::Full, BubbleAspect::Camera(frame_aspect)) => frame_aspect
+            .filter(valid)
             .map_or(WIDE_ASPECT, |aspect| aspect.max(WIDE_ASPECT)),
+        (CameraShape::Full, BubbleAspect::Picture(aspect)) => Some(aspect)
+            .filter(valid)
+            .map_or(1., |aspect| aspect.clamp(0.25, 4.)),
         _ => 1.,
     };
     (base * aspect, base)
 }
 
+#[cfg(test)]
 pub fn window_size(state: &CameraWindowState, frame_aspect: Option<f32>) -> (f32, f32) {
-    let (width, height) = preview_dimensions(state, frame_aspect);
+    bubble_window_size(state, BubbleAspect::Camera(frame_aspect))
+}
+
+pub(crate) fn bubble_window_size(state: &CameraWindowState, aspect: BubbleAspect) -> (f32, f32) {
+    let (width, height) = bubble_dimensions(state, aspect);
     (width, height + CAMERA_TOOLBAR_HEIGHT)
 }
 
@@ -103,7 +125,15 @@ pub(crate) fn inline_preview_size(
     frame_aspect: Option<f32>,
     viewport: (f32, f32),
 ) -> (f32, f32) {
-    let (width, height) = preview_dimensions(state, frame_aspect);
+    inline_bubble_size(state, BubbleAspect::Camera(frame_aspect), viewport)
+}
+
+fn inline_bubble_size(
+    state: &CameraWindowState,
+    aspect: BubbleAspect,
+    viewport: (f32, f32),
+) -> (f32, f32) {
+    let (width, height) = bubble_dimensions(state, aspect);
     let scale = ((viewport.0 - 48.).max(160.) / width)
         .min((viewport.1 - 320.).max(160.) / height)
         .min(1.);
@@ -131,6 +161,52 @@ mod inline_preview_tests {
     }
 
     #[test]
+    fn a_shrunk_preview_fits_its_toolbar_inside_it() {
+        // Not shrunk: the size-driven scale and every button.
+        assert_eq!(toolbar_fit(0.85, None, 5), (0.85, 5));
+        // Wide enough: unchanged.
+        assert_eq!(toolbar_fit(0.7, Some(300.), 5), (0.7, 5));
+        for most in [3, 4, 5, 6] {
+            for width in [81., 100., 120., 144., 150., 160., 200., 230.] {
+                let (scale, buttons) = toolbar_fit(1., Some(width), most);
+                let drawn = (42. * buttons as f32 + 4.) * scale + 2.;
+                assert!(drawn <= width - 8. + 0.01, "{width}: {drawn}");
+                assert!(scale >= 0.4);
+                assert!((3..=most).contains(&buttons));
+            }
+        }
+        // A portrait sliver keeps close, size and shape.
+        assert_eq!(toolbar_fit(1., Some(81.), 6).1, 3);
+        // The default bubble has room for all six.
+        assert_eq!(toolbar_fit(0.753, Some(230.), 6), (0.753, 6));
+    }
+
+    #[test]
+    fn a_picture_keeps_its_own_aspect_where_a_camera_is_widened() {
+        let full = CameraWindowState {
+            shape: CameraShape::Full,
+            ..Default::default()
+        };
+        assert_eq!(
+            bubble_window_size(&full, BubbleAspect::Picture(1.)),
+            (230., 286.)
+        );
+        assert_eq!(
+            bubble_window_size(&full, BubbleAspect::Picture(0.75)),
+            (172.5, 286.)
+        );
+        assert_eq!(
+            bubble_window_size(&full, BubbleAspect::Camera(Some(1.))),
+            window_size(&full, Some(16. / 9.))
+        );
+        let round = CameraWindowState::default();
+        assert_eq!(
+            bubble_window_size(&round, BubbleAspect::Picture(2.)),
+            window_size(&round, None)
+        );
+    }
+
+    #[test]
     fn camera_only_wide_preview_preserves_aspect_and_toolbar_space() {
         let state = CameraWindowState {
             size: 600.,
@@ -150,6 +226,25 @@ mod inline_preview_tests {
 /// `cameraOverlayTextMetrics`.
 fn normalized_size(state: &CameraWindowState) -> f32 {
     (clamp_size(state.size) - CAMERA_MIN_SIZE) / (CAMERA_MAX_SIZE - CAMERA_MIN_SIZE)
+}
+
+/// The fit uses each button's footprint (a 22px icon in 8px padding, 4px
+/// apart, in a 4px-padded strip with a 1px border). The preview-only blur,
+/// then mirror, buttons go first, before the rest get too small to hit.
+fn toolbar_fit(base_scale: f32, width: Option<f32>, most: usize) -> (f32, usize) {
+    const SMALLEST_COMFORTABLE: f32 = 0.6;
+    const SMALLEST: f32 = 0.4;
+    let Some(width) = width else {
+        return (base_scale, most);
+    };
+    let fit = |buttons: usize| (width - 10.) / (42. * buttons as f32 + 4.);
+    for buttons in (4..=most).rev() {
+        let scale = base_scale.min(fit(buttons));
+        if scale >= SMALLEST_COMFORTABLE {
+            return (scale, buttons);
+        }
+    }
+    (base_scale.min(fit(3)).max(SMALLEST), 3)
 }
 
 /// The visible bubble's corner radius. The shipped Tauri experience is the
@@ -241,10 +336,37 @@ fn recording_physical_extent(logical: f32, scale_factor: f32) -> anyhow::Result<
     Ok(physical as u32)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn linux_camera_recording_snapshot(
     state: CameraWindowState,
     frame_dimensions: (usize, usize),
+    client_rect: LinuxCameraPhysicalRect,
+    viewport: (f32, f32),
+    scale_factor: f32,
+    picker_size: Option<(f32, f32)>,
+) -> anyhow::Result<LinuxCameraRecordingSnapshot> {
+    let (frame_width, frame_height) = frame_dimensions;
+    if frame_width == 0
+        || frame_height == 0
+        || u32::try_from(frame_width).is_err()
+        || u32::try_from(frame_height).is_err()
+    {
+        anyhow::bail!("Camera recording requires valid delivered frame dimensions");
+    }
+    linux_bubble_recording_snapshot(
+        state,
+        BubbleAspect::Camera(Some(frame_width as f32 / frame_height as f32)),
+        client_rect,
+        viewport,
+        scale_factor,
+        picker_size,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_bubble_recording_snapshot(
+    state: CameraWindowState,
+    aspect: BubbleAspect,
     client_rect: LinuxCameraPhysicalRect,
     viewport: (f32, f32),
     scale_factor: f32,
@@ -256,14 +378,6 @@ fn linux_camera_recording_snapshot(
     if !state.size.is_finite() || state.size <= 0.0 {
         anyhow::bail!("Camera window has an invalid preview size");
     }
-    let (frame_width, frame_height) = frame_dimensions;
-    if frame_width == 0
-        || frame_height == 0
-        || u32::try_from(frame_width).is_err()
-        || u32::try_from(frame_height).is_err()
-    {
-        anyhow::bail!("Camera recording requires valid delivered frame dimensions");
-    }
     let physical_viewport = (
         recording_physical_extent(viewport.0, scale_factor)?,
         recording_physical_extent(viewport.1, scale_factor)?,
@@ -271,8 +385,7 @@ fn linux_camera_recording_snapshot(
     if physical_viewport != (client_rect.width, client_rect.height) {
         anyhow::bail!("Camera viewport and X11 client dimensions disagree; wait for resizing");
     }
-    let expected = picker_size
-        .unwrap_or_else(|| window_size(&state, Some(frame_width as f32 / frame_height as f32)));
+    let expected = picker_size.unwrap_or_else(|| bubble_window_size(&state, aspect));
     if (
         recording_physical_extent(expected.0, scale_factor)?,
         recording_physical_extent(expected.1, scale_factor)?,
@@ -385,6 +498,10 @@ mod frame {
         pub mirrored: bool,
     }
 
+    // Handed from the conversion thread to the main thread once written; the
+    // buffer is only read after that, and CF refcounts are atomic.
+    unsafe impl Send for Converted {}
+
     /// Converts camera frames (typically `420v`) into BGRA IOSurface-backed
     /// pixel buffers that gpui paints directly via `paint_surface_fitted`.
     ///
@@ -394,26 +511,30 @@ mod frame {
     /// (`camera-preview-convert-benchmark`: 196us -> 137us per 720p frame on
     /// the conversion alone, byte-identical output, before atlas savings).
     /// The same transfer also downscales when a maximum size is given (blur
-    /// caps its input at 640x360, `camera.rs:46-47`), so the blur path's
-    /// scaling costs nothing extra.
+    /// caps its input at 720p, [`crate::camera_blur::BLUR_MAX_DIMS`]), so
+    /// the blur path's scaling costs nothing extra.
     ///
-    /// Mirroring is a second hardware pass: a `VTPixelRotationSession` with
-    /// `FlipHorizontalOrientation` flips the converted BGRA buffer into a
-    /// sibling ring. This is the preview-only mirror the Tauri bubble has --
+    /// Mirroring is a second hardware pass: the conversion lands in a single
+    /// scratch buffer and a `VTPixelRotationSession` with
+    /// `FlipHorizontalOrientation` flips it into the ring. Both passes are
+    /// synchronous, so the unflipped scratch is never painted and one buffer
+    /// covers it. This is the preview-only mirror the Tauri bubble has --
     /// its shader flips the sampling UV (`camera.wgsl:97-100`), its legacy
     /// page flips the canvas with `scaleX(-1)` (`camera.tsx:869`), and
     /// neither touches the recorded camera track.
     ///
     /// The fixed rings keep a buffer alive while gpui's scene still references
-    /// the previous one; four slots at camera rates leaves ~100ms before a
-    /// slot is overwritten.
+    /// the previous one. Conversion runs on the `camera-preview-convert`
+    /// thread, so besides the painted frame and the previous scene's, one
+    /// converted frame can wait for the main thread, one can sit with the blur
+    /// worker, and one is being written: six slots cover all of them.
     pub struct FrameConverter {
         session: arc::R<vt::PixelTransferSession>,
         /// `None` when unmirrored, or when the rotation session could not be
         /// created (the preview then degrades to unmirrored, logged once).
         flip_session: Option<FlipSession>,
         ring: Vec<arc::R<cv::PixelBuf>>,
-        mirror_ring: Vec<arc::R<cv::PixelBuf>>,
+        scratch: Option<arc::R<cv::PixelBuf>>,
         next: usize,
         src_dims: (usize, usize),
         dst_dims: (usize, usize),
@@ -421,12 +542,16 @@ mod frame {
         generation: u64,
     }
 
-    // Only touched from the main thread; the CF objects have atomic refcounts.
+    // Owned by the conversion thread; the CF objects have atomic refcounts.
     unsafe impl Send for FrameConverter {}
 
-    const RING_SIZE: usize = 4;
+    const RING_SIZE: usize = 6;
 
-    fn buffer_ring(width: usize, height: usize) -> Option<Vec<arc::R<cv::PixelBuf>>> {
+    fn bgra_buffers(
+        count: usize,
+        width: usize,
+        height: usize,
+    ) -> Option<Vec<arc::R<cv::PixelBuf>>> {
         let io_surface_properties = cf::Dictionary::new();
         let keys: [&cf::Type; 2] = [
             cv::pixel_buffer::keys::io_surf_props().as_ref(),
@@ -437,7 +562,7 @@ mod frame {
             cf::Boolean::value_true().as_ref(),
         ];
         let attrs = cf::Dictionary::with_keys_values(&keys, &values)?;
-        (0..RING_SIZE)
+        (0..count)
             .map(|_| {
                 cv::PixelBuf::new(width, height, cv::PixelFormat::_32_BGRA, Some(&attrs))
                     .ok()
@@ -482,18 +607,18 @@ mod frame {
                 None
             };
 
-            let ring = buffer_ring(dst_dims.0, dst_dims.1)?;
-            let mirror_ring = if flip_session.is_some() {
-                buffer_ring(dst_dims.0, dst_dims.1)?
+            let ring = bgra_buffers(RING_SIZE, dst_dims.0, dst_dims.1)?;
+            let scratch = if flip_session.is_some() {
+                Some(bgra_buffers(1, dst_dims.0, dst_dims.1)?.pop()?)
             } else {
-                Vec::new()
+                None
             };
 
             Some(Self {
                 session,
                 flip_session,
                 ring,
-                mirror_ring,
+                scratch,
                 next: 0,
                 src_dims,
                 dst_dims,
@@ -505,41 +630,48 @@ mod frame {
         /// The frame as a BGRA IOSurface-backed pixel buffer, downscaled to
         /// fit `max_dims` when given and horizontally flipped when
         /// `mirrored`. Recreates the rings when the camera's frame size, the
-        /// target size or the mirror toggle changes.
+        /// target size or the mirror toggle changes, or when `force_rebuild`
+        /// asks for a fresh rotation session (keeping the generation count
+        /// rising so no earlier ring can alias a new one).
         pub fn convert(
             this: &mut Option<Self>,
             frame: &cap_recording::NativeCameraFrame,
             max_dims: Option<(usize, usize)>,
             mirrored: bool,
+            force_rebuild: bool,
         ) -> Option<Converted> {
             let src = frame.sample_buf.image_buf()?;
             let src_dims = (src.width(), src.height());
             let dst_dims = max_dims.map_or(src_dims, |max| fit_within(src_dims, max));
-            if this.as_ref().is_none_or(|converter| {
-                converter.src_dims != src_dims
-                    || converter.dst_dims != dst_dims
-                    || converter.mirrored != mirrored
-            }) {
+            if force_rebuild
+                || this.as_ref().is_none_or(|converter| {
+                    converter.src_dims != src_dims
+                        || converter.dst_dims != dst_dims
+                        || converter.mirrored != mirrored
+                })
+            {
                 let generation = this.as_ref().map_or(0, |c| c.generation + 1);
                 *this = Self::new(src_dims, dst_dims, mirrored, generation);
             }
             let converter = this.as_mut()?;
 
-            let dst = converter.ring[converter.next].clone();
-            converter.session.transfer(src, &dst).ok()?;
-            let out = if let Some(flip) = &converter.flip_session {
-                let mut flipped = converter.mirror_ring[converter.next].clone();
-                match flip.rotate(&dst, &mut flipped) {
-                    Ok(()) => flipped,
-                    Err(error) => {
-                        tracing::warn!(?error, "camera preview mirroring failed");
-                        converter.flip_session = None;
-                        dst
-                    }
+            let mut out = converter.ring[converter.next].clone();
+            let flipped = match (&converter.flip_session, &converter.scratch) {
+                (Some(flip), Some(scratch)) => {
+                    converter.session.transfer(src, scratch).ok()?;
+                    flip.rotate(scratch, &mut out)
+                        .inspect_err(|error| {
+                            tracing::warn!(?error, "camera preview mirroring failed");
+                        })
+                        .is_ok()
                 }
-            } else {
-                dst
+                _ => false,
             };
+            if !flipped {
+                converter.flip_session = None;
+                converter.scratch = None;
+                converter.session.transfer(src, &out).ok()?;
+            }
             converter.next = (converter.next + 1) % RING_SIZE;
             Some(Converted {
                 buffer: out,
@@ -697,19 +829,67 @@ fn overlay_metrics(size: f32) -> OverlayMetrics {
 /// `camera_preview_error_message` (`lib.rs:755-774`) plus the fixed title
 /// from `emit_camera_preview_error` (`lib.rs:776-784`). The error strings
 /// come from the same `cap-recording` camera errors the Tauri app matches on.
+/// The camera is waiting on the macOS prompt: asked through the pickers, or
+/// a start in flight while macOS has not decided yet.
+fn awaiting_camera_access(cx: &gpui::App) -> bool {
+    use crate::permissions::{OSPermission, OSPermissionStatus};
+    let access = crate::media_access::MediaAccess::global(cx);
+    let access = access.read(cx);
+    access.requesting(OSPermission::Camera)
+        || (access.status(OSPermission::Camera) == OSPermissionStatus::NotDetermined
+            && crate::feeds::Feeds::global(cx)
+                .read(cx)
+                .camera_input_pending())
+}
+
 fn camera_issue(error: &str) -> (&'static str, &'static str) {
+    if error.contains("access is unavailable") {
+        return (
+            tr::camera::issue::access_title(),
+            tr::camera::issue::access_message(),
+        );
+    }
     let message = if error.contains("DeviceNotFound") {
-        "This camera is no longer available. Check that it is connected and allowed by system permissions."
+        tr::camera::issue::not_found()
     } else if error.contains("CameraTimeout") {
-        "No frames were received from this camera. It may be closed, disconnected, covered, or in use by another app."
+        tr::camera::issue::timeout()
     } else if error.contains("StartCapturing") {
-        "The system could not start this camera. It may be unavailable or in use by another app."
+        tr::camera::issue::start_failed()
     } else if error.contains("InvalidFormat") {
-        "This camera did not report a usable capture format."
+        tr::camera::issue::invalid_format()
     } else {
-        "The selected camera could not be started. Choose another camera or reconnect this one."
+        tr::camera::issue::generic()
     };
-    ("Camera unavailable", message)
+    (tr::camera::issue::unavailable_title(), message)
+}
+
+/// Which preview effect failed. Kept instead of its text so the overlay reads
+/// the current language when it renders.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EffectIssue {
+    Mirror,
+    Blur,
+    Both,
+}
+
+impl EffectIssue {
+    fn text(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Mirror => (
+                tr::camera::effects::mirror_title(),
+                tr::camera::effects::mirror_message(),
+            ),
+            Self::Blur => (
+                tr::camera::effects::blur_title(),
+                tr::camera::effects::blur_message(),
+            ),
+            Self::Both => (
+                tr::camera::effects::both_title(),
+                tr::camera::effects::both_message(),
+            ),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -721,15 +901,12 @@ struct PreviewEffectFailures {
 
 #[cfg(target_os = "macos")]
 impl PreviewEffectFailures {
-    fn issue(self) -> Option<(&'static str, &'static str)> {
+    fn issue(self) -> Option<EffectIssue> {
         match (self.mirror, self.blur) {
             (false, false) => None,
-            (true, false) => Some(("Mirror unavailable", "Your camera preview is not mirrored.")),
-            (false, true) => Some(("Background blur unavailable", "Your camera is unblurred.")),
-            (true, true) => Some((
-                "Camera effects unavailable",
-                "Your camera is unblurred and not mirrored.",
-            )),
+            (true, false) => Some(EffectIssue::Mirror),
+            (false, true) => Some(EffectIssue::Blur),
+            (true, true) => Some(EffectIssue::Both),
         }
     }
 
@@ -757,6 +934,7 @@ mod preview_effect_failure_tests {
             }
             .issue()
             .unwrap()
+            .text()
             .1
             .contains("not mirrored")
         );
@@ -767,6 +945,7 @@ mod preview_effect_failure_tests {
             }
             .issue()
             .unwrap()
+            .text()
             .1
             .contains("unblurred")
         );
@@ -777,6 +956,7 @@ mod preview_effect_failure_tests {
             }
             .issue()
             .unwrap()
+            .text()
             .1
             .contains("unblurred and not mirrored")
         );
@@ -868,6 +1048,23 @@ pub(crate) fn clear_parked_camera_preview(cx: &mut gpui::App) {
 pub(crate) fn snapshot_preview(
     buffer: &core_video::pixel_buffer::CVPixelBuffer,
 ) -> Option<Arc<gpui::RenderImage>> {
+    snapshot_bgra(buffer, (960., 540.))
+}
+
+/// The background-removal cutout, at the full 720p it was composited at: the
+/// alpha edge is the whole point, so it is never nearest-neighbour shrunk.
+#[cfg(target_os = "macos")]
+pub(crate) fn snapshot_cutout(
+    buffer: &core_video::pixel_buffer::CVPixelBuffer,
+) -> Option<Arc<gpui::RenderImage>> {
+    snapshot_bgra(buffer, (1280., 720.))
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_bgra(
+    buffer: &core_video::pixel_buffer::CVPixelBuffer,
+    (max_width, max_height): (f64, f64),
+) -> Option<Arc<gpui::RenderImage>> {
     use core_video::pixel_buffer::{kCVPixelBufferLock_ReadOnly, kCVPixelFormatType_32BGRA};
 
     let width = buffer.get_width();
@@ -892,17 +1089,34 @@ pub(crate) fn snapshot_preview(
         if base.is_null() {
             return None;
         }
-        let scale = (960. / width as f64).min(540. / height as f64).min(1.);
+        let scale = (max_width / width as f64)
+            .min(max_height / height as f64)
+            .min(1.);
         let target_width = (width as f64 * scale).round().max(1.) as u32;
         let target_height = (height as f64 * scale).round().max(1.) as u32;
-        let image = image::RgbaImage::from_fn(target_width, target_height, |x, y| {
-            let source_x = x as usize * width / target_width as usize;
-            let source_y = y as usize * height / target_height as usize;
-            let offset = source_y * stride + source_x * 4;
-            let pixel = unsafe { std::slice::from_raw_parts(base.add(offset), 4) };
-            // RenderImage consumes BGRA bytes even though image::Frame wraps RgbaImage.
-            image::Rgba([pixel[0], pixel[1], pixel[2], pixel[3]])
-        });
+        let data = unsafe { std::slice::from_raw_parts(base, required_bytes) };
+        // RenderImage consumes BGRA bytes even though image::Frame wraps RgbaImage.
+        let pixels = if (target_width as usize, target_height as usize) == (width, height) {
+            if stride == row_bytes {
+                data[..row_bytes * height].to_vec()
+            } else {
+                let mut pixels = Vec::with_capacity(row_bytes * height);
+                for row in data.chunks(stride).take(height) {
+                    pixels.extend_from_slice(&row[..row_bytes]);
+                }
+                pixels
+            }
+        } else {
+            cap_gpui_kernels::frame::downsample_nearest(
+                data,
+                width,
+                height,
+                stride,
+                target_width,
+                target_height,
+            )
+        };
+        let image = image::RgbaImage::from_raw(target_width, target_height, pixels)?;
         Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![
             image::Frame::new(image)
         ])))
@@ -917,6 +1131,27 @@ pub(crate) fn snapshot_preview(
 /// frame and is the only entity notified at camera rate. Chrome invalidation
 /// goes through the parent [`CameraWindow`] instead, so a frame draw reuses
 /// the cached toolbar subtree.
+fn same_picture(
+    a: &Option<Arc<crate::camera_picture::CameraPicture>>,
+    b: &Option<Arc<crate::camera_picture::CameraPicture>>,
+) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// The size a fresh bubble opens at: the picture's aspect, else the last
+/// camera frame kept from a parked preview.
+pub(crate) fn opening_window_size(state: &CameraWindowState, cx: &gpui::App) -> (f32, f32) {
+    let aspect = match &Feeds::global(cx).read(cx).camera_picture {
+        Some(picture) => BubbleAspect::Picture(picture.aspect()),
+        None => BubbleAspect::Camera(retained_preview_aspect(cx)),
+    };
+    bubble_window_size(state, aspect)
+}
+
 struct CameraPreviewView {
     #[cfg(target_os = "macos")]
     cutout_frame: Option<Arc<gpui::RenderImage>>,
@@ -935,10 +1170,18 @@ struct CameraPreviewView {
     retained_dims: Option<(usize, usize)>,
     retained_captured_at: Option<Instant>,
     reveal_started: Option<Instant>,
+    loading_started: Option<Instant>,
+    loading_fade_started: Option<Instant>,
+    loading_redraw: camera_loading::LoadingRedraw,
     retained_invalidated: bool,
     selection_revision: u64,
     frame_revision: Option<u64>,
     camera: Option<crate::feeds::SelectedCamera>,
+    /// The picture standing in for the camera. While set it is all the
+    /// bubble shows: no frames, no loading disc, no camera issues.
+    picture: Option<Arc<crate::camera_picture::CameraPicture>>,
+    /// A replaced picture, released from the sprite atlas on the next frame.
+    stale_picture: Option<Arc<gpui::RenderImage>>,
     /// Bumped by the canvas paint callback; the parent's cadence log reads it
     /// to prove notify-driven repaints actually present.
     paints: Arc<AtomicU32>,
@@ -947,8 +1190,14 @@ struct CameraPreviewView {
     /// ~20Hz whenever a microphone is selected, and each of those would
     /// repaint the whole preview for a message that did not change.
     camera_error: Option<String>,
-    effect_issue: Option<(&'static str, &'static str)>,
+    effect_issue: Option<EffectIssue>,
+    awaiting_access: bool,
+    /// The recording's camera was unplugged (`InputLost` in the Tauri
+    /// bubble, `camera.tsx:162-172`); cleared when it is back.
+    camera_disconnected: bool,
     _feeds_subscription: Subscription,
+    _access_subscription: Subscription,
+    _session_subscription: Option<Subscription>,
 }
 
 impl CameraPreviewView {
@@ -962,6 +1211,7 @@ impl CameraPreviewView {
         let feeds = Feeds::global(cx);
         let camera_error = feeds.read(cx).camera_error.clone();
         let camera = feeds.read(cx).camera.clone();
+        let picture = feeds.read(cx).camera_picture.clone();
         let state = store::load().camera_window.unwrap_or_default();
         let retained = cx
             .default_global::<ParkedCameraPreview>()
@@ -992,10 +1242,45 @@ impl CameraPreviewView {
             .detach();
         }
         let retained = retained.map(|retained| retained.image);
+        let access = crate::media_access::MediaAccess::global(cx);
+        let awaiting_access = awaiting_camera_access(cx);
+        let access_subscription = cx.observe(&access, |this: &mut Self, _, cx| {
+            let awaiting = awaiting_camera_access(cx);
+            if this.awaiting_access != awaiting {
+                this.awaiting_access = awaiting;
+                cx.notify();
+            }
+        });
+        let session = crate::session::RecordingSession::try_global(cx);
+        let camera_disconnected = session
+            .as_ref()
+            .is_some_and(|session| session.read(cx).disconnected_inputs().camera);
+        let session_subscription = session.map(|session| {
+            cx.observe(&session, |this: &mut Self, session, cx| {
+                let disconnected = session.read(cx).disconnected_inputs().camera;
+                if this.camera_disconnected != disconnected {
+                    this.camera_disconnected = disconnected;
+                    cx.notify();
+                }
+            })
+        });
         let feeds_subscription = cx.observe(&feeds, |this: &mut Self, feeds, cx| {
+            let awaiting = awaiting_camera_access(cx);
+            if this.awaiting_access != awaiting {
+                this.awaiting_access = awaiting;
+                cx.notify();
+            }
             let feeds = feeds.read(cx);
+            let picture = feeds.camera_picture.clone();
             let error = feeds.camera_error.clone();
             let camera = feeds.camera.clone();
+            if !same_picture(&this.picture, &picture) {
+                if let Some(previous) = this.picture.take() {
+                    this.stale_picture = Some(previous.image.clone());
+                }
+                this.picture = picture;
+                cx.notify();
+            }
             if this.camera_error != error || this.camera != camera {
                 if error.is_some() || this.camera != camera {
                     this.retained_invalidated = true;
@@ -1023,14 +1308,23 @@ impl CameraPreviewView {
             retained_dims,
             retained_captured_at,
             reveal_started: None,
+            loading_started: None,
+            loading_fade_started: None,
+            loading_redraw: camera_loading::LoadingRedraw::default(),
             retained_invalidated: false,
             selection_revision: 0,
             frame_revision: None,
             camera,
+            picture,
+            stale_picture: None,
             paints,
             camera_error,
             effect_issue: None,
+            awaiting_access,
+            camera_disconnected,
             _feeds_subscription: feeds_subscription,
+            _access_subscription: access_subscription,
+            _session_subscription: session_subscription,
         }
     }
 
@@ -1078,7 +1372,7 @@ impl CameraPreviewView {
 }
 
 impl Render for CameraPreviewView {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         if self.painted_cutout_frame.as_ref().is_some_and(|painted| {
             self.cutout_frame
@@ -1117,7 +1411,59 @@ impl Render for CameraPreviewView {
         self.retained_invalidated = false;
         let theme = self.theme;
         let radius = self.radius;
+        if let Some(image) = self.stale_picture.take() {
+            let _ = window.drop_image(image);
+        }
 
+        if let Some(picture) = &self.picture {
+            self.paints.fetch_add(1, Ordering::Relaxed);
+            return div()
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .rounded(px(radius))
+                .bg(theme.gray_1)
+                .child(
+                    gpui::img(picture.image.clone())
+                        .size_full()
+                        .rounded(px(radius))
+                        .object_fit(gpui::ObjectFit::Cover),
+                );
+        }
+
+        let showing_frame = self.latest_frame.is_some() || self.retained.is_some();
+        let awaiting_access = self.awaiting_access && !showing_frame && self.camera_error.is_none();
+        let has_issue = self.camera_disconnected
+            || self.camera_error.is_some()
+            || self.effect_issue.is_some()
+            || awaiting_access;
+
+        let loading = if !showing_frame {
+            self.loading_fade_started = None;
+            let started = *self.loading_started.get_or_insert_with(Instant::now);
+            Some((started, 1., !has_issue && !cx.reduce_motion()))
+        } else if let Some(started) = self.loading_started {
+            let fade_started = *self.loading_fade_started.get_or_insert_with(Instant::now);
+            let fade_seconds = if radius > 0. {
+                LOADING_FADE_OUT_SECONDS
+            } else {
+                CUTOUT_REVEAL_SECONDS
+            };
+            let progress = fade_started.elapsed().as_secs_f32() / fade_seconds;
+            if progress < 1. && !cx.reduce_motion() {
+                Some((
+                    started,
+                    1. - progress * progress * (3. - 2. * progress),
+                    true,
+                ))
+            } else {
+                self.loading_started = None;
+                self.loading_fade_started = None;
+                None
+            }
+        } else {
+            None
+        };
         let mut container = div()
             .relative()
             .size_full()
@@ -1167,10 +1513,15 @@ impl Render for CameraPreviewView {
         if let Some(image) = self.cutout_frame.clone() {
             self.painted_cutout_frame = Some(image.clone());
             self.paints.fetch_add(1, Ordering::Relaxed);
+            // The cutout window is transparent, so the person fades in while
+            // the loading disc fades out; a raw surface cannot take opacity,
+            // but the bubble's opaque glass covers it during its own fade.
+            let reveal = loading.map_or(1., |(_, opacity, _)| 1. - opacity);
             container = container.child(
                 gpui::img(image)
                     .size_full()
-                    .object_fit(gpui::ObjectFit::Cover),
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .opacity(reveal),
             );
         }
 
@@ -1203,34 +1554,54 @@ impl Render for CameraPreviewView {
             };
         }
 
-        let showing_frame = self.latest_frame.is_some() || self.retained.is_some();
-
-        if !showing_frame {
-            container = container.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(16.))
-                    .text_color(theme.gray_11)
-                    .child("Loading camera..."),
-            );
+        if let Some((started, opacity, animate)) = loading {
+            container = container.child(camera_loading::camera_loading(
+                started,
+                radius,
+                opacity,
+                animate,
+                !has_issue,
+                self.loading_redraw.clone(),
+            ));
         }
 
         // `CameraIssueOverlay` (`camera.tsx:911-955`): a black/75 wash over
         // the preview with a centred, size-scaled title + message. The
         // `backdrop-blur-xs` behind it has no per-element hook in this gpui
         // rev (the recording overlay documents the same gap).
-        if let Some((title, message)) = self
+        let access_issue = self
             .camera_error
             .as_deref()
-            .map(camera_issue)
-            .or(self.effect_issue)
+            .is_some_and(|error| error.contains("access is unavailable"));
+        if let Some((title, message)) = self
+            .camera_disconnected
+            .then(|| {
+                (
+                    tr::camera::issue::disconnected_title(),
+                    tr::camera::issue::disconnected_message(),
+                )
+            })
+            .or(self.camera_error.as_deref().map(camera_issue))
+            .or(self.effect_issue.map(EffectIssue::text))
+            .or(awaiting_access.then(|| {
+                (
+                    tr::camera::waiting_title(),
+                    tr::common::choose_allow_prompt(),
+                )
+            }))
         {
             let metrics = overlay_metrics(self.size);
             container = container.child(
                 div()
+                    .id("camera-issue")
+                    .when(access_issue, |overlay| {
+                        overlay.cursor_pointer().on_click(|_, _, cx| {
+                            let access = crate::media_access::MediaAccess::global(cx);
+                            access.update(cx, |access, cx| {
+                                access.request(crate::permissions::OSPermission::Camera, cx)
+                            });
+                        })
+                    })
                     .absolute()
                     .inset_0()
                     .flex()
@@ -1295,13 +1666,93 @@ impl CameraToolbarView {
 }
 
 impl Render for CameraToolbarView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(camera) = self.camera.upgrade() else {
             return div().into_any_element();
         };
         camera.update(cx, |camera, cx| {
-            camera.render_toolbar(cx).into_any_element()
+            camera.hints.begin_frame();
+            let reduce_motion = cx.reduce_motion();
+            let toolbar = camera.render_toolbar(cx).into_any_element();
+            // Deferred so the hint paints over the preview, which comes after
+            // the toolbar. Hints are placed in window coordinates, and the
+            // picker's Camera Only view draws this camera mid-overlay, so the
+            // hint is pinned to the window's origin, not to the toolbar.
+            let hint = camera
+                .hints
+                .render(window, &camera.theme, reduce_motion)
+                .map(|hint| {
+                    gpui::deferred(
+                        gpui::anchored()
+                            .position(gpui::point(px(0.), px(0.)))
+                            .child(hint),
+                    )
+                    .with_priority(1)
+                });
+            div()
+                .size_full()
+                .child(toolbar)
+                .children(hint)
+                .into_any_element()
         })
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct ConvertJob {
+    frame: cap_recording::NativeCameraFrame,
+    settings: ConvertSettings,
+}
+
+/// What a frame was converted for. A result whose settings no longer match
+/// the window's (another camera selected, blur or mirroring toggled while it
+/// converted) is dropped; the next frame arrives within a frame interval.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq)]
+struct ConvertSettings {
+    epoch: u64,
+    blur_mode: Option<cap_camera_effects::BlurMode>,
+    mirrored: bool,
+    rebuilds: u64,
+}
+
+/// The `camera-preview-convert` thread. The VideoToolbox transfer (and the
+/// mirror pass) blocks until the hardware finishes, ~4-5 ms per frame, which
+/// stalled every main-thread frame while it ran on the main thread.
+#[cfg(target_os = "macos")]
+struct ConvertBridge {
+    tx: flume::Sender<ConvertJob>,
+    _pump: gpui::Task<()>,
+}
+
+#[cfg(target_os = "macos")]
+fn run_preview_conversion(
+    jobs: flume::Receiver<ConvertJob>,
+    converted: flume::Sender<(Option<frame::Converted>, ConvertSettings)>,
+) {
+    let mut converter = None;
+    let mut rebuilds = None;
+    while let Ok(mut job) = jobs.recv() {
+        // Latest wins: a frame that queued behind a slow conversion is stale.
+        while let Ok(newer) = jobs.try_recv() {
+            job = newer;
+        }
+        let settings = job.settings;
+        let force_rebuild = rebuilds.is_some_and(|rebuilds| rebuilds != settings.rebuilds);
+        rebuilds = Some(settings.rebuilds);
+        let max_dims = settings.blur_mode.map(|_| camera_blur::BLUR_MAX_DIMS);
+        let result = frame::FrameConverter::convert(
+            &mut converter,
+            &job.frame,
+            max_dims,
+            settings.mirrored,
+            force_rebuild,
+        );
+        // Blocks while the main thread still holds the previous result, so the
+        // ring never gets more than one frame ahead of what it painted.
+        if converted.send((result, settings)).is_err() {
+            return;
+        }
     }
 }
 
@@ -1329,14 +1780,32 @@ pub struct CameraWindow {
     chrome_visible: bool,
     resizing: Option<ResizeDrag>,
     hovered_handle: Option<ResizeCorner>,
+    hints: crate::ui::Hints,
     #[cfg(target_os = "macos")]
-    converter: Option<frame::FrameConverter>,
+    convert: Option<ConvertBridge>,
+    /// Bumped when the mirror toggle changes, so the conversion thread
+    /// rebuilds its rings and retries a rotation session that failed before.
+    #[cfg(target_os = "macos")]
+    convert_rebuilds: u64,
+    /// Inline conversion when the thread could not be spawned.
+    #[cfg(target_os = "macos")]
+    fallback_converter: Option<frame::FrameConverter>,
+    #[cfg(target_os = "macos")]
+    fallback_rebuilds: Option<u64>,
     #[cfg(target_os = "macos")]
     blur: Option<BlurBridge>,
     #[cfg(target_os = "macos")]
     effect_failures: PreviewEffectFailures,
     preview: Entity<CameraPreviewView>,
     toolbar: Entity<CameraToolbarView>,
+    /// `Feeds::camera_picture`'s aspect while a picture stands in for the
+    /// camera; it sizes the bubble like a frame would.
+    picture_aspect: Option<f32>,
+    _feeds_subscription: Subscription,
+    camera_changes_allowed: bool,
+    _session_subscription: Option<Subscription>,
+    #[cfg(target_os = "linux")]
+    _clean_capture_subscription: Subscription,
     frame_dims: Option<(usize, usize)>,
     retained_aspect: Option<f32>,
     // Cadence instrumentation: proves the preview stays live (delivered) and
@@ -1393,6 +1862,7 @@ impl CameraWindow {
         })();
         crate::recording::StudioCameraSnapshot {
             blur: self.state.background_blur,
+            shape: self.state.shape,
             placement,
         }
     }
@@ -1406,9 +1876,18 @@ impl CameraWindow {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         use x11rb::protocol::xproto::ConnectionExt as _;
 
-        let frame_dimensions = self
-            .frame_dims
-            .context("Camera recording requires a delivered preview frame")?;
+        let aspect = match self.picture_aspect {
+            Some(aspect) => BubbleAspect::Picture(aspect),
+            None => {
+                let (width, height) = self
+                    .frame_dims
+                    .context("Camera recording requires a delivered preview frame")?;
+                if width == 0 || height == 0 {
+                    anyhow::bail!("Camera recording requires valid delivered frame dimensions");
+                }
+                BubbleAspect::Camera(Some(width as f32 / height as f32))
+            }
+        };
         let window_id = match HasWindowHandle::window_handle(window)?.as_raw() {
             RawWindowHandle::Xlib(handle) => u32::try_from(handle.window)?,
             RawWindowHandle::Xcb(handle) => handle.window.get(),
@@ -1423,9 +1902,9 @@ impl CameraWindow {
             anyhow::bail!("Camera client and root window are on different X11 screens");
         }
         let viewport = window.viewport_size();
-        linux_camera_recording_snapshot(
+        linux_bubble_recording_snapshot(
             self.state,
-            frame_dimensions,
+            aspect,
             LinuxCameraPhysicalRect {
                 x: i32::from(origin.dst_x),
                 y: i32::from(origin.dst_y),
@@ -1436,6 +1915,15 @@ impl CameraWindow {
             window.scale_factor(),
             self.picker_size,
         )
+    }
+
+    fn refresh_camera_changes_allowed(&mut self, cx: &mut Context<Self>) {
+        let allowed = crate::camera_picture::can_change(cx);
+        if self.camera_changes_allowed != allowed {
+            self.camera_changes_allowed = allowed;
+            self.hints.dismiss();
+            cx.notify();
+        }
     }
 
     pub(crate) fn retain_preview(&self, cx: &mut Context<Self>) {
@@ -1528,6 +2016,36 @@ impl CameraWindow {
         });
         let camera = cx.entity();
         let toolbar = cx.new(|cx| CameraToolbarView::new(&camera, cx));
+        let feeds = Feeds::global(cx);
+        let picture_aspect = feeds
+            .read(cx)
+            .camera_picture
+            .as_ref()
+            .map(|picture| picture.aspect());
+        let camera_changes_allowed = crate::camera_picture::can_change(cx);
+        let session_subscription =
+            crate::session::RecordingSession::try_global(cx).map(|session| {
+                cx.observe(&session, |this: &mut Self, _, cx| {
+                    this.refresh_camera_changes_allowed(cx)
+                })
+            });
+        #[cfg(target_os = "linux")]
+        let clean_capture_subscription =
+            cx.observe_global::<crate::app_windows::AppWindows>(|this: &mut Self, cx| {
+                this.refresh_camera_changes_allowed(cx)
+            });
+        let feeds_subscription = cx.observe_in(&feeds, window, |this, feeds, window, cx| {
+            let aspect = feeds
+                .read(cx)
+                .camera_picture
+                .as_ref()
+                .map(|picture| picture.aspect());
+            if this.picture_aspect != aspect {
+                this.picture_aspect = aspect;
+                this.apply_window_size(window, cx);
+                cx.notify();
+            }
+        });
 
         // `currentWindow.onMoved` + the 400ms position sync
         // (`camera.tsx:167-216`): every move lands in the shared store,
@@ -1546,14 +2064,27 @@ impl CameraWindow {
             chrome_visible: false,
             resizing: None,
             hovered_handle: None,
+            hints: crate::ui::Hints::default(),
             #[cfg(target_os = "macos")]
-            converter: None,
+            convert: None,
+            #[cfg(target_os = "macos")]
+            convert_rebuilds: 0,
+            #[cfg(target_os = "macos")]
+            fallback_converter: None,
+            #[cfg(target_os = "macos")]
+            fallback_rebuilds: None,
             #[cfg(target_os = "macos")]
             blur: None,
             #[cfg(target_os = "macos")]
             effect_failures: PreviewEffectFailures::default(),
             preview,
             toolbar,
+            picture_aspect,
+            _feeds_subscription: feeds_subscription,
+            camera_changes_allowed,
+            _session_subscription: session_subscription,
+            #[cfg(target_os = "linux")]
+            _clean_capture_subscription: clean_capture_subscription,
             frame_dims: None,
             retained_aspect,
             frames_in_window: 0,
@@ -1574,6 +2105,7 @@ impl CameraWindow {
         self.resizing = None;
         self.chrome_visible = false;
         self.hovered_handle = None;
+        self.hints.dismiss();
         if !inline {
             self.apply_window_size(window, cx);
         }
@@ -1581,7 +2113,7 @@ impl CameraWindow {
     }
 
     pub fn inline_size(&self, viewport: (f32, f32)) -> (f32, f32) {
-        inline_preview_size(&self.state, self.frame_aspect(), viewport)
+        inline_bubble_size(&self.state, self.bubble_aspect(), viewport)
     }
 
     pub fn is_inline(&self) -> bool {
@@ -1631,76 +2163,37 @@ impl CameraWindow {
             let Some(epoch) = Feeds::global(cx).read(cx).camera_preview_epoch() else {
                 return;
             };
-            use core_foundation::base::TCFType as _;
-            use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
-
             let failures_before = self.effect_failures;
             if self.state.background_blur != BlurMode::Off && camera_blur::is_low_spec_preview() {
                 self.effect_failures.blur = true;
             }
-            let blur_mode = self.active_blur_mode();
-            let max_dims = blur_mode.is_some().then_some(camera_blur::BLUR_MAX_DIMS);
-            if let Some(converted) = frame::FrameConverter::convert(
-                &mut self.converter,
-                &frame,
-                max_dims,
-                self.state.mirrored,
-            ) {
-                self.effect_failures.mirror = self.state.mirrored && !converted.mirrored;
-                let first_frame = self.frame_dims.is_none();
-                let dims = converted.dims;
-                let dims_changed = self.frame_dims != Some(dims);
-                self.frame_dims = Some(dims);
-
-                let mut paint_raw = blur_mode.is_none();
-                if let Some(mode) = blur_mode {
-                    let job = camera_blur::BlurJob {
-                        buffer: camera_blur::SendPixelBuf(converted.buffer.clone()),
-                        width: dims.0 as u32,
-                        height: dims.1 as u32,
-                        ring_generation: converted.generation,
-                        mode,
-                    };
-                    match self.ensure_blur_bridge(epoch, window, cx).tx.try_send(job) {
-                        Ok(()) => {}
-                        // Worker busy: drop this frame and keep the last
-                        // painted one -- the bounded(1) latest-wins shape of
-                        // the Tauri preview's `camera_tx` (`camera.rs:424`).
-                        Err(flume::TrySendError::Full(_)) => {}
-                        Err(flume::TrySendError::Disconnected(_)) => {
-                            // The worker could not come up (no device, no
-                            // ONNX runtime, low-level failure). Same degrade
-                            // as `ensure_blur_processor` returning false:
-                            // raw frames, latched until the mode changes.
-                            tracing::warn!(
-                                "camera blur worker unavailable; preview continues unblurred"
-                            );
-                            self.blur = None;
-                            self.effect_failures.blur = true;
-                            paint_raw = true;
-                        }
-                    }
-                }
-
-                if paint_raw {
-                    let raw =
-                        converted.buffer.as_ref() as *const cidre::cv::PixelBuf as CVPixelBufferRef;
-                    let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw) };
-                    self.preview
-                        .update(cx, |preview, cx| preview.set_frame(buffer, dims, cx));
-                }
-                if dims_changed {
-                    self.apply_window_size(window, cx);
-                    cx.notify();
-                }
-                if first_frame && !window.is_window_active() {
-                    window.refresh();
-                }
-            } else if self.frame_dims.is_none() && self.frames_in_window == 0 {
-                tracing::warn!("camera frame could not be converted for preview");
-            }
             if failures_before != self.effect_failures {
                 self.sync_effect_feedback(cx);
+            }
+            let job = ConvertJob {
+                frame,
+                settings: self.convert_settings(epoch),
+            };
+            match self.ensure_convert_bridge(window, cx).tx.try_send(job) {
+                // A full queue means the thread is mid-conversion; it picks up
+                // the next frame.
+                Ok(()) | Err(flume::TrySendError::Full(_)) => {}
+                Err(flume::TrySendError::Disconnected(job)) => {
+                    let settings = job.settings;
+                    let max_dims = settings.blur_mode.map(|_| camera_blur::BLUR_MAX_DIMS);
+                    let force_rebuild = self
+                        .fallback_rebuilds
+                        .is_some_and(|rebuilds| rebuilds != settings.rebuilds);
+                    self.fallback_rebuilds = Some(settings.rebuilds);
+                    let converted = frame::FrameConverter::convert(
+                        &mut self.fallback_converter,
+                        &job.frame,
+                        max_dims,
+                        settings.mirrored,
+                        force_rebuild,
+                    );
+                    self.converted_arrived(converted, settings, window, cx);
+                }
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -1770,6 +2263,128 @@ impl CameraWindow {
     }
 
     #[cfg(target_os = "macos")]
+    fn convert_settings(&self, epoch: u64) -> ConvertSettings {
+        ConvertSettings {
+            epoch,
+            blur_mode: self.active_blur_mode(),
+            mirrored: self.state.mirrored,
+            rebuilds: self.convert_rebuilds,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn converted_arrived(
+        &mut self,
+        converted: Option<frame::Converted>,
+        settings: ConvertSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(epoch) = Feeds::global(cx).read(cx).camera_preview_epoch() else {
+            return;
+        };
+        if settings != self.convert_settings(epoch) {
+            return;
+        }
+        let blur_mode = settings.blur_mode;
+        use core_foundation::base::TCFType as _;
+        use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
+
+        let failures_before = self.effect_failures;
+        if let Some(converted) = converted {
+            self.effect_failures.mirror = self.state.mirrored && !converted.mirrored;
+            let first_frame = self.frame_dims.is_none();
+            let dims = converted.dims;
+            let dims_changed = self.frame_dims != Some(dims);
+            self.frame_dims = Some(dims);
+
+            let mut paint_raw = blur_mode.is_none();
+            if let Some(mode) = blur_mode {
+                let job = camera_blur::BlurJob {
+                    buffer: camera_blur::SendPixelBuf(converted.buffer.clone()),
+                    width: dims.0 as u32,
+                    height: dims.1 as u32,
+                    ring_generation: converted.generation,
+                    mode,
+                };
+                match self.ensure_blur_bridge(epoch, window, cx).tx.try_send(job) {
+                    Ok(()) => {}
+                    // Worker busy: drop this frame and keep the last
+                    // painted one -- the bounded(1) latest-wins shape of
+                    // the Tauri preview's `camera_tx` (`camera.rs:424`).
+                    Err(flume::TrySendError::Full(_)) => {}
+                    Err(flume::TrySendError::Disconnected(_)) => {
+                        // The worker could not come up (no device, no
+                        // ONNX runtime, low-level failure). Same degrade
+                        // as `ensure_blur_processor` returning false:
+                        // raw frames, latched until the mode changes.
+                        tracing::warn!(
+                            "camera blur worker unavailable; preview continues unblurred"
+                        );
+                        self.blur = None;
+                        self.effect_failures.blur = true;
+                        paint_raw = true;
+                    }
+                }
+            }
+
+            if paint_raw {
+                let raw =
+                    converted.buffer.as_ref() as *const cidre::cv::PixelBuf as CVPixelBufferRef;
+                let buffer = unsafe { CVPixelBuffer::wrap_under_get_rule(raw) };
+                self.preview
+                    .update(cx, |preview, cx| preview.set_frame(buffer, dims, cx));
+            }
+            if dims_changed {
+                self.apply_window_size(window, cx);
+                cx.notify();
+            }
+            if first_frame && !window.is_window_active() {
+                window.refresh();
+            }
+        } else if self.frame_dims.is_none() && self.frames_in_window == 0 {
+            tracing::warn!("camera frame could not be converted for preview");
+        }
+        if failures_before != self.effect_failures {
+            self.sync_effect_feedback(cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn ensure_convert_bridge(&mut self, window: &Window, cx: &mut Context<Self>) -> &ConvertBridge {
+        if self.convert.is_none() {
+            let (job_tx, job_rx) = flume::bounded::<ConvertJob>(1);
+            let (out_tx, out_rx) = flume::bounded(1);
+            if let Err(error) = std::thread::Builder::new()
+                .name("camera-preview-convert".into())
+                .stack_size(crate::MEDIA_THREAD_STACK_SIZE)
+                .spawn(move || run_preview_conversion(job_rx, out_tx))
+            {
+                // job_rx is gone; the caller's try_send sees Disconnected and
+                // converts inline.
+                tracing::warn!("camera preview conversion thread failed to spawn: {error}");
+            }
+            let pump = cx.spawn_in(window, async move |this, cx| {
+                while let Ok((converted, settings)) = out_rx.recv_async().await {
+                    if this
+                        .update_in(cx, |this: &mut CameraWindow, window, cx| {
+                            this.converted_arrived(converted, settings, window, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            self.convert = Some(ConvertBridge {
+                tx: job_tx,
+                _pump: pump,
+            });
+        }
+        self.convert.as_ref().expect("just ensured")
+    }
+
+    #[cfg(target_os = "macos")]
     fn ensure_blur_bridge(
         &mut self,
         epoch: u64,
@@ -1788,6 +2403,7 @@ impl CameraWindow {
             let (out_tx, out_rx) = flume::bounded::<camera_blur::BlurOutput>(2);
             if let Err(error) = std::thread::Builder::new()
                 .name("camera-blur".into())
+                .stack_size(crate::MEDIA_THREAD_STACK_SIZE)
                 .spawn(move || camera_blur::run(job_rx, out_tx))
             {
                 // job_rx is gone; the caller's try_send sees Disconnected and
@@ -1864,8 +2480,19 @@ impl CameraWindow {
             .or(self.retained_aspect)
     }
 
-    fn toolbar_scale(&self) -> f32 {
-        0.7 + normalized_size(&self.state) * 0.3
+    fn bubble_aspect(&self) -> BubbleAspect {
+        match self.picture_aspect {
+            Some(aspect) => BubbleAspect::Picture(aspect),
+            None => BubbleAspect::Camera(self.frame_aspect()),
+        }
+    }
+
+    fn toolbar_fit(&self, most: usize) -> (f32, usize) {
+        let width = self.picker_size.map_or_else(
+            || bubble_dimensions(&self.state, self.bubble_aspect()).0,
+            |(width, _)| width,
+        );
+        toolbar_fit(0.7 + normalized_size(&self.state) * 0.3, Some(width), most)
     }
 
     /// Pushes the chrome inputs the preview renders with (its own notify is
@@ -1896,7 +2523,7 @@ impl CameraWindow {
         {
             self.effect_failures.reset_changed(before, self.state);
             if before.mirrored != self.state.mirrored {
-                self.converter = None;
+                self.convert_rebuilds += 1;
             }
             self.sync_effect_feedback(cx);
             if self.state.background_blur == BlurMode::Off {
@@ -1924,7 +2551,7 @@ impl CameraWindow {
         }
         let (width, height) = self
             .picker_size
-            .unwrap_or_else(|| window_size(&self.state, self.frame_aspect()));
+            .unwrap_or_else(|| bubble_window_size(&self.state, self.bubble_aspect()));
         let generation = self.size_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let generations = self.size_generation.clone();
 
@@ -2016,6 +2643,7 @@ impl CameraWindow {
     fn queue_position_save(&mut self, window: &Window, cx: &mut Context<Self>) {
         let origin = window.bounds().origin;
         let (x, y) = (f32::from(origin.x), f32::from(origin.y));
+        let capture_scale = f64::from(crate::target_overlay::capture_scale_factor(window));
         if self
             .last_saved_position
             .is_some_and(|(sx, sy)| (sx - x).abs() < 1. && (sy - y).abs() < 1.)
@@ -2030,7 +2658,7 @@ impl CameraWindow {
             .spawn(async move {
                 executor.timer(Duration::from_millis(200)).await;
                 if generations.load(Ordering::Acquire) == generation {
-                    persist_camera_position(x as f64, y as f64);
+                    persist_camera_position(x as f64, y as f64, capture_scale);
                 }
             })
             .detach();
@@ -2040,7 +2668,10 @@ impl CameraWindow {
         // Deselecting the camera is what closes the window (`Feeds` observes
         // the selection); mirrors the Tauri close button closing the webview
         // and the main window's selection following it.
-        Feeds::global(cx).update(cx, |feeds, cx| feeds.set_camera(None, cx));
+        Feeds::global(cx).update(cx, |feeds, cx| {
+            feeds.set_camera_picture(None, cx);
+            feeds.set_camera(None, cx);
+        });
     }
 
     // Mirrors `ControlButton`'s prop list; a config struct would just rename
@@ -2054,12 +2685,17 @@ impl CameraWindow {
         pressed: bool,
         scale: f32,
         label: Option<&'static str>,
+        hint: Hint,
         cx: &mut Context<Self>,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let theme = self.theme;
         div()
             .id(id)
+            .child(self.hints.anchor(id, hint))
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                this.hints.hover(id, *hovered, cx, |this| &mut this.hints);
+            }))
             .p(px(8. * scale))
             .rounded(px(8. * scale))
             .when(pressed, |this| {
@@ -2116,7 +2752,23 @@ impl CameraWindow {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let scale = self.toolbar_scale();
+        let picture = self.picture_aspect.is_some();
+        // Switching between camera and picture is for setting up, never mid
+        // recording, and the picker's Camera Only view needs a real camera.
+        let switching = self.camera_changes_allowed && !self.inline;
+        let back_to_camera = picture && Feeds::global(cx).read(cx).previous_camera.is_some();
+        // Beyond close, size and shape, in the order they give way when the
+        // bubble is narrow (last first). A picture has nothing to mirror or
+        // blur.
+        let extras: &[&str] = match (picture, switching) {
+            (false, true) => &["picture", "mirror", "blur"],
+            (false, false) => &["mirror", "blur"],
+            (true, true) if back_to_camera => &["change-picture", "use-camera"],
+            (true, true) => &["change-picture"],
+            (true, false) => &[],
+        };
+        let (scale, buttons) = self.toolbar_fit(3 + extras.len());
+        let extras = &extras[..buttons.saturating_sub(3)];
         #[cfg(target_os = "macos")]
         let (mirror_failed, blur_failed) = (self.effect_failures.mirror, self.effect_failures.blur);
         #[cfg(not(target_os = "macos"))]
@@ -2126,6 +2778,7 @@ impl CameraWindow {
             CameraShape::Square => "icons/square.svg",
             CameraShape::Full => "icons/rectangle-horizontal.svg",
         };
+        let hints = toolbar_hints(&self.state, mirror_failed, blur_failed);
 
         div()
             .h(px(CAMERA_TOOLBAR_HEIGHT))
@@ -2155,17 +2808,25 @@ impl CameraWindow {
                         false,
                         scale,
                         None,
+                        hints.close,
                         cx,
-                        |this, _, cx| this.close(cx),
+                        |this, _, cx| {
+                            this.hints.dismiss();
+                            this.close(cx);
+                        },
                     ))
+                    // Size and shape resize the window under the pointer, so
+                    // their hints go on click, as a macOS tooltip does.
                     .child(self.toolbar_button(
                         "size",
                         "icons/enlarge.svg",
                         self.state.size >= CAMERA_PRESET_LARGE,
                         scale,
                         None,
+                        hints.size,
                         cx,
                         |this, window, cx| {
+                            this.hints.dismiss();
                             this.mutate_state(window, cx, |state| {
                                 state.size = if state.size < CAMERA_PRESET_LARGE {
                                     CAMERA_PRESET_LARGE
@@ -2181,8 +2842,10 @@ impl CameraWindow {
                         self.state.shape != CameraShape::Round,
                         scale,
                         None,
+                        hints.shape,
                         cx,
                         |this, window, cx| {
+                            this.hints.dismiss();
                             this.mutate_state(window, cx, |state| {
                                 state.shape = match state.shape {
                                     CameraShape::Round => CameraShape::Square,
@@ -2192,39 +2855,98 @@ impl CameraWindow {
                             })
                         },
                     ))
-                    // Preview-only, like both Tauri paths (the WGSL UV flip /
-                    // the legacy `scaleX(-1)`); the recorded camera track is
-                    // never mirrored by either app.
-                    .child(self.toolbar_button(
-                        "mirror",
-                        "icons/arrows.svg",
-                        self.state.mirrored && !mirror_failed,
-                        scale,
-                        mirror_failed.then_some("!"),
-                        cx,
-                        |this, window, cx| {
-                            this.mutate_state(window, cx, |state| {
-                                state.mirrored = !state.mirrored;
-                            })
-                        },
-                    ))
-                    .child(self.toolbar_button(
-                        "blur",
-                        "icons/person-standing.svg",
-                        self.state.background_blur != BlurMode::Off && !blur_failed,
-                        scale,
-                        if blur_failed {
-                            Some("!")
-                        } else {
-                            self.state.background_blur.label()
-                        },
-                        cx,
-                        |this, window, cx| {
-                            this.mutate_state(window, cx, |state| {
-                                state.background_blur = state.background_blur.cycle();
-                            })
-                        },
-                    )),
+                    .children(extras.iter().map(|extra| {
+                        match *extra {
+                            "picture" => self
+                                .toolbar_button(
+                                    "picture",
+                                    "icons/image.svg",
+                                    false,
+                                    scale,
+                                    None,
+                                    hints.picture.clone(),
+                                    cx,
+                                    |this, window, cx| {
+                                        this.hints.dismiss();
+                                        crate::camera_picture::select_or_choose(window, cx);
+                                    },
+                                )
+                                .into_any_element(),
+                            "change-picture" => self
+                                .toolbar_button(
+                                    "change-picture",
+                                    "icons/image.svg",
+                                    true,
+                                    scale,
+                                    None,
+                                    hints.change_picture.clone(),
+                                    cx,
+                                    |this, window, cx| {
+                                        this.hints.dismiss();
+                                        crate::camera_picture::choose(window, cx);
+                                    },
+                                )
+                                .into_any_element(),
+                            "use-camera" => self
+                                .toolbar_button(
+                                    "use-camera",
+                                    "icons/camera.svg",
+                                    false,
+                                    scale,
+                                    None,
+                                    hints.use_camera.clone(),
+                                    cx,
+                                    |this, _, cx| {
+                                        this.hints.dismiss();
+                                        if crate::camera_picture::can_change(cx) {
+                                            Feeds::global(cx).update(cx, |feeds, cx| {
+                                                feeds.use_previous_camera(cx)
+                                            });
+                                        }
+                                    },
+                                )
+                                .into_any_element(),
+                            // Preview-only, like both Tauri paths (the WGSL UV
+                            // flip / the legacy `scaleX(-1)`); the recorded camera
+                            // track is never mirrored by either app.
+                            "mirror" => self
+                                .toolbar_button(
+                                    "mirror",
+                                    "icons/arrows.svg",
+                                    self.state.mirrored && !mirror_failed,
+                                    scale,
+                                    mirror_failed.then_some("!"),
+                                    hints.mirror.clone(),
+                                    cx,
+                                    |this, window, cx| {
+                                        this.mutate_state(window, cx, |state| {
+                                            state.mirrored = !state.mirrored;
+                                        })
+                                    },
+                                )
+                                .into_any_element(),
+                            _ => self
+                                .toolbar_button(
+                                    "blur",
+                                    "icons/person-standing.svg",
+                                    self.state.background_blur != BlurMode::Off && !blur_failed,
+                                    scale,
+                                    if blur_failed {
+                                        Some("!")
+                                    } else {
+                                        self.state.background_blur.label()
+                                    },
+                                    hints.blur.clone(),
+                                    cx,
+                                    |this, window, cx| {
+                                        this.mutate_state(window, cx, |state| {
+                                            state.background_blur = state.background_blur.cycle();
+                                        })
+                                    },
+                                )
+                                .into_any_element(),
+                        }
+                    })),
             )
     }
 
@@ -2376,6 +3098,7 @@ impl CameraWindow {
                         cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                             window.prevent_default();
                             cx.stop_propagation();
+                            this.hints.dismiss();
                             let (start_size, start_picker_size) =
                                 resize_start(this.state.size, this.picker_size);
                             this.resizing = Some(ResizeDrag {
@@ -2449,6 +3172,69 @@ impl CameraWindow {
     }
 }
 
+struct ToolbarHints {
+    close: Hint,
+    size: Hint,
+    shape: Hint,
+    mirror: Hint,
+    blur: Hint,
+    picture: Hint,
+    change_picture: Hint,
+    use_camera: Hint,
+}
+
+fn toolbar_hints(
+    state: &CameraWindowState,
+    mirror_failed: bool,
+    blur_failed: bool,
+) -> ToolbarHints {
+    let hint = |title: &'static str| Hint::new(title).pinned(HintSide::Below);
+    let size = if state.size < CAMERA_PRESET_LARGE {
+        tr::camera::toolbar::larger()
+    } else {
+        tr::camera::toolbar::smaller()
+    };
+    let shape = match state.shape {
+        CameraShape::Round => tr::camera::toolbar::shape_to_square(),
+        CameraShape::Square => tr::camera::toolbar::shape_to_full(),
+        CameraShape::Full => tr::camera::toolbar::shape_to_round(),
+    };
+    let mirror = if mirror_failed {
+        hint(tr::camera::effects::mirror_title()).body(tr::camera::effects::mirror_message())
+    } else {
+        hint(tr::camera::toolbar::mirror()).body(if state.mirrored {
+            tr::camera::toolbar::mirror_on()
+        } else {
+            tr::camera::toolbar::mirror_off()
+        })
+    };
+    let blur = if blur_failed {
+        hint(tr::camera::effects::blur_title()).body(tr::camera::effects::blur_message())
+    } else {
+        hint(tr::camera::toolbar::blur()).body(match state.background_blur {
+            BlurMode::Off => tr::camera::toolbar::blur_off(),
+            BlurMode::Light => tr::camera::toolbar::blur_light(),
+            BlurMode::Heavy if state.background_blur.cycle() == BlurMode::Remove => {
+                tr::camera::toolbar::blur_heavy_then_cutout()
+            }
+            BlurMode::Heavy => tr::camera::toolbar::blur_heavy_then_off(),
+            BlurMode::Remove => tr::camera::toolbar::blur_cutout(),
+        })
+    };
+    ToolbarHints {
+        picture: hint(tr::camera::toolbar::picture()).body(tr::camera::toolbar::picture_body()),
+        change_picture: hint(tr::camera::toolbar::change_picture())
+            .body(tr::camera::toolbar::change_picture_body()),
+        use_camera: hint(tr::camera::toolbar::use_camera())
+            .body(tr::camera::toolbar::use_camera_body()),
+        close: hint(tr::camera::toolbar::close()),
+        size: hint(size).body(tr::camera::toolbar::size_body()),
+        shape: hint(tr::camera::toolbar::shape()).body(shape),
+        mirror,
+        blur,
+    }
+}
+
 impl Render for CameraWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let resizing = self.resizing.is_some();
@@ -2458,7 +3244,8 @@ impl Render for CameraWindow {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Geist")
+            .font_family(crate::theme::UI_FONT)
+            .locale_font()
             // `body { font-weight: 500 }` (`ui-solid/src/main.css:189-192`).
             .font_weight(FontWeight::MEDIUM)
             // One hover region for the whole window -- bubble, toolbar and
@@ -2549,34 +3336,52 @@ struct StoredWindowPosition {
     display_id: Option<scap_targets::DisplayId>,
 }
 
-fn display_contains(display: &scap_targets::Display, x: f64, y: f64) -> bool {
+/// Capture bounds in window coordinates. `capture_scale` is
+/// [`crate::target_overlay::capture_scale_factor`]: X11 capture bounds are
+/// physical pixels while window positions are logical.
+fn window_space(
+    bounds: scap_targets::bounds::LogicalBounds,
+    capture_scale: f64,
+) -> scap_targets::bounds::LogicalBounds {
+    use scap_targets::bounds::{LogicalBounds, LogicalPosition, LogicalSize};
+    LogicalBounds::new(
+        LogicalPosition::new(
+            bounds.position().x() / capture_scale,
+            bounds.position().y() / capture_scale,
+        ),
+        LogicalSize::new(
+            bounds.size().width() / capture_scale,
+            bounds.size().height() / capture_scale,
+        ),
+    )
+}
+
+fn display_contains(display: &scap_targets::Display, x: f64, y: f64, capture_scale: f64) -> bool {
     display.raw_handle().logical_bounds().is_some_and(|bounds| {
-        x >= bounds.position().x()
-            && x < bounds.position().x() + bounds.size().width()
-            && y >= bounds.position().y()
-            && y < bounds.position().y() + bounds.size().height()
+        window_space(bounds, capture_scale)
+            .contains_point(scap_targets::bounds::LogicalPosition::new(x, y))
     })
 }
 
 /// `display_for_position` (`lib.rs:1612-1625`).
-pub fn display_for_point(x: f64, y: f64) -> Option<scap_targets::Display> {
+pub fn display_for_point(x: f64, y: f64, capture_scale: f64) -> Option<scap_targets::Display> {
     scap_targets::Display::list()
         .into_iter()
-        .find(|display| display_contains(display, x, y))
+        .find(|display| display_contains(display, x, y, capture_scale))
 }
 
 /// `is_position_on_monitor_name` (`windows.rs:857-878`).
-fn position_on_monitor_name(name: &str, x: f64, y: f64) -> bool {
-    scap_targets::Display::list()
-        .into_iter()
-        .any(|display| display.name().as_deref() == Some(name) && display_contains(&display, x, y))
+fn position_on_monitor_name(name: &str, x: f64, y: f64, capture_scale: f64) -> bool {
+    scap_targets::Display::list().into_iter().any(|display| {
+        display.name().as_deref() == Some(name) && display_contains(&display, x, y, capture_scale)
+    })
 }
 
 /// `is_position_on_any_screen` (`windows.rs:880-896`).
-fn any_display_contains(x: f64, y: f64) -> bool {
+fn any_display_contains(x: f64, y: f64, capture_scale: f64) -> bool {
     scap_targets::Display::list()
         .into_iter()
-        .any(|display| display_contains(&display, x, y))
+        .any(|display| display_contains(&display, x, y, capture_scale))
 }
 
 /// The saved position that is still valid for `preferred` -- the Tauri
@@ -2585,7 +3390,7 @@ fn any_display_contains(x: f64, y: f64) -> bool {
 /// else the global `cameraWindowPosition` on the preferred monitor; with no
 /// monitor name, the global position validated against its recorded display
 /// (or any screen).
-fn saved_position(preferred: &scap_targets::Display) -> Option<(f64, f64)> {
+fn saved_position(preferred: &scap_targets::Display, capture_scale: f64) -> Option<(f64, f64)> {
     let settings = store::store_section(store::GENERAL_SETTINGS);
     let parse = |value: &Value| serde_json::from_value::<StoredWindowPosition>(value.clone()).ok();
     let global = settings.get("cameraWindowPosition").and_then(parse);
@@ -2596,12 +3401,14 @@ fn saved_position(preferred: &scap_targets::Display) -> Option<(f64, f64)> {
             .and_then(|value| value.as_object())
             .and_then(|map| map.get(&name))
             .and_then(parse)
-            .filter(|pos| position_on_monitor_name(&name, pos.x, pos.y))
-            .or_else(|| global.filter(|pos| position_on_monitor_name(&name, pos.x, pos.y))),
+            .filter(|pos| position_on_monitor_name(&name, pos.x, pos.y, capture_scale))
+            .or_else(|| {
+                global.filter(|pos| position_on_monitor_name(&name, pos.x, pos.y, capture_scale))
+            }),
         None => global.filter(|pos| match &pos.display_id {
             Some(id) => scap_targets::Display::from_id(id)
-                .is_some_and(|display| display_contains(&display, pos.x, pos.y)),
-            None => any_display_contains(pos.x, pos.y),
+                .is_some_and(|display| display_contains(&display, pos.x, pos.y, capture_scale)),
+            None => any_display_contains(pos.x, pos.y, capture_scale),
         }),
     };
     position.map(|pos| (pos.x, pos.y))
@@ -2611,28 +3418,137 @@ fn saved_position(preferred: &scap_targets::Display) -> Option<(f64, f64)> {
 /// Tauri default slot -- bottom-right of the preferred monitor measured with
 /// `DEFAULT_WINDOW_SIZE = 230.0 * 2.0` (`windows.rs:2160, 2340-2344`; the
 /// constant, not the actual window size, is what the shipping app subtracts).
-pub fn opening_position(preferred: &scap_targets::Display) -> (f32, f32) {
-    if let Some((x, y)) = saved_position(preferred) {
-        tracing::info!(x, y, "camera window restored to its saved position");
+/// Clamp against the actual size before the camera can deliver its first frame.
+pub fn opening_position(
+    preferred: &scap_targets::Display,
+    window_size: (f32, f32),
+    capture_scale: f64,
+) -> (f32, f32) {
+    let saved = saved_position(preferred, capture_scale);
+    let bounds = saved
+        .and_then(|(x, y)| display_for_point(x, y, capture_scale))
+        .and_then(|display| display.raw_handle().logical_bounds())
+        .or_else(|| preferred.raw_handle().logical_bounds())
+        .map(|bounds| window_space(bounds, capture_scale));
+    opening_position_in_bounds(saved, bounds, window_size)
+}
+
+fn opening_position_in_bounds(
+    saved: Option<(f64, f64)>,
+    bounds: Option<scap_targets::bounds::LogicalBounds>,
+    window_size: (f32, f32),
+) -> (f32, f32) {
+    let Some(bounds) = bounds else {
+        let (x, y) = saved.unwrap_or((100., 100.));
         return (x as f32, y as f32);
-    }
+    };
     const TAURI_DEFAULT_WINDOW_SIZE: f64 = 230.0 * 2.0;
-    match preferred.raw_handle().logical_bounds() {
-        Some(bounds) => (
-            (bounds.position().x() + bounds.size().width() - TAURI_DEFAULT_WINDOW_SIZE - 100.)
-                as f32,
-            (bounds.position().y() + bounds.size().height() - TAURI_DEFAULT_WINDOW_SIZE - 100.)
-                as f32,
-        ),
-        None => (100., 100.),
+    let (dx, dy) = (bounds.position().x(), bounds.position().y());
+    let (dw, dh) = (bounds.size().width(), bounds.size().height());
+    let (x, y) = saved.unwrap_or((
+        dx + dw - TAURI_DEFAULT_WINDOW_SIZE - 100.,
+        dy + dh - TAURI_DEFAULT_WINDOW_SIZE - 100.,
+    ));
+    (
+        x.clamp(dx, dx + (dw - f64::from(window_size.0)).max(0.)) as f32,
+        y.clamp(dy, dy + (dh - f64::from(window_size.1)).max(0.)) as f32,
+    )
+}
+
+#[cfg(test)]
+mod opening_position_tests {
+    use super::*;
+    use scap_targets::bounds::{LogicalBounds, LogicalPosition, LogicalSize};
+
+    fn display(x: f64, y: f64, width: f64, height: f64) -> Option<LogicalBounds> {
+        Some(LogicalBounds::new(
+            LogicalPosition::new(x, y),
+            LogicalSize::new(width, height),
+        ))
+    }
+
+    #[test]
+    fn restored_wide_preview_fits_after_display_resolution_changes() {
+        let state = CameraWindowState {
+            size: 600.,
+            shape: CameraShape::Full,
+            ..Default::default()
+        };
+        let dimensions = window_size(&state, Some(16. / 9.));
+        let (x, y) = opening_position_in_bounds(
+            Some((1800., 1000.)),
+            display(0., 0., 1920., 1080.),
+            dimensions,
+        );
+        assert!((x + dimensions.0 - 1920.).abs() < 0.001);
+        assert_eq!(y + dimensions.1, 1080.);
+    }
+
+    #[test]
+    fn fresh_large_preview_fits_on_a_display_with_negative_origin() {
+        assert_eq!(
+            opening_position_in_bounds(None, display(-1280., -800., 1280., 800.), (600., 656.)),
+            (-600., -656.),
+        );
+    }
+
+    #[test]
+    fn oversized_preview_is_anchored_to_the_display_origin() {
+        assert_eq!(
+            opening_position_in_bounds(None, display(-640., 200., 640., 480.), (1066., 656.)),
+            (-640., 200.),
+        );
+    }
+
+    #[test]
+    fn valid_saved_position_and_default_slot_are_preserved() {
+        let bounds = display(1920., 0., 1920., 1080.);
+        assert_eq!(
+            opening_position_in_bounds(Some((2000., 400.)), bounds, (230., 286.)),
+            (2000., 400.),
+        );
+        assert_eq!(
+            opening_position_in_bounds(None, bounds, (230., 286.)),
+            (3280., 520.),
+        );
+    }
+
+    #[test]
+    fn x11_display_at_2x_places_the_preview_in_window_coordinates() {
+        let left = display(0., 0., 2560., 1600.).map(|bounds| window_space(bounds, 2.));
+        assert_eq!(
+            opening_position_in_bounds(None, left, (230., 286.)),
+            (720., 240.),
+        );
+        assert_eq!(
+            opening_position_in_bounds(Some((2153., 974.)), left, (230., 286.)),
+            (1050., 514.),
+        );
+        let right = display(2560., 0., 2560., 1600.).map(|bounds| window_space(bounds, 2.));
+        assert_eq!(
+            opening_position_in_bounds(None, right, (230., 286.)),
+            (2000., 240.),
+        );
+    }
+
+    #[test]
+    fn missing_display_geometry_preserves_the_existing_fallback() {
+        assert_eq!(
+            opening_position_in_bounds(None, None, (600., 656.)),
+            (100., 100.),
+        );
+        assert_eq!(
+            opening_position_in_bounds(Some((300., 400.)), None, (600., 656.)),
+            (300., 400.),
+        );
     }
 }
 
 /// `update_camera_window_position_settings` (`lib.rs:1645-1666`): the global
 /// position plus the per-monitor-name map entry, both carrying the display
 /// id. Runs on the background executor -- two store read-modify-writes.
-fn persist_camera_position(x: f64, y: f64) {
-    let display = display_for_point(x, y);
+fn persist_camera_position(x: f64, y: f64, capture_scale: f64) {
+    let display = display_for_point(x, y, capture_scale);
     let position = StoredWindowPosition {
         x,
         y,
@@ -2744,6 +3660,52 @@ mod recording_snapshot_tests {
         assert_eq!(snapshot.content_rect.y, 104);
         assert_eq!(snapshot.corner_radius_pixels, 36.0);
         assert_eq!(snapshot.state, state);
+    }
+
+    #[test]
+    fn a_picture_snapshot_uses_the_picture_aspect_without_a_camera_frame() {
+        let state = CameraWindowState {
+            size: 230.0,
+            shape: CameraShape::Full,
+            ..Default::default()
+        };
+        let logical = bubble_window_size(&state, BubbleAspect::Picture(1.));
+        assert_eq!(logical, (230., 286.));
+        let client = LinuxCameraPhysicalRect {
+            x: 40,
+            y: 60,
+            width: 230,
+            height: 286,
+        };
+        let snapshot = linux_bubble_recording_snapshot(
+            state,
+            BubbleAspect::Picture(1.),
+            client,
+            logical,
+            1.0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            snapshot.content_rect,
+            LinuxCameraPhysicalRect {
+                x: 40,
+                y: 116,
+                width: 230,
+                height: 230,
+            }
+        );
+        assert!(
+            linux_bubble_recording_snapshot(
+                state,
+                BubbleAspect::Camera(Some(1.)),
+                client,
+                logical,
+                1.0,
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]

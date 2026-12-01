@@ -93,11 +93,7 @@ export const freeScreenRecorderContent = {
 		},
 	],
 
-	video: {
-		url: "/videos/cap-free-screen-recorder-demo.mp4",
-		thumbnail: "/videos/cap-free-screen-recorder-thumbnail.png",
-		alt: "Cap free screen recorder demo showing high-quality features",
-	},
+	video: {},
 
 	cta: {
 		title: "Get Started with Cap – Your Free, High-Quality Screen Recorder",

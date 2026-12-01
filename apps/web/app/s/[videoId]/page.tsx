@@ -1,5 +1,4 @@
 import { db } from "@cap/database";
-import { getCurrentUser } from "@cap/database/auth/session";
 import { nanoIdLength } from "@cap/database/helpers";
 import {
 	comments,
@@ -12,10 +11,10 @@ import {
 	videoEdits,
 	videos,
 	videoUploads,
+	videoViewerGrants,
 } from "@cap/database/schema";
 import type { VideoMetadata } from "@cap/database/types";
 import { buildEnv, serverEnv } from "@cap/env";
-import { Logo } from "@cap/ui";
 import { userIsPro } from "@cap/utils";
 import {
 	Database,
@@ -24,57 +23,92 @@ import {
 	resolveEffectiveVideoRules,
 	Videos,
 } from "@cap/web-backend";
-import { VideosPolicy } from "@cap/web-backend/src/Videos/VideosPolicy";
 import {
-	Comment,
-	type ImageUpload,
-	type Organisation,
-	type Policy,
-	type Video,
-} from "@cap/web-domain";
+	getCustomThumbnailKey,
+	getCustomThumbnailVersion,
+} from "@cap/web-backend/src/Storage/custom-thumbnail";
+import { VideosPolicy } from "@cap/web-backend/src/Videos/VideosPolicy";
+import { Comment, type ImageUpload, type Policy, Video } from "@cap/web-domain";
 import { and, eq, type InferSelectModel, isNull, sql } from "drizzle-orm";
 import { Effect, Option } from "effect";
 import type { Metadata } from "next";
 import { headers } from "next/headers";
-import Link from "next/link";
-import { notFound } from "next/navigation";
-import { getVideoAnalytics } from "@/actions/videos/get-analytics";
+import { notFound, redirect } from "next/navigation";
+import { after } from "next/server";
+import { cache, type JSX } from "react";
 import {
 	getDashboardSpacesData,
 	type OrganizationSettings,
 	type Spaces,
 } from "@/app/(org)/dashboard/dashboard-data";
+import { getUser } from "@/app/utils/auth";
 import { isAiConfigured } from "@/lib/ai/provider";
 import { completeDesktopSegmentsManifestAndQueue } from "@/lib/desktop-segments-recovery";
+import { isEarlyInstantPlaybackEnabled } from "@/lib/early-instant-playback";
+import { isVideoOverFreePlanDuration } from "@/lib/free-plan-measure";
+import {
+	firstViewDecision,
+	measureFreePlanObjectIfNeeded,
+	remeasureHeldVideoIfNeeded,
+} from "@/lib/free-plan-measure-probe";
+import {
+	getPendingLoomProcessing,
+	startDeferredLoomProcessing,
+} from "@/lib/loom-deferred-processing";
 import { createNotification } from "@/lib/Notification";
 import {
 	canManageOrganizationSettings,
 	getEffectiveOrganizationRole,
 } from "@/lib/permissions/roles";
 import { resolveDefaultPlaybackSpeed } from "@/lib/playback-speed";
+import { getPlayerBrand, playerBrandAttributes } from "@/lib/player-brand";
 import { getPublicShareVideo } from "@/lib/public-share-video";
 import * as EffectRuntime from "@/lib/server";
 import { runPromise } from "@/lib/server";
 import { getSharePageBranding } from "@/lib/share-branding";
-import { getSharePlaybackUrl } from "@/lib/share-playback";
+import {
+	resolveShareCallToAction,
+	withoutWorkspaceCallToAction,
+} from "@/lib/share-call-to-action";
+import { getShareDashboardDestination } from "@/lib/share-dashboard-destination";
+import {
+	canStartPlaybackInHtml,
+	getCustomThumbnailUrl,
+	getSharePlaybackSource,
+} from "@/lib/share-playback";
 import { buildShareVideoMetadata } from "@/lib/share-video-metadata";
-import { resolveShareWebUrl } from "@/lib/share-web-url";
+import {
+	resolveForeignShareRedirect,
+	resolveRestrictedShareRedirect,
+	resolveShareWebUrl,
+} from "@/lib/share-web-url";
 import { isVideoOverShareableLinkLimit } from "@/lib/shareable-link-quota";
 import {
 	isIframelyCrawlerUserAgent,
 	isSocialCrawlerUserAgent,
 	SOCIAL_REFERRER_DOMAINS,
 } from "@/lib/social-crawlers";
+import { getSpaceUpNext } from "@/lib/space-up-next";
 import { transcribeVideo } from "@/lib/transcribe";
-import { canUserDownloadVideo } from "@/lib/video-download-permissions";
+import {
+	areViewerDownloadsEnabled,
+	canUserDownloadVideo,
+} from "@/lib/video-download-permissions";
 import { isEditSourceKey } from "@/lib/video-edit-processing";
 import {
 	areEditSpecsEquivalent,
 	createIdentityEditSpec,
 } from "@/lib/video-edits";
+import { getVideoViewCount } from "@/lib/video-view-count";
+import { withoutCreatorClient } from "@/lib/viewer-video-metadata";
 import { optionFromTOrFirst } from "@/utils/effect";
 import { isAiGenerationEnabled } from "@/utils/flags";
-import { PasswordOverlay } from "./_components/PasswordOverlay";
+import {
+	AccessRestrictedState,
+	PrivateVideoState,
+	SignInRequiredState,
+} from "./_components/AccessStates";
+import { PasswordGate } from "./_components/PasswordGate";
 import { PendingRecordingShare } from "./_components/PendingRecordingShare";
 import { ShareHeader } from "./_components/ShareHeader";
 import { Share } from "./Share";
@@ -114,7 +148,28 @@ function toShareVideo<
 }
 
 // Helper function to fetch shared spaces data for a video
-async function getSharedSpacesForVideo(videoId: Video.VideoId) {
+// The longest the page waits for the playback URL beyond its other queries.
+const SERVER_PLAYBACK_WAIT_MS = 50;
+
+function resolveWithin<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+	return new Promise((resolve) => {
+		const timer = setTimeout(() => resolve(null), ms);
+		promise.then(
+			(value) => {
+				clearTimeout(timer);
+				resolve(value);
+			},
+			() => {
+				clearTimeout(timer);
+				resolve(null);
+			},
+		);
+	});
+}
+
+const getSharedSpacesForVideo = cache(async function getSharedSpacesForVideo(
+	videoId: Video.VideoId,
+) {
 	// Space-level and organization-level sharing are independent queries.
 	const [spaceSharing, orgSharing] = await Promise.all([
 		db()
@@ -182,55 +237,52 @@ async function getSharedSpacesForVideo(videoId: Video.VideoId) {
 		sharedSpaces,
 		sharedOrganizations: orgSharing.map(({ id, name }) => ({ id, name })),
 	};
-}
+});
 
-function PolicyDeniedView({ reason }: { reason?: string }) {
-	let title = "This video is private";
-	let description: React.ReactNode = (
-		<>
-			If you own this video, please <Link href="/login">sign in</Link> to manage
-			sharing.
-		</>
-	);
-
+function PolicyDeniedView({
+	reason,
+	videoId,
+}: {
+	reason?: string;
+	videoId: Video.VideoId;
+}) {
 	if (reason === "email_restriction_login_required") {
-		title = "This video requires sign-in";
-		description = (
-			<>
-				The owner of this video has restricted access. Please{" "}
-				<Link href="/login">sign in</Link> with an authorized email address to
-				view.
-			</>
-		);
-	} else if (reason === "email_restriction_denied") {
-		title = "Access restricted";
-		description =
-			"Your email address does not meet the requirements set by the video owner.";
+		return <SignInRequiredState videoId={videoId} />;
 	}
-
-	return (
-		<div className="flex flex-col justify-center items-center p-4 min-h-screen text-center">
-			<Logo className="size-32" />
-			<h1 className="mb-2 text-2xl font-semibold">{title}</h1>
-			<p className="text-gray-400">{description}</p>
-		</div>
-	);
+	if (reason === "email_restriction_denied") {
+		return <AccessRestrictedState videoId={videoId} />;
+	}
+	return <PrivateVideoState videoId={videoId} />;
 }
 
 const renderPolicyDenied = (videoId: Video.VideoId, reason?: string) =>
-	Effect.succeed(<PolicyDeniedView key={videoId} reason={reason} />);
+	Effect.succeed(
+		<PolicyDeniedView key={videoId} videoId={videoId} reason={reason} />,
+	);
 
 const renderNoSuchElement = (awaitRecording: boolean) =>
 	awaitRecording
 		? Effect.succeed(<PendingRecordingShare />)
 		: Effect.sync(() => notFound());
 
+type RestrictedShareRedirect = { redirectTo: string };
+
 const getShareVideoPageCatchers = (
 	videoId: Video.VideoId,
 	awaitRecording: boolean,
+	searchParams: ShareVideoSearchParams,
 ) => ({
 	PolicyDenied: (e: Policy.PolicyDeniedError) =>
-		renderPolicyDenied(videoId, e.reason),
+		Effect.promise(async () =>
+			resolveRestrictedShareRedirect(await headers(), videoId, searchParams),
+		).pipe(
+			Effect.flatMap(
+				(redirectTo): Effect.Effect<JSX.Element | RestrictedShareRedirect> =>
+					redirectTo
+						? Effect.succeed({ redirectTo })
+						: renderPolicyDenied(videoId, e.reason),
+			),
+		),
 	NoSuchElementException: () => renderNoSuchElement(awaitRecording),
 });
 
@@ -280,9 +332,14 @@ export async function generateMetadata(
 							videoId,
 							name: video.name,
 							sourceType: video.source.type,
+							width: Option.getOrNull(video.width),
+							height: Option.getOrNull(video.height),
 							webUrl,
 							canonicalWebUrl: buildEnv.NEXT_PUBLIC_WEB_URL,
 							advertiseIframelyPlayer: shouldAdvertiseIframelyPlayer,
+							thumbnailVersion: getCustomThumbnailVersion(
+								Option.getOrNull(video.metadata),
+							),
 						}),
 						robots: canRenderSocialPreview
 							? "index, follow"
@@ -329,12 +386,31 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 	const awaitRecording =
 		isValidVideoIdParam(videoId) && hasRecordingStoppedParam(searchParams);
 
-	return Effect.gen(function* () {
+	const headersList = await headers();
+	// The desktop app opens the copied link with `recordingStopped` for the
+	// person who just recorded, and that link is on the organization's custom
+	// domain when it has one. The session cookie only exists on the main origin,
+	// so landing there would show the owner a signed-out page without transcript
+	// editing or any other owner control.
+	const recordingStoppedRedirect = awaitRecording
+		? await resolveRestrictedShareRedirect(headersList, videoId, searchParams)
+		: null;
+	if (recordingStoppedRedirect) redirect(recordingStoppedRedirect);
+
+	const foreignShareRedirect = await resolveForeignShareRedirect(
+		headersList,
+		videoId,
+		searchParams,
+	);
+	if (foreignShareRedirect) redirect(foreignShareRedirect);
+
+	const page = await Effect.gen(function* () {
 		const videosPolicy = yield* VideosPolicy;
 		const loadVideo = () =>
 			db()
 				.select({
 					id: videos.id,
+					folderId: videos.folderId,
 					name: videos.name,
 					orgId: videos.orgId,
 					createdAt: videos.createdAt,
@@ -362,13 +438,12 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 					fps: videos.fps,
 					firstViewEmailSentAt: videos.firstViewEmailSentAt,
 					hasPassword: sql`${videos.password} IS NOT NULL`.mapWith(Boolean),
-					sharedOrganization: {
-						organizationId: sharedVideos.organizationId,
-					},
 					orgSettings: organizations.settings,
+					allowedEmailDomain: organizations.allowedEmailDomain,
 					organizationName: organizations.name,
 					organizationIconUrl: organizations.iconUrl,
 					shareableLinkIconUrl: organizations.shareableLinkIconUrl,
+					organizationMetadata: organizations.metadata,
 					hasActiveUpload:
 						sql`${videoUploads.videoId} IS NOT NULL AND ${videos.isScreenshot} = false`.mapWith(
 							Boolean,
@@ -380,7 +455,6 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 					organizationTombstoneAt: organizations.tombstoneAt,
 				})
 				.from(videos)
-				.leftJoin(sharedVideos, eq(videos.id, sharedVideos.videoId))
 				.innerJoin(users, eq(videos.ownerId, users.id))
 				.leftJoin(videoUploads, eq(videos.id, videoUploads.videoId))
 				.leftJoin(organizations, eq(videos.orgId, organizations.id))
@@ -392,7 +466,9 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 		}
 
 		return Option.fromNullable(
-			row && row.organizationTombstoneAt === null ? toShareVideo(row) : null,
+			row && row.organizationTombstoneAt === null
+				? withoutCreatorClient(toShareVideo(row))
+				: null,
 		);
 	}).pipe(
 		Effect.flatten,
@@ -400,53 +476,65 @@ export default async function ShareVideoPage(props: PageProps<"/s/[videoId]">) {
 		Effect.catchTag("VerifyVideoPasswordError", () =>
 			Effect.succeed({ needsPassword: true } as const),
 		),
-		Effect.map((data) => (
-			// overflow-x-clip: the timeline view's theater strip breaks out to
-			// 100vw, which overshoots by the scrollbar width on OSes with classic
-			// scrollbars; clipping here keeps the page from gaining a horizontal
-			// scroll without creating a new scroll container.
-			// Desktop pins the page to the viewport so the comments rail can run
-			// full height and the video column scrolls on its own; phones keep
-			// ordinary document flow.
-			<div
-				key={videoId}
-				className="flex overflow-x-clip flex-col min-h-screen bg-gray-2 lg:h-screen lg:min-h-0 lg:overflow-hidden"
-			>
-				<PasswordOverlay isOpen={data.needsPassword} videoId={videoId} />
-				{!data.needsPassword && (
+		Effect.map((data) =>
+			data.needsPassword ? (
+				<PasswordGate key={videoId} videoId={videoId} />
+			) : (
+				// overflow-x-clip: the timeline view's theater strip breaks out to
+				// 100vw, which overshoots by the scrollbar width on OSes with classic
+				// scrollbars; clipping here keeps the page from gaining a horizontal
+				// scroll without creating a new scroll container.
+				// Desktop pins the page to the viewport so the comments rail can run
+				// full height and the video column scrolls on its own; phones keep
+				// ordinary document flow.
+				<div
+					key={videoId}
+					className="flex overflow-x-clip flex-col min-h-screen bg-gray-2 lg:h-screen lg:min-h-0 lg:overflow-hidden"
+					{...playerBrandAttributes(
+						getPlayerBrand({
+							ownerIsPro: userIsPro(data.video.owner),
+							organizationMetadata: data.video.organizationMetadata,
+						}),
+					)}
+				>
 					<AuthorizedContent video={data.video} searchParams={searchParams} />
-				)}
-			</div>
-		)),
-		Effect.catchTags(getShareVideoPageCatchers(videoId, awaitRecording)),
+				</div>
+			),
+		),
+		Effect.catchTags(
+			getShareVideoPageCatchers(videoId, awaitRecording, searchParams),
+		),
 		provideOptionalAuth,
 		EffectRuntime.runPromise,
 	);
+
+	if ("redirectTo" in page) redirect(page.redirectTo);
+	return page;
 }
 
 async function AuthorizedContent({
-	video,
+	video: { organizationMetadata, ...video },
 	searchParams,
 }: {
 	video: Omit<
 		InferSelectModel<typeof videos>,
-		"folderId" | "password" | "settings" | "ownerId"
+		"password" | "settings" | "ownerId" | "archivedAt"
 	> & {
 		owner: InferSelectModel<typeof users>;
-		sharedOrganization: { organizationId: Organisation.OrganisationId } | null;
 		hasPassword: boolean;
 		hasActiveUpload: boolean;
 		activeUploadRawFileKey: string | null;
 		orgSettings?: OrganizationSettings | null;
-		videoSettings?: OrganizationSettings | null;
+		allowedEmailDomain?: string | null;
+		videoSettings?: (typeof videos.$inferSelect)["settings"];
 		organizationName?: string | null;
 		organizationIconUrl?: ImageUpload.ImageUrlOrKey | null;
 		shareableLinkIconUrl?: ImageUpload.ImageUrlOrKey | null;
+		organizationMetadata?: unknown;
 	};
 	searchParams: ShareVideoSearchParams;
 }) {
-	// will have already been fetched if auth is required
-	const user = await getCurrentUser();
+	const user = await getUser();
 	const videoId = video.id;
 	let recoveredDesktopSegmentsUpload = false;
 
@@ -499,18 +587,39 @@ async function AuthorizedContent({
 		Option.map(Comment.CommentId.make),
 	);
 	const recordingStopped = hasRecordingStoppedParam(searchParams);
+	const earlySegmentPlayback =
+		recordingStopped &&
+		video.source?.type === "desktopSegments" &&
+		isEarlyInstantPlaybackEnabled();
 
 	// Everything below is an independent round trip (DB or storage); each is
 	// started here and awaited together further down, so the page pays for the
 	// slowest one instead of the sum of all of them.
-	const spacesDataPromise: Promise<Spaces[] | null> = user
-		? getDashboardSpacesData(user).catch((error) => {
-				console.error("Failed to fetch spaces data for sharing dialog:", error);
-				return [];
-			})
-		: Promise.resolve(null);
+	const spacesDataPromise: Promise<Spaces[] | null> =
+		user && user.id === video.owner.id
+			? getDashboardSpacesData(user).catch((error) => {
+					console.error(
+						"Failed to fetch spaces data for sharing dialog:",
+						error,
+					);
+					return [];
+				})
+			: Promise.resolve(null);
 
 	const sharedSpacesPromise = getSharedSpacesForVideo(videoId);
+	const viewerCountPromise =
+		user?.id === video.owner.id
+			? db()
+					.select({ count: sql<number>`count(*)`.mapWith(Number) })
+					.from(videoViewerGrants)
+					.where(
+						and(
+							eq(videoViewerGrants.videoId, videoId),
+							isNull(videoViewerGrants.revokedAt),
+						),
+					)
+					.then(([row]) => row?.count ?? 0)
+			: Promise.resolve(0);
 
 	const ownerIsPro = userIsPro(video.owner);
 
@@ -529,14 +638,115 @@ async function AuthorizedContent({
 				);
 				return false;
 			});
-	const initialPlaybackUrlPromise =
+	const firstViewKey =
+		user?.id !== video.owner.id &&
 		!video.isScreenshot &&
 		!hasActiveUpload &&
 		(video.source.type === "desktopMP4" || video.source.type === "webMP4")
-			? overShareLimitPromise.then((overLimit) =>
-					overLimit ? null : getSharePlaybackUrl(video),
+			? (Video.getRetainedRecordingOutputKey(
+					video.owner.id,
+					videoId,
+					video.source.outputKey,
+				) ?? `${video.owner.id}/${videoId}/result.mp4`)
+			: null;
+	const firstViewPromise =
+		ownerIsPro || firstViewKey === null
+			? Promise.resolve("play" as const)
+			: firstViewDecision(
+					{
+						id: videoId,
+						createdAt: video.createdAt,
+						metadata: video.metadata,
+					},
+					firstViewKey,
+				);
+	const overDurationLimitPromise = ownerIsPro
+		? Promise.resolve(false)
+		: Promise.all([
+				isVideoOverFreePlanDuration({
+					id: videoId,
+					ownerId: video.owner.id,
+					orgId: video.orgId,
+					metadata: video.metadata,
+				}),
+				firstViewPromise,
+			])
+				.then(
+					([overDurationLimit, firstView]) =>
+						overDurationLimit || firstView === "held",
 				)
+				.catch((error) => {
+					console.error(
+						`[ShareVideoPage] Free plan duration check failed for ${videoId}:`,
+						error,
+					);
+					return false;
+				});
+	const playbackPendingPromise = firstViewPromise.then(
+		(firstView) => firstView === "pending",
+	);
+	void overDurationLimitPromise.then((overDurationLimit) => {
+		if (overDurationLimit)
+			remeasureHeldVideoIfNeeded({
+				id: videoId,
+				createdAt: video.createdAt,
+				metadata: video.metadata,
+			});
+	});
+	const playbackLockedPromise = Promise.all([
+		overShareLimitPromise,
+		overDurationLimitPromise,
+		playbackPendingPromise,
+	]).then(([overShareLimit, overDurationLimit, playbackPending]) =>
+		Boolean(overShareLimit || overDurationLimit || playbackPending),
+	);
+	const initialPlaybackSourcePromise =
+		!video.isScreenshot &&
+		!hasActiveUpload &&
+		(video.source.type === "desktopMP4" || video.source.type === "webMP4")
+			? playbackLockedPromise.then(async (locked) => {
+					if (locked) return null;
+					const source = await getSharePlaybackSource(video);
+					if (source && !ownerIsPro)
+						measureFreePlanObjectIfNeeded(
+							{
+								id: videoId,
+								createdAt: video.createdAt,
+								metadata: video.metadata,
+							},
+							source.key,
+						);
+					return source;
+				})
 			: undefined;
+	const initialPlaybackUrlPromise = initialPlaybackSourcePromise?.then(
+		(source) => source?.url ?? null,
+	);
+	// On Cap's own CDN the signed URL is ready as soon as the share-limit check
+	// is (signing is local), so it is awaited with the rest of the page and
+	// rendered into the HTML: the browser starts the video download before the
+	// player hydrates. Custom buckets and storage integrations keep resolving it
+	// on the client, behind the probe that falls back to the playlist route, and
+	// so does this source if it is not ready in time.
+	const serverPlaybackSourcePromise =
+		buildEnv.NEXT_PUBLIC_IS_CAP === "true" &&
+		!video.bucket &&
+		!video.storageIntegrationId &&
+		initialPlaybackSourcePromise &&
+		canStartPlaybackInHtml((await headers()).get("user-agent"))
+			? resolveWithin(initialPlaybackSourcePromise, SERVER_PLAYBACK_WAIT_MS)
+			: Promise.resolve(null);
+
+	const customThumbnailKey = video.isScreenshot
+		? undefined
+		: getCustomThumbnailKey({
+				id: videoId,
+				ownerId: video.owner.id,
+				metadata: video.metadata,
+			});
+	const posterUrlPromise = customThumbnailKey
+		? getCustomThumbnailUrl(video, customThumbnailKey)
+		: Promise.resolve(null);
 
 	const aiGenerationEnabledPromise = isAiGenerationEnabled(video.owner);
 	const imagesPromise = Effect.gen(function* () {
@@ -557,6 +767,7 @@ async function AuthorizedContent({
 	const screenshotImageUrlPromise = video.isScreenshot
 		? Effect.flatMap(Videos, (videos) => videos.getThumbnailURL(videoId)).pipe(
 				Effect.map(Option.getOrNull),
+				provideOptionalAuth,
 				runPromise,
 			)
 		: Promise.resolve(null);
@@ -565,71 +776,21 @@ async function AuthorizedContent({
 		if (!user || user.id !== video.owner.id) {
 			return { customDomain: null, domainVerified: false };
 		}
-		const activeOrganizationId = user.activeOrganizationId;
-		if (!activeOrganizationId) {
-			return { customDomain: null, domainVerified: false };
-		}
 
-		// Fetch the active org
-		const orgArr = await db()
+		const [org] = await db()
 			.select({
 				customDomain: organizations.customDomain,
 				domainVerified: organizations.domainVerified,
 			})
 			.from(organizations)
-			.where(eq(organizations.id, activeOrganizationId))
+			.where(eq(organizations.id, video.orgId))
 			.limit(1);
 
-		const org = orgArr[0];
-		if (
-			org?.customDomain &&
-			org.domainVerified !== null &&
-			user.id === video.owner.id
-		) {
+		if (org?.customDomain && org.domainVerified !== null) {
 			return { customDomain: org.customDomain, domainVerified: true };
 		}
 		return { customDomain: null, domainVerified: false };
 	})();
-
-	const userOrganizationsPromise = (async () => {
-		if (!userId) return [];
-
-		const [ownedOrganizations, memberOrganizations] = await Promise.all([
-			db()
-				.select({ id: organizations.id, name: organizations.name })
-				.from(organizations)
-				.where(eq(organizations.ownerId, userId)),
-			db()
-				.select({ id: organizations.id, name: organizations.name })
-				.from(organizations)
-				.innerJoin(
-					organizationMembers,
-					eq(organizations.id, organizationMembers.organizationId),
-				)
-				.where(eq(organizationMembers.userId, userId)),
-		]);
-
-		const allOrganizations = [...ownedOrganizations, ...memberOrganizations];
-		const uniqueOrganizationIds = new Set();
-
-		return allOrganizations.filter((organization) => {
-			if (uniqueOrganizationIds.has(organization.id)) return false;
-			uniqueOrganizationIds.add(organization.id);
-			return true;
-		});
-	})();
-
-	const membersListPromise = video.sharedOrganization?.organizationId
-		? db()
-				.select({ userId: organizationMembers.userId })
-				.from(organizationMembers)
-				.where(
-					eq(
-						organizationMembers.organizationId,
-						video.sharedOrganization.organizationId,
-					),
-				)
-		: Promise.resolve([]);
 
 	const commentsPromise = Effect.gen(function* () {
 		const db = yield* Database;
@@ -701,10 +862,10 @@ async function AuthorizedContent({
 			);
 	}).pipe(EffectRuntime.runPromise);
 
-	const viewsPromise = getVideoAnalytics(videoId).then((v) => v.count);
+	const viewsPromise = getVideoViewCount(videoId).then((v) => v.count);
 
-	const canManageSharePageBrandingPromise = (async () => {
-		if (!userId) return false;
+	const videoOrganizationRolePromise = (async () => {
+		if (!userId) return null;
 
 		const [organizationAccess] = await db()
 			.select({
@@ -727,21 +888,19 @@ async function AuthorizedContent({
 			)
 			.limit(1);
 
-		if (!organizationAccess) return false;
+		if (!organizationAccess) return null;
 
-		return canManageOrganizationSettings(
-			getEffectiveOrganizationRole({
-				userId,
-				ownerId: organizationAccess.ownerId,
-				memberRole: organizationAccess.memberRole,
-			}),
-		);
+		return getEffectiveOrganizationRole({
+			userId,
+			ownerId: organizationAccess.ownerId,
+			memberRole: organizationAccess.memberRole,
+		});
 	})();
 
 	const isVideoDownloadReady =
 		!hasActiveUpload && video.source?.type !== "desktopSegments";
 
-	const canDownloadVideoPromise =
+	const memberCanDownloadPromise =
 		userId && isVideoDownloadReady
 			? canUserDownloadVideo({
 					userId,
@@ -750,7 +909,54 @@ async function AuthorizedContent({
 				})
 			: Promise.resolve(false);
 
-	const videoHasEditsPromise = canDownloadVideoPromise.then((canDownload) => {
+	// This component only renders once the view gates have passed, so the
+	// organization and cap download settings and the share limit are all that
+	// is left to decide. getVideoDownloadInfo checks everything again.
+	// Viewers only ever get the published MP4, which older HLS caps do not have.
+	const viewerDownloadsEnabled =
+		isVideoDownloadReady &&
+		!video.isScreenshot &&
+		(video.source?.type === "desktopMP4" || video.source?.type === "webMP4") &&
+		areViewerDownloadsEnabled({
+			videoSettings: video.videoSettings,
+			organizationSettings: video.orgSettings,
+		});
+	const canDownloadVideoPromise = viewerDownloadsEnabled
+		? Promise.all([memberCanDownloadPromise, playbackLockedPromise]).then(
+				([memberCanDownload, playbackLocked]) =>
+					memberCanDownload || !playbackLocked,
+			)
+		: memberCanDownloadPromise;
+
+	const dashboardDestinationPromise = getShareDashboardDestination({
+		viewer: user
+			? { id: user.id, activeOrganizationId: user.activeOrganizationId }
+			: null,
+		videoId,
+		ownerId: video.owner.id,
+		videoOrganizationId: video.orgId,
+	}).catch((error) => {
+		console.error(
+			`[ShareVideoPage] Dashboard destination lookup failed for ${videoId}:`,
+			error,
+		);
+		return null;
+	});
+
+	const upNextPromise =
+		user && searchParams.space && !video.isScreenshot
+			? getSpaceUpNext({ spaceParam: searchParams.space, videoId }).catch(
+					(error) => {
+						console.error(
+							`[ShareVideoPage] Up next lookup failed for ${videoId}:`,
+							error,
+						);
+						return null;
+					},
+				)
+			: null;
+
+	const videoHasEditsPromise = memberCanDownloadPromise.then((canDownload) => {
 		if (!canDownload || video.isScreenshot) return false;
 		return db()
 			.select({ editSpec: videoEdits.editSpec })
@@ -769,29 +975,37 @@ async function AuthorizedContent({
 	const [
 		spacesData,
 		{ sharedSpaces, sharedOrganizations },
+		viewerCount,
 		aiGenerationEnabled,
 		screenshotImageUrl,
-		membersList,
-		userOrganizations,
 		{ customDomain, domainVerified },
-		canManageSharePageBranding,
+		videoOrganizationRole,
 		canDownloadVideo,
 		videoHasEdits,
 		ownerIsOverShareLimit,
+		ownerIsOverDurationLimit,
+		playbackPending,
 		resolvedImages,
+		dashboardDestination,
+		serverPlaybackSource,
+		posterUrl,
 	] = await Promise.all([
 		spacesDataPromise,
 		sharedSpacesPromise,
+		viewerCountPromise,
 		aiGenerationEnabledPromise,
 		screenshotImageUrlPromise,
-		membersListPromise,
-		userOrganizationsPromise,
 		customDomainPromise,
-		canManageSharePageBrandingPromise,
+		videoOrganizationRolePromise,
 		canDownloadVideoPromise,
 		videoHasEditsPromise,
 		overShareLimitPromise,
+		overDurationLimitPromise,
+		playbackPendingPromise,
 		imagesPromise,
+		dashboardDestinationPromise,
+		serverPlaybackSourcePromise,
+		posterUrlPromise,
 		viewNotificationPromise,
 	]);
 
@@ -828,6 +1042,25 @@ async function AuthorizedContent({
 	}
 
 	const metadata = (video.metadata as VideoMetadata) || {};
+	const deferredLoomRawFileKey = hasActiveUpload
+		? null
+		: getPendingLoomProcessing(metadata, video.owner.id, videoId);
+	if (deferredLoomRawFileKey) {
+		const rawFileKey = deferredLoomRawFileKey;
+		after(() =>
+			startDeferredLoomProcessing({
+				videoId,
+				ownerId: video.owner.id,
+				bucketId: video.bucket,
+				rawFileKey,
+			}).catch((error) => {
+				console.error(
+					`[ShareVideoPage] Error starting deferred processing for ${videoId}:`,
+					error,
+				);
+			}),
+		);
+	}
 	const aiGenerationStatus = metadata.aiGenerationStatus || null;
 
 	const initialAiData = {
@@ -837,24 +1070,31 @@ async function AuthorizedContent({
 		aiGenerationStatus,
 	};
 
+	const resolvedCallToAction = ownerIsPro
+		? resolveShareCallToAction({
+				videoSettings: video.videoSettings,
+				organizationSettings: video.orgSettings,
+				videoCreatedAt: video.createdAt,
+			})
+		: null;
+	const viewerIsOwner = user?.id === video.owner.id;
+
 	const videoWithOrganizationInfo = {
 		...video,
 		hasActiveUpload,
 		ownerIsOverShareLimit,
+		ownerIsOverDurationLimit,
+		playbackPending,
 		owner: {
 			id: video.owner.id,
 			name: video.owner.name,
 			isPro: ownerIsPro,
 			image: resolvedImages.owner,
 		},
-		organization: {
-			organizationMembers: membersList.map((member) => member.userId),
-			organizationId: video.sharedOrganization?.organizationId ?? undefined,
-		},
 		sharedOrganizations: sharedOrganizations,
 		password: null,
-		folderId: null,
-		orgSettings: video.orgSettings || null,
+		folderId: user?.id === video.owner.id ? video.folderId : null,
+		orgSettings: withoutWorkspaceCallToAction(video.orgSettings),
 		organizationName: video.organizationName,
 		organizationIconUrl: resolvedImages.organization,
 		shareableLinkIconUrl: resolvedImages.shareableLink,
@@ -862,6 +1102,13 @@ async function AuthorizedContent({
 		hasInheritedPassword: rules.hasInheritedPassword,
 		inheritedPasswordSources: rules.inheritedPasswordSources,
 		inheritedSpaceSettings: rules.inheritedSettings,
+		callToAction: resolvedCallToAction?.callToAction ?? null,
+		callToActionSource: viewerIsOwner
+			? (resolvedCallToAction?.source ?? null)
+			: null,
+		workspaceCallToAction: viewerIsOwner
+			? (resolvedCallToAction?.workspaceCallToAction ?? null)
+			: null,
 	};
 	const isEditProcessing =
 		isEditSourceKey({
@@ -880,6 +1127,8 @@ async function AuthorizedContent({
 			"timeline" && !video.isScreenshot
 			? ("timeline" as const)
 			: ("classic" as const);
+	const captionsInitiallyOff =
+		optionFromTOrFirst(searchParams.captions).pipe(Option.getOrNull) === "off";
 	// Recording media comments rides on the VIDEO OWNER's Pro plan; the
 	// upload/create paths re-check server-side via canUseMediaComments.
 	const canRecordMedia = Boolean(user) && videoWithOrganizationInfo.owner.isPro;
@@ -894,6 +1143,9 @@ async function AuthorizedContent({
 			<Share
 				header={
 					<ShareHeader
+						canMoveToFolder={
+							user?.id === video.owner.id && videoOrganizationRole !== null
+						}
 						data={{
 							...videoWithOrganizationInfo,
 							createdAt: video.metadata?.customCreatedAt
@@ -902,37 +1154,58 @@ async function AuthorizedContent({
 						}}
 						customDomain={customDomain}
 						domainVerified={domainVerified}
+						allowedEmailDomain={video.allowedEmailDomain}
+						allowLinkOverride={
+							video.orgSettings?.allowPublicLinkOverride === true
+						}
+						linkOpenToAnyone={video.videoSettings?.linkAccess === "anyone"}
 						sharedOrganizations={
 							videoWithOrganizationInfo.sharedOrganizations || []
 						}
 						sharedSpaces={sharedSpaces}
-						userOrganizations={userOrganizations}
+						viewerCount={viewerCount}
 						spacesData={spacesData}
 						branding={getSharePageBranding(videoWithOrganizationInfo)}
-						canManageSharePageBranding={canManageSharePageBranding}
+						canManageSharePageBranding={canManageOrganizationSettings(
+							videoOrganizationRole,
+						)}
+						brandColor={
+							getPlayerBrand({
+								ownerIsPro,
+								organizationMetadata,
+							})?.color ?? null
+						}
 						canDownload={canDownloadVideo}
 						hasEdits={videoHasEdits}
 						// Caught separately from the copy the sidebar consumes: the
 						// header renders for everyone, and a failed count is worth
 						// less than the header it would otherwise take down.
 						views={viewsPromise.catch(() => null)}
+						dashboardDestination={dashboardDestination}
 					/>
 				}
+				dashboardDestination={dashboardDestination}
+				upNext={upNextPromise}
 				data={videoWithOrganizationInfo}
 				initialPlaybackUrl={initialPlaybackUrlPromise}
+				serverPlaybackUrl={
+					serverPlaybackSource?.defaultStorage ? serverPlaybackSource.url : null
+				}
 				screenshotImageUrl={screenshotImageUrl}
+				posterUrl={posterUrl}
 				videoSettings={videoWithOrganizationInfo.settings}
 				comments={commentsPromise}
 				views={viewsPromise}
 				customDomain={customDomain}
 				domainVerified={domainVerified}
-				userOrganizations={userOrganizations}
 				viewerId={user?.id ?? null}
 				viewerSignedIn={user !== null}
 				initialView={initialShareView}
+				captionsInitiallyOff={captionsInitiallyOff}
 				canRecordMedia={canRecordMedia}
 				isEditProcessing={isEditProcessing}
 				recordingStopped={recordingStopped}
+				earlySegmentPlayback={earlySegmentPlayback}
 				defaultPlaybackSpeed={defaultPlaybackSpeed}
 				initialAiData={initialAiData}
 				aiGenerationAvailable={aiGenerationEnabled && aiProviderAvailable}

@@ -49,6 +49,7 @@ use std::{
 
 use cap_cursor_info::CursorFamily;
 use cap_editor::{EditorFrameOutput, EditorInstance, EditorState};
+use cap_project::caption_words::caption_text_from_words;
 use cap_project::{
     ClipSpeedAudioMode, Cursors, ProjectConfiguration, RecordingMeta, RecordingMetaInner,
     StudioRecordingMeta, TimelineConfiguration, XY,
@@ -66,10 +67,13 @@ use gpui::{
     div, point, prelude::FluentBuilder, px, svg,
 };
 
+use crate::i18n::tr;
+use crate::theme::LocaleFont as _;
 use crate::{
     editor_audio::{AudioImportRequest, probe_audio_duration, replace_audio_asset},
     editor_edits::{self as edits, DragBounds, Hit, ProjectHistory, SPLIT_SNAP_PX, Selection},
     editor_export::ExportUi,
+    project_save::PendingProjectSave,
     store::SettingsEnum,
     theme::Theme,
     ui,
@@ -77,7 +81,11 @@ use crate::{
 
 mod frame;
 mod loading;
+mod markers;
 mod scenes;
+mod snap;
+mod style_preset_ui;
+mod transitions;
 
 // ---------------------------------------------------------------------------
 // Window geometry
@@ -110,6 +118,8 @@ pub const TRAFFIC_LIGHTS: Option<Point<Pixels>> = Some(point(px(20.), px(20.)));
 /// on the `preview_tx` tuple, so the app owns it.
 pub const EDITOR_PREVIEW_FPS: u32 = 60;
 
+const PREVIEW_SPEED_BUTTON_WIDTH: f32 = 46.;
+
 /// `OUTPUT_SIZE = { x: 1920, y: 1080 }` (`context.ts:150-153`,
 /// `lib.rs:147`).
 const EDITOR_OUTPUT_SIZE: XY<u32> = XY { x: 1920, y: 1080 };
@@ -129,6 +139,28 @@ pub fn preview_resolution(quality: crate::store::EditorPreviewQuality) -> XY<u32
 
 pub fn default_preview_resolution() -> XY<u32> {
     preview_resolution(crate::store::EditorPreviewQuality::Half)
+}
+
+/// The last frame a paused request renders; later requests are clamped to it
+/// (`EditorInstance::spawn_preview_renderer`).
+fn last_preview_frame(duration: f64) -> Option<u32> {
+    if duration <= 0.0 {
+        return None;
+    }
+    let fps = f64::from(EDITOR_PREVIEW_FPS);
+    let mut last = ((duration * fps).ceil() as u32).saturating_sub(1);
+    if f64::from(last) / fps >= duration {
+        last = last.saturating_sub(1);
+    }
+    Some(last)
+}
+
+/// Whether a frame of `shown` output pixels is magnified on a canvas of
+/// `canvas` device pixels. The output keeps the canvas's aspect, so one side
+/// reaching the canvas (within the renderer's rounding) means it is drawn 1:1.
+fn sharp_preview_needed(canvas: [u32; 2], shown: (f32, f32)) -> bool {
+    let covers = |shown: f32, canvas: u32| shown >= canvas as f32 * 0.98;
+    canvas[0] > 0 && canvas[1] > 0 && !covers(shown.0, canvas[0]) && !covers(shown.1, canvas[1])
 }
 
 // ---------------------------------------------------------------------------
@@ -235,8 +267,8 @@ fn compact_header_controls(viewport_width: f32, windows: bool, captions: bool) -
     viewport_width < actions_width * 2. + 144. + caption_controls_width
 }
 
-fn editor_player_width(viewport_width: f32) -> f32 {
-    (viewport_width - SIDEBAR_WIDTH - 8. - 16. - 2.).max(0.)
+fn editor_player_width(viewport_width: f32, panel_width: f32) -> f32 {
+    (viewport_width - panel_width - crate::editor_side_panel::PANEL_GAP - 16. - 2.).max(0.)
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +314,36 @@ pub fn letterbox(container: (f32, f32), frame: (f32, f32)) -> (f32, f32) {
     }
 }
 
+fn frame_seconds(frame: u32) -> f64 {
+    frame as f64 / EDITOR_PREVIEW_FPS as f64
+}
+
+/// The new end of a timeline that an edit shortened past the playhead.
+fn playhead_past_end(playhead: f64, total: f64) -> Option<f64> {
+    (total > 0.0 && playhead > total).then_some(total)
+}
+
+/// Where a seek leaves the playhead. Paused, the engine echoes the seek back
+/// as `playhead_changed(frame)`; storing the frame's own time makes that echo
+/// a no-op instead of a second whole-editor rebuild for every scrub step.
+fn seeked_playhead(time: f64, frame: u32, playing: bool) -> f64 {
+    if playing { time } else { frame_seconds(frame) }
+}
+
+/// The part of a frame layout the canvas overlay draws from. A preset
+/// caption has no box on the canvas, and the overlay only draws while the
+/// player is hovered or dragged, so a new caption under the playhead only
+/// rebuilds the editor when its box could be on screen. Hovering the player
+/// rebuilds the editor anyway, which picks up the latest box.
+fn canvas_hit_layout(layout: FrameLayout, overlay_live: bool) -> FrameLayout {
+    FrameLayout {
+        caption: layout
+            .caption
+            .filter(|caption| overlay_live && caption.is_manual()),
+        ..layout
+    }
+}
+
 fn frame_layout_requires_editor_invalidation(
     first_frame: bool,
     playing: bool,
@@ -315,6 +377,8 @@ pub struct ProjectSummary {
     /// The cursor tab is disabled on `!meta().hasRecordedCursorData`
     /// (`ConfigSidebar.tsx:610`).
     pub has_cursor_data: bool,
+    /// Whether any segment contains recorded raw keyboard events (`keyboard.bin`).
+    pub has_keyboard_data: bool,
     /// The asset family the recorded cursor shapes belong to, which the style
     /// picker highlights as "Recorded" and falls back to while the project's
     /// own type is `Auto`.
@@ -339,6 +403,10 @@ pub struct ProjectSummary {
     /// `editorInstance.recordings.segments.length`, which is what
     /// `SyncOffsetsConfig` iterates: offsets are per *recording* clip.
     pub recording_clips: usize,
+    /// Each recording clip's display and camera frame rate as the recorder
+    /// stored it in `recording-meta.json`: the rate it captured at, where the
+    /// probed rate in `recordings` is the track's average.
+    pub recorded_fps: Vec<(u32, Option<u32>)>,
 }
 
 /// Validate a `.cap` before handing it to `EditorInstance::new`.
@@ -359,14 +427,25 @@ pub struct ProjectSummary {
 /// Blocking; callers run it on the background executor.
 pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
     if !path.exists() {
-        return Err(format!("Video path {} not found!", path.display()));
+        return Err(tr::editor::window::open::not_found(path.display()));
     }
 
-    let meta = RecordingMeta::load_for_project(path)
-        .map_err(|error| format!("Failed to load recording meta: {error}"))?;
+    crate::unused_media::settle(path).map_err(tr::editor::window::open::meta_failed)?;
+
+    // Repairs tracks older recorders stamped at the wrong rate, and display
+    // fps that finalization replaced with the average rate, before anything
+    // reads them. Non-fatal: the editor opens the files as they are.
+    match cap_recording::track_heal::heal_stretched_tracks(path) {
+        Ok(true) => tracing::info!(?path, "Healed recording tracks"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(?path, "Track heal check failed: {error:#}"),
+    }
+
+    let meta =
+        RecordingMeta::load_for_project(path).map_err(tr::editor::window::open::meta_failed)?;
 
     let RecordingMetaInner::Studio(studio) = &meta.inner else {
-        return Err("Cannot edit non-studio recordings".to_string());
+        return Err(tr::editor::window::open::not_studio().to_string());
     };
 
     let (segment_count, has_camera, multiple_recording_segments) = match studio.as_ref() {
@@ -391,7 +470,7 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
     };
 
     if segment_count == 0 {
-        return Err("Recording has no segments. It may need to be recovered first.".to_string());
+        return Err(tr::editor::window::open::no_segments().to_string());
     }
 
     // The panicking call, contained. `AssertUnwindSafe` because neither
@@ -401,10 +480,8 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
     let recordings = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ProjectRecordingsMeta::new(&owned_path, studio.as_ref())
     }))
-    .map_err(|_| {
-        "This recording's video tracks could not be opened. The bundle looks damaged.".to_string()
-    })?
-    .map_err(|error| format!("Failed to read this recording's media: {error}"))?;
+    .map_err(|_| tr::editor::window::open::damaged().to_string())?
+    .map_err(tr::editor::window::open::media_failed)?;
     let recordings = Arc::new(recordings);
 
     // `RecordingMeta::project_config()` loads `project-config.json` (falling
@@ -431,6 +508,7 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 })
                 .collect(),
@@ -447,6 +525,7 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
             camera3d_segments: Vec::new(),
             style_segments: Vec::new(),
             image_segments: Vec::new(),
+            shape_segments: Vec::new(),
         });
     }
 
@@ -460,6 +539,7 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
         duration: duration.max(0.0),
         has_camera,
         has_cursor_data: has_recorded_cursor_data(&meta, studio.as_ref()),
+        has_keyboard_data: cap_project::has_recorded_keyboard_events(&meta),
         recorded_cursor_family: recorded_cursor_family(studio.as_ref()),
         clip_display_durations: recordings
             .segments
@@ -476,41 +556,55 @@ pub fn preflight(path: &std::path::Path) -> Result<ProjectSummary, String> {
             .and_then(|segment| segment.mic.as_ref())
             .map(|mic| mic.channels),
         recording_clips: recordings.segments.len(),
+        recorded_fps: match studio.as_ref() {
+            StudioRecordingMeta::SingleSegment { segment } => vec![(
+                segment.display.fps,
+                segment.camera.as_ref().map(|camera| camera.fps),
+            )],
+            StudioRecordingMeta::MultipleSegments { inner } => inner
+                .segments
+                .iter()
+                .map(|segment| {
+                    (
+                        segment.display.fps,
+                        segment.camera.as_ref().map(|camera| camera.fps),
+                    )
+                })
+                .collect(),
+        },
     })
 }
 
-/// `meta().hasRecordedCursorData` -- any segment with a cursor file on disk.
-/// The click half of `generate_zoom_segments_for_project`
-/// (`src-tauri/src/recording.rs:3806-3848`): every recorded cursor click, with
-/// the same short-lived-shape stabilisation the Tauri command applies.
-const NO_AUTO_ZOOM_CLICKS_MESSAGE: &str =
-    "No clicks found to zoom into. Drag across the lane to add one.";
+/// The amount drawn and generated zooms start at: the Default zoom amount
+/// setting, falling back to the default for the project's auto zoom rules.
+fn new_zoom_amount(auto_zoom_version: u32) -> f64 {
+    f64::from(crate::store::GeneralSettings::load().zoom_amount_for(auto_zoom_version))
+}
 
-fn load_recording_clicks(project_path: &std::path::Path) -> Vec<cap_project::CursorClickEvent> {
+fn load_recording_clicks(
+    project_path: &std::path::Path,
+) -> Vec<Vec<cap_project::CursorClickEvent>> {
     let Ok(meta) = RecordingMeta::load_for_project(project_path) else {
         return Vec::new();
     };
-    let cap_project::RecordingMetaInner::Studio(studio) = &meta.inner else {
+    let RecordingMetaInner::Studio(studio) = &meta.inner else {
         return Vec::new();
+    };
+    let load = |cursor: Option<PathBuf>| {
+        cursor
+            .and_then(|cursor| cap_project::CursorEvents::load_clicks_from_file(&cursor).ok())
+            .unwrap_or_default()
     };
     match &**studio {
         StudioRecordingMeta::SingleSegment { segment } => {
-            let Some(cursor) = &segment.cursor else {
-                return Vec::new();
-            };
-            let mut events =
-                cap_project::CursorEvents::load_from_file(&meta.path(cursor)).unwrap_or_default();
-            let pointer_ids = studio.pointer_cursor_ids();
-            events.stabilize_short_lived_cursor_shapes(
-                (!pointer_ids.is_empty()).then_some(&pointer_ids),
-                cap_project::cursor::SHORT_CURSOR_SHAPE_DEBOUNCE_MS,
-            );
-            events.clicks
+            vec![load(
+                segment.cursor.as_ref().map(|cursor| meta.path(cursor)),
+            )]
         }
         StudioRecordingMeta::MultipleSegments { inner } => inner
             .segments
             .iter()
-            .flat_map(|segment| segment.cursor_events(&meta).clicks)
+            .map(|segment| load(segment.cursor.as_ref().map(|cursor| meta.path(cursor))))
             .collect(),
     }
 }
@@ -561,29 +655,79 @@ fn recorded_cursor_family(studio: &StudioRecordingMeta) -> Option<CursorFamily> 
 ///   (`frame_pipeline.rs:809-827`) and gpui's atlas expects BGRA, the same
 ///   swap `library::decode_thumbnail` does after decoding a thumbnail.
 pub fn frame_image(frame: &RenderedFrame) -> Option<Arc<RenderImage>> {
-    let row_bytes = frame.width as usize * 4;
-    let mut tight = Vec::with_capacity(row_bytes * frame.height as usize);
-    for row in frame.data.chunks(frame.padded_bytes_per_row as usize) {
-        if row.len() < row_bytes {
-            return None;
-        }
-        tight.extend_from_slice(&row[..row_bytes]);
-    }
-    for pixel in tight.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    let tight = cap_gpui_kernels::frame::unpad_rgba_to_bgra(
+        &frame.data,
+        frame.width as usize,
+        frame.padded_bytes_per_row as usize,
+        frame.height as usize,
+    )?;
     let buffer = image::RgbaImage::from_raw(frame.width, frame.height, tight)?;
     Some(Arc::new(RenderImage::new(smallvec::smallvec![
         image::Frame::new(buffer)
     ])))
 }
 
-/// What the frame pump hands the window.
 #[derive(Clone)]
 pub(crate) enum EditorPreviewFrame {
     Image(Arc<RenderImage>),
+    #[cfg(not(target_os = "macos"))]
+    Stream(gpui::StreamingImage),
     #[cfg(target_os = "macos")]
     Surface(CVPixelBuffer),
+}
+
+/// What the frame pump hands the window.
+pub(crate) enum ArrivingFrame {
+    Ready(EditorPreviewFrame),
+    /// Readback rows as the renderer produced them. They reach the preview
+    /// texture only once the window accepts the frame, so a frame it turns
+    /// away is never painted.
+    #[cfg(not(target_os = "macos"))]
+    Rgba(RenderedFrame),
+}
+
+/// Whether the preview goes up as one image per frame rather than through
+/// the streamed texture: on Windows drawing on the CPU (WARP), where the
+/// streamed preview played slower than the image path. Linux on llvmpipe
+/// measured no difference and keeps the stream.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn preview_as_image(specs: Option<gpui::GpuSpecs>) -> bool {
+    cfg!(target_os = "windows")
+        && specs.is_some_and(|specs| crate::onboarding_window::draws_on_cpu(&specs))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn frame_can_stream(frame: &RenderedFrame) -> bool {
+    let stride = frame.padded_bytes_per_row as usize;
+    let Some(row_bytes) = (frame.width as usize).checked_mul(4) else {
+        return false;
+    };
+    frame.width > 0
+        && frame.height > 0
+        && i32::try_from(frame.width).is_ok()
+        && i32::try_from(frame.height).is_ok()
+        && stride >= row_bytes
+        && stride.is_multiple_of(4)
+        && stride
+            .checked_mul(frame.height as usize)
+            .is_some_and(|bytes| frame.data.len() >= bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn stream_frame(stream: &gpui::StreamingImage, frame: RenderedFrame) -> bool {
+    let size = gpui::size(
+        gpui::DevicePixels(frame.width as i32),
+        gpui::DevicePixels(frame.height as i32),
+    );
+    let stride = frame.padded_bytes_per_row as usize;
+    let streamed = match Arc::try_unwrap(frame.data) {
+        Ok(rows) => stream.set_frame(size, stride, rows).map(drop),
+        Err(rows) => stream.copy_frame(size, stride, &rows),
+    };
+    if let Err(error) = &streamed {
+        tracing::warn!(%error, "a rendered frame could not be streamed to the preview");
+    }
+    streamed.is_ok()
 }
 
 impl EditorPreviewFrame {
@@ -592,6 +736,10 @@ impl EditorPreviewFrame {
         match self {
             Self::Image(image) => {
                 let _ = window.paint_image(bounds, corners, Arc::clone(image), 0, false);
+            }
+            #[cfg(not(target_os = "macos"))]
+            Self::Stream(stream) => {
+                let _ = window.paint_streaming_image(bounds, corners, stream, false);
             }
             #[cfg(target_os = "macos")]
             Self::Surface(surface) => {
@@ -610,25 +758,130 @@ const PREVIEW_RADIUS: f32 = 6.;
 const PLAYER_STAGE_PADDING: f32 = 16.;
 const STAGE_INSET: f32 = PLAYER_STAGE_PADDING - PLAYER_CANVAS_PADDING;
 
+/// How long a paused preview has to sit still before it is redrawn at the
+/// canvas's device-pixel size. Scrubs and slider drags deliver a frame every
+/// 16 to 60 ms, so they stay on the cheaper interactive size.
+const SHARP_PREVIEW_IDLE: Duration = Duration::from_millis(150);
+/// A pause stops the engine on the transport task, and the preview renderer
+/// ignores paused requests until it has.
+const SHARP_PREVIEW_ENGINE_WAIT: Duration = Duration::from_millis(500);
+const SHARP_PREVIEW_ENGINE_POLL: Duration = Duration::from_millis(10);
+
+type PreviewRequests = tokio::sync::watch::Receiver<Option<(u32, u32, XY<u32>)>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SharpPreview {
+    Scheduled,
+    Playing,
+    ChosenQuality,
+    Handoff,
+    NoEngine,
+    NoCanvas,
+    AlreadySharp,
+}
+
+pub(crate) type PreviewCanvasPx = Rc<std::cell::Cell<Option<[u32; 2]>>>;
+
+#[derive(Default)]
+pub(crate) struct PreviewPaints {
+    painted: std::cell::Cell<u64>,
+    waiting: std::cell::Cell<bool>,
+}
+
+/// The playback frame that waits for the one before it to be painted.
+///
+/// The engine's frame clock and the display's refresh are not in step, so
+/// with their phases close two frames can reach the window inside one
+/// refresh and none inside the next: the first was replaced unseen and the
+/// second stayed up for two refreshes, for as long as the phases stayed
+/// close. Showing the newer one only after the older is painted puts each on
+/// its own refresh, one refresh later than it would have been shown.
+///
+/// A lone collision (the first frames of a playback) is left as it was, the
+/// older frame replaced, so playback whose frames arrive apart is never
+/// delayed. Only a second collision within [`COLLISION_WINDOW`] frames, a
+/// second of playback, starts the waiting. At most one frame waits, frames
+/// are never reordered, and a third arrival shows the waiting one at once,
+/// so the picture is never more than one frame behind.
+struct WaitingFrame<T> {
+    waiting: Option<T>,
+    since_collision: u32,
+}
+
+const COLLISION_WINDOW: u32 = 60;
+
+impl<T> Default for WaitingFrame<T> {
+    fn default() -> Self {
+        Self {
+            waiting: None,
+            since_collision: u32::MAX,
+        }
+    }
+}
+
+impl<T> WaitingFrame<T> {
+    fn arrive(&mut self, frame: T, may_wait: bool, previous_unpainted: bool) -> [Option<T>; 2] {
+        let earlier = self.waiting.take();
+        if !may_wait {
+            self.since_collision = u32::MAX;
+            return [earlier, Some(frame)];
+        }
+        let collided = previous_unpainted || earlier.is_some();
+        let repeated = earlier.is_some() || self.since_collision < COLLISION_WINDOW;
+        self.since_collision = if collided {
+            0
+        } else {
+            self.since_collision.saturating_add(1)
+        };
+        if collided && repeated {
+            self.waiting = Some(frame);
+            [earlier, None]
+        } else {
+            [earlier, Some(frame)]
+        }
+    }
+
+    fn take(&mut self) -> Option<T> {
+        self.waiting.take()
+    }
+
+    fn is_some(&self) -> bool {
+        self.waiting.is_some()
+    }
+}
+
 struct PreviewFrameView {
     frame: Option<EditorPreviewFrame>,
     frame_size: (f32, f32),
     frame_rect: crate::editor_canvas::CanvasRect,
+    canvas_px: PreviewCanvasPx,
+    paints: Rc<PreviewPaints>,
+    editor: WeakEntity<EditorWindow>,
     stats: Option<Arc<PumpStats>>,
     frame_sequence: u64,
+    frame_number: u32,
     /// The stage's lift under the preview. A canvas paints raw quads, so the
     /// shadow cannot come from a style and is carried here instead.
     shadow: Vec<gpui::BoxShadow>,
 }
 
 impl PreviewFrameView {
-    fn new(frame_rect: crate::editor_canvas::CanvasRect) -> Self {
+    fn new(
+        frame_rect: crate::editor_canvas::CanvasRect,
+        canvas_px: PreviewCanvasPx,
+        paints: Rc<PreviewPaints>,
+        editor: WeakEntity<EditorWindow>,
+    ) -> Self {
         Self {
             frame: None,
             frame_size: (1920., 1080.),
             frame_rect,
+            canvas_px,
+            paints,
+            editor,
             stats: None,
             frame_sequence: 0,
+            frame_number: 0,
             shadow: crate::theme::preview_shadow(),
         }
     }
@@ -636,6 +889,7 @@ impl PreviewFrameView {
     fn set_frame(
         &mut self,
         frame: EditorPreviewFrame,
+        frame_number: u32,
         frame_size: (f32, f32),
         stats: Option<Arc<PumpStats>>,
         cx: &mut Context<Self>,
@@ -643,6 +897,16 @@ impl PreviewFrameView {
         self.frame_size = frame_size;
         self.stats = stats;
         self.frame_sequence = self.frame_sequence.wrapping_add(1);
+        self.frame_number = frame_number;
+        crate::editor_latency::mark(
+            crate::editor_latency::Stage::Arrived,
+            frame_number,
+            self.frame_sequence,
+        );
+        crate::editor_latency::sized(
+            self.frame_sequence,
+            [frame_size.0 as u32, frame_size.1 as u32],
+        );
         let previous = self.frame.replace(frame);
         cx.notify();
         previous
@@ -656,13 +920,17 @@ impl Render for PreviewFrameView {
         };
         let frame_size = self.frame_size;
         let frame_rect = self.frame_rect.clone();
+        let canvas_px = self.canvas_px.clone();
+        let paints = self.paints.clone();
+        let editor = self.editor.clone();
         let painted = self.stats.clone();
         let frame_sequence = self.frame_sequence;
+        let frame_number = self.frame_number;
         let shadow = self.shadow.clone();
 
         gpui::canvas(
             |bounds, _window, _cx| bounds,
-            move |_, bounds, window, _cx| {
+            move |_, bounds, window, cx| {
                 let container_width: f32 = bounds.size.width.into();
                 let container_height: f32 = bounds.size.height.into();
                 let (width, height) = letterbox(
@@ -683,6 +951,19 @@ impl Render for PreviewFrameView {
                     container: bounds,
                     frame: fitted,
                 }));
+                let scale = window.scale_factor() * crate::editor_latency::backing_scale();
+                let device = [
+                    (width * scale).round() as u32,
+                    (height * scale).round() as u32,
+                ];
+                if canvas_px.replace(Some(device)) != Some(device) {
+                    let editor = editor.clone();
+                    cx.defer(move |cx| {
+                        let _ = editor.update(cx, |editor, cx| {
+                            editor.schedule_sharp_preview(SHARP_PREVIEW_IDLE, cx);
+                        });
+                    });
+                }
                 let radius = px(PREVIEW_RADIUS);
                 window.paint_drop_shadows(fitted, gpui::Corners::all(radius), &shadow);
                 window.paint_quad(gpui::fill(fitted, gpui::black()).corner_radii(radius));
@@ -698,6 +979,20 @@ impl Render for PreviewFrameView {
                 if let Some(stats) = &painted {
                     stats.record_paint(frame_sequence);
                 }
+                crate::editor_latency::mark(
+                    crate::editor_latency::Stage::Painted,
+                    frame_number,
+                    frame_sequence,
+                );
+                paints.painted.set(frame_sequence);
+                if paints.waiting.get() {
+                    let editor = editor.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = editor.update(cx, |editor, cx| {
+                            editor.show_waiting_frame(window, cx);
+                        });
+                    });
+                }
             },
         )
         .size_full()
@@ -712,6 +1007,7 @@ enum EditorSection {
     Transport,
     Sidebar,
     Timeline,
+    Transcript,
 }
 
 struct EditorSectionView {
@@ -743,9 +1039,8 @@ impl Render for EditorSectionView {
                     editor.render_player_toolbar(window, cx).into_any_element()
                 }
                 EditorSection::Transport => editor.render_transport(window, cx).into_any_element(),
-                // The Clips layout mode swaps the config sidebar's column for the
-                // clips sidebar; the config sidebar is hidden, not destroyed
-                // (`Editor.tsx:728-747`).
+                // The panel's Clips tab draws in the config sidebar's place; the
+                // config sidebar's state is kept, not destroyed.
                 EditorSection::Sidebar => {
                     if !editor.visual_ready() {
                         return editor.render_preparing_sidebar(!matches!(
@@ -754,7 +1049,7 @@ impl Render for EditorSectionView {
                         ));
                     }
                     let sidebar = if editor.clips.open {
-                        editor.render_clips_sidebar(cx).into_any_element()
+                        editor.render_clips_panel(cx).into_any_element()
                     } else {
                         editor.with_style_controls(|editor| {
                             editor.render_sidebar(cx).into_any_element()
@@ -766,6 +1061,7 @@ impl Render for EditorSectionView {
                         editor.render_preparing_sidebar(false),
                     )
                 }
+                EditorSection::Transcript => editor.render_transcript(window, cx),
                 EditorSection::Timeline => {
                     let viewport_width: f32 = window.viewport_size().width.into();
                     let viewport_height: f32 = window.viewport_size().height.into();
@@ -779,7 +1075,7 @@ impl Render for EditorSectionView {
 }
 
 pub struct EditorFrame {
-    pub(crate) frame: EditorPreviewFrame,
+    pub(crate) frame: ArrivingFrame,
     pub layout: FrameLayout,
     /// `RenderedFrame.frame_number` -- which frame this picture actually is.
     /// Logged at debug so a seek can be checked against what it asked for.
@@ -1116,6 +1412,15 @@ pub async fn run_transport(instance: Arc<EditorInstance>, driver: TransportDrive
                     tracing::debug!("engine stopped without a pause request");
                     applied_playing = false;
                     let _ = driver.engine_stopped.try_send(());
+                    let resolution = driver
+                        .desired
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .resolution;
+                    let instance = instance.clone();
+                    tokio::spawn(async move {
+                        rerender_paused_frame_enhanced(&instance, resolution).await;
+                    });
                 }
                 continue;
             }
@@ -1141,6 +1446,13 @@ pub async fn run_transport(instance: Arc<EditorInstance>, driver: TransportDrive
             };
             if let Some(handle) = handle {
                 handle.stop();
+            }
+            if !seeking {
+                let instance = instance.clone();
+                let resolution = want.resolution;
+                tokio::spawn(async move {
+                    rerender_paused_frame_enhanced(&instance, resolution).await;
+                });
             }
         }
 
@@ -1224,47 +1536,12 @@ enum Scrub {
     Press { time: f64 },
 }
 
+/// The narrowest an audio fade's double-click target gets, so a short fade
+/// can still be reset.
+const FADE_RESET_MIN_PX: f64 = 8.;
+
 /// `PROJECT_SAVE_DEBOUNCE_MS` (`ED/context.ts:185`).
 const PROJECT_SAVE_DEBOUNCE: Duration = Duration::from_millis(250);
-
-/// The debounced `project-config.json` write.
-///
-/// The Tauri editor's `scheduleProjectConfigSave` restarts a 250ms timer on
-/// every store change and `flushProjectConfig` serialises the whole config
-/// through `commands.setProjectConfig` (`ED/context.ts:1186-1252`), which is
-/// `config.write(&project_path)` on the Rust side (`lib.rs:3346-3360`). The
-/// pending value lives behind an `Rc<RefCell<..>>` so the close path -- which
-/// only ever gets an `&mut App` -- can force it out, the same shape the
-/// teleprompter's `onCloseRequested` save uses.
-#[derive(Default)]
-pub struct PendingProjectSave {
-    path: Option<PathBuf>,
-    config: Option<ProjectConfiguration>,
-}
-
-impl PendingProjectSave {
-    /// Drop a scheduled write without performing it -- the reload path after
-    /// an import, where the config on disk is newer than the editor's copy.
-    pub fn discard(&mut self) {
-        self.config = None;
-    }
-
-    pub fn flush(&mut self) {
-        if let Err(error) = self.try_flush() {
-            tracing::error!(path = ?self.path, "failed to persist project config: {error}");
-        }
-    }
-
-    pub fn try_flush(&mut self) -> std::io::Result<()> {
-        let (Some(path), Some(config)) = (&self.path, &self.config) else {
-            return Ok(());
-        };
-        config.write(path)?;
-        tracing::debug!(path = %path.display(), "project config written");
-        self.config = None;
-        Ok(())
-    }
-}
 
 /// Which edge -- or the whole box -- a live drag is moving.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1294,6 +1571,17 @@ enum DragKind {
     ClipTrimEnd {
         end: f64,
     },
+    /// The length of the transition into clip `index`: a press on the clip's
+    /// body dragged onto the clip before it, or on one of the transition's
+    /// edges. `grow` is +1 when moving right lengthens it and -1 when moving
+    /// left does.
+    TransitionDuration {
+        index: usize,
+        initial: f64,
+        grow: f64,
+        kind: cap_project::ClipTransitionType,
+        from_body: bool,
+    },
     /// `TL/ZoomTrack.tsx:188-295`: a press on bare zoom track, which becomes a
     /// segment either on the first move (dragged to length) or on release
     /// (the default one-`minDuration` box).
@@ -1304,6 +1592,28 @@ enum DragKind {
         min_duration: f64,
         created: Option<usize>,
     },
+}
+
+/// `kind` with its bounds narrowed so the segment stays inside `window` (a
+/// tied caption's clip piece): a handle stops at the window's edge and a move
+/// slides up to it, snapping as at any other limit.
+fn keep_drag_in_window(kind: DragKind, window: (f64, f64)) -> DragKind {
+    match kind {
+        DragKind::TrimStart { start, bounds } => DragKind::TrimStart {
+            start,
+            bounds: edits::window_trim_start_bounds(window, bounds),
+        },
+        DragKind::TrimEnd { end, bounds } => DragKind::TrimEnd {
+            end,
+            bounds: edits::window_trim_end_bounds(window, bounds),
+        },
+        DragKind::Move { start, end, bounds } => DragKind::Move {
+            start,
+            end,
+            bounds: edits::window_move_bounds(window, (start, end), bounds),
+        },
+        other => other,
+    }
 }
 
 /// One live pointer drag on a segment.
@@ -1384,7 +1694,17 @@ pub struct EditorWindow {
     preparing_frame_presented: bool,
     preparing_seed: Option<Arc<crate::editor_preparing::presentation::PreparingTimelineSeed>>,
     pub(crate) latest_frame: Option<EditorPreviewFrame>,
+    #[cfg(not(target_os = "macos"))]
+    preview_stream: gpui::StreamingImage,
     preview: Entity<PreviewFrameView>,
+    preview_paints: Rc<PreviewPaints>,
+    waiting_frame: WaitingFrame<(std::sync::Weak<EditorInstance>, EditorFrame)>,
+    preview_canvas_px: PreviewCanvasPx,
+    sharp_preview: Option<gpui::Task<()>>,
+    /// Subscribed when playback stops: changed once a paused request has been
+    /// sent since, which is when the latest request names the frame the
+    /// preview is heading to.
+    paused_requests: Option<PreviewRequests>,
     header: Entity<EditorSectionView>,
     toolbar: Entity<EditorSectionView>,
     transport_controls: Entity<EditorSectionView>,
@@ -1394,13 +1714,17 @@ pub struct EditorWindow {
     /// Kept alive for the window's lifetime: dropping the last `Arc` is what
     /// tears the decoders down, and `dispose()` on close does it explicitly.
     pub(crate) instance: Option<Arc<EditorInstance>>,
+    pub(crate) audio_levels: Option<Arc<cap_rendering::AudioLevels>>,
+    /// Held from the window opening until it gives up its engine, so the
+    /// library refuses to delete the project from under an open editor.
+    open_project: Option<crate::library::ProjectOpenInEditor>,
     focus: FocusHandle,
 
     // -- Transport ----------------------------------------------------------
     /// `editorState.playing`.
     pub(crate) playing: bool,
     /// `editorState.playbackTime`, in seconds.
-    playhead: f64,
+    pub(crate) playhead: f64,
     last_playhead_redraw: Instant,
     /// Whether the current play epoch has applied at least one engine sample.
     /// Every path that (re)starts the engine clears it -- `start_playback`,
@@ -1428,14 +1752,15 @@ pub struct EditorWindow {
 
     // -- Timeline -----------------------------------------------------------
     /// Every track the strip draws.
-    timeline: TimelineModel,
+    pub(crate) timeline: TimelineModel,
     /// The viewport, the hover ghost and the hovered track.
-    view: TimelineView,
+    pub(crate) view: TimelineView,
     playback_follow: timeline::PlaybackFollow,
     /// `onMount`'s `checkBounds` runs once, when the timeline first has a
     /// width (`TL/index.tsx:689-703`). There is no mount hook here, so the
     /// first render that knows both the width and the duration does it.
     fitted: bool,
+    restore_transform: Option<Transform>,
     /// The transport's zoom slider track rect, written by the slider's own
     /// prepaint canvas and read by the pointer maths.
     zoom_slider_track: ui::SliderTrack,
@@ -1474,17 +1799,24 @@ pub struct EditorWindow {
     /// `isGeneratingAutoZoom` / `sessionDismissedGenerateZoomPrompt`
     /// (`TL/ZoomTrack.tsx:60-65`).
     generating_auto_zoom: bool,
-    auto_zoom_message: Option<&'static str>,
+    auto_zoom_message: Option<fn() -> &'static str>,
+    /// The language the timeline model's placeholder labels were built in.
+    timeline_locale: crate::i18n::Locale,
     zoom_prompt_dismissed: bool,
     hovering_generate_zoom: bool,
     pub(crate) generating_keyboard: bool,
     pub(crate) keyboard_generation_message: Option<String>,
     clip_speed: Option<ClipSpeedMenu>,
+    markers: markers::MarkersState,
+    transition_popover: Option<TransitionPopover>,
+    /// The timeline as it was when a transition drag began; every step of the
+    /// drag is applied to a copy of it.
+    transition_drag_base: Option<TimelineConfiguration>,
     timeline_scroll: gpui::ScrollHandle,
     minimap_drag: Option<timeline::MinimapDrag>,
     /// Magnetic edges for the live drag: playhead, clip cuts and every other
     /// segment's edges, gathered once when the drag arms.
-    drag_snap_targets: Vec<f64>,
+    drag_snap_targets: snap::SnapTargets,
     /// The target the drag is currently snapped onto, for the guide line.
     drag_snap_time: Option<f64>,
     /// Blip-style ghost trim: while a clip handle drags, only this draft
@@ -1497,7 +1829,7 @@ pub struct EditorWindow {
     clip_anim_generation: u64,
     /// `editorInstance.recordings.segments[i].display.duration`, which the clip
     /// trim clamps read (`TL/ClipTrack.tsx:1160-1162`).
-    clip_display_durations: Vec<f64>,
+    pub(crate) clip_display_durations: Vec<f64>,
     /// `editorInstance.recordingDuration` = `recordings.duration()`.
     recording_duration: f64,
     /// `meta().hasCamera` and "more than one recording clip", the two facts
@@ -1511,6 +1843,12 @@ pub struct EditorWindow {
     /// The debounced `project-config.json` write, and the task driving it.
     pending_save: Rc<RefCell<PendingProjectSave>>,
     save_task: Option<gpui::Task<()>>,
+    /// Imported audio waveforms are re-checked after a timeline rebuild, at
+    /// most one load runs at a time, and each file's last requested source
+    /// range is kept so a file that never decodes is not retried every frame.
+    imported_waveforms_stale: bool,
+    imported_waveforms_loading: bool,
+    imported_waveform_requests: HashMap<String, (usize, usize)>,
 
     // -- Text fields (E5.5) ---------------------------------------------------
     /// `NameEditor` (`Header.tsx:276-330`). The value lives in
@@ -1579,10 +1917,29 @@ pub struct EditorWindow {
     pub(crate) canvas_overlay_rect: Option<crate::editor_canvas::NormRect>,
     /// `snapGuides()`.
     pub(crate) snap_guides: Vec<crate::editor_canvas::SnapGuide>,
+    /// The live gesture on the Shape layer: a move, a handle drag or a draw.
+    pub(crate) shape_drag: Option<crate::editor_shapes::ShapeDrag>,
+    /// The shape under the pointer, by config index.
+    pub(crate) shape_hover: Option<usize>,
+    /// The armed draw tool: the next press on the preview draws this kind.
+    pub(crate) shape_tool: Option<cap_project::ShapeKind>,
+    pub(crate) shape_tool_menu: bool,
+    pub(crate) shape_tool_trigger: Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+    /// What a new shape is: the kind last drawn, added or picked.
+    pub(crate) last_shape_kind: cap_project::ShapeKind,
+    pub(crate) shape_clipboard: Vec<cap_project::ShapeSegment>,
 
     preview_quality: crate::store::EditorPreviewQuality,
+    preview_speed: cap_editor::PreviewSpeed,
+    /// The transport's Enhance toggle: the paused preview shows the enhanced
+    /// frame. Never saved with the project.
+    preview_enhance: bool,
+    /// Compare is held down: the paused preview shows the original.
+    preview_comparing: bool,
     pub(crate) tracks: TrackLanes,
     toolbar_menu: Option<OpenToolbarMenu>,
+    text_menu: Option<OpenTextMenu>,
+    text_style_clipboard: Option<crate::editor_panels::TextStyle>,
     frame_controls: frame::FrameControls,
     add_track: Option<AddTrackMenu>,
     add_track_opens: usize,
@@ -1611,12 +1968,17 @@ pub struct EditorWindow {
     /// exactly as the Solid dialogs replace the dropdown.
     presets_menu: Option<PresetsMenu>,
     preset_dialog: Option<PresetDialog>,
+    style_presets: style_preset_ui::StylePresetsState,
     caption_sync_signature: Option<u64>,
     pub(crate) export: Option<ExportUi>,
     pub(crate) sharing: Option<cap_project::SharingMeta>,
-    /// The Clips layout mode (`ClipsSidebar.tsx`): while open, the config
-    /// sidebar's column draws the clips sidebar instead.
+    /// The panel's Clips tab (`ClipsSidebar.tsx`): while open, the config
+    /// sidebar's place in the panel draws the clips list instead.
     pub(crate) clips: crate::editor_clips::ClipsState,
+    pub(crate) transcript: crate::transcript::TranscriptState,
+    transcript_view: Entity<EditorSectionView>,
+    /// The right-hand panel's shared width and its grip drag.
+    pub(crate) panel: crate::editor_side_panel::PanelState,
 }
 
 struct PresetsMenu {
@@ -1639,6 +2001,7 @@ enum PresetDialog {
     Create { default: bool },
     Rename { index: usize },
     Delete { index: usize },
+    Style(style_preset_ui::StyleDialog),
 }
 
 /// The add-track tray, computed once when it opens. It slides out of the
@@ -1690,6 +2053,49 @@ fn add_track_tile_progress(delta: f32, index: usize) -> f32 {
 }
 
 const CLIP_MENU_WIDTH: f32 = 300.;
+/// `DEFAULT_CLIP_TRANSITION_DURATION` (`ED/clip-transitions.ts`).
+const DEFAULT_CLIP_TRANSITION_DURATION: f64 = 0.5;
+/// Lengths longer than half the shorter clip are left out of the menu.
+const CLIP_TRANSITION_DURATIONS: [f64; 4] = [0.25, 0.5, 1.0, 1.5];
+const TRANSITION_POPOVER_WIDTH: f32 = 340.;
+/// A press this close to a transition's edge resizes it.
+const TRANSITION_EDGE_PX: f32 = 6.;
+const TRANSITION_JOIN_CHIP: f32 = 18.;
+
+/// The transition editor: opened by clicking a transition on the timeline,
+/// adding one at a cut, or from the clip menu.
+#[derive(Clone, Copy)]
+struct TransitionPopover {
+    index: usize,
+    left: Pixels,
+    anchor: ClipMenuAnchor,
+    /// The kind tile under the pointer, whose preview plays.
+    hovered: Option<cap_project::ClipTransitionType>,
+    /// The two clips the transition joins, so an edit that renumbers the
+    /// clips (a split, a delete, an undo) closes the popover instead of
+    /// leaving it on another cut.
+    clips: [TransitionClipKey; 2],
+}
+
+type TransitionClipKey = (u32, u64, u64);
+
+fn transition_clip_keys(
+    timeline: &TimelineConfiguration,
+    index: usize,
+) -> Option<[TransitionClipKey; 2]> {
+    let key = |segment: &cap_project::TimelineSegment| {
+        (
+            segment.recording_clip,
+            segment.start.to_bits(),
+            segment.end.to_bits(),
+        )
+    };
+    Some([
+        key(timeline.segments.get(index.checked_sub(1)?)?),
+        key(timeline.segments.get(index)?),
+    ])
+}
+const TEXT_MENU_WIDTH: f32 = 250.;
 /// Roughly the menu's laid-out height; only decides which side of its anchor
 /// the card opens on.
 const CLIP_MENU_HEIGHT_ESTIMATE: f32 = 440.;
@@ -1717,10 +2123,11 @@ fn clip_menu_placement(
     index: usize,
     origin: Point<Pixels>,
     viewport: gpui::Size<Pixels>,
+    menu_width: f32,
 ) -> ClipSpeedMenu {
     let (width, height) = (f32::from(viewport.width), f32::from(viewport.height));
     let left = px((f32::from(origin.x) - 8.)
-        .min(width - CLIP_MENU_WIDTH - 12.)
+        .min(width - menu_width - 12.)
         .max(12.));
     let y = f32::from(origin.y);
     let room_above = y - 20.;
@@ -1872,20 +2279,28 @@ fn clip_menu_row(
                 .flex_none()
                 .text_color(icon_color),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .child(label),
-        );
+        .overflow_hidden();
+    // A disabled row keeps its own label whole; the reason beside it wraps
+    // onto a second line instead, which longer translations need.
+    let hinted = matches!(trailing, ClipMenuTrailing::Hint(_)) && !enabled;
+    let row = row.child(
+        div()
+            .when(hinted, |label| label.flex_none())
+            .when(!hinted, |label| label.flex_1().min_w_0())
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .child(label),
+    );
     match trailing {
         ClipMenuTrailing::Hint(hint) if !enabled => row.child(
             div()
-                .flex_none()
+                .flex_1()
+                .min_w_0()
+                .text_right()
                 .text_size(px(10.5))
+                .line_height(px(12.))
+                .line_clamp(2)
                 .text_color(Hsla::from(theme.editor.text_3))
                 .child(hint),
         ),
@@ -1897,6 +2312,8 @@ fn clip_menu_row(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ToolbarMenu {
     AspectRatio,
+    PreviewSpeed,
+    CaptionDownload,
 }
 
 struct OpenToolbarMenu {
@@ -1904,11 +2321,22 @@ struct OpenToolbarMenu {
     state: ui::MenuState,
 }
 
+struct OpenTextMenu {
+    index: usize,
+    indices: Vec<usize>,
+    placement: ClipSpeedMenu,
+}
+
 impl EditorWindow {
     pub fn new(project_path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         crate::theme::bind_window(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                if let Some(crop) = this.crop.as_mut()
+                    && crop.keys.release()
+                {
+                    cx.notify();
+                }
                 let minimap_canceled = this.minimap_drag.take().is_some();
                 let lane_reorder_canceled = this.lane_reorder.is_some();
                 if lane_reorder_canceled {
@@ -1947,12 +2375,16 @@ impl EditorWindow {
                     return false;
                 }
                 cx.spawn(async move |_| {
-                    crate::platform::alert_dialog("Recording retained", &message);
+                    crate::platform::alert_dialog(
+                        tr::editor::modal::recording_retained(),
+                        &message,
+                    );
                 })
                 .detach();
                 return false;
             }
             let path = path.clone();
+            crate::transcription::cancel_refinement(&path);
             cx.defer(move |cx| crate::app_windows::editor_closed(&path, window_id, cx));
             true
         });
@@ -2004,7 +2436,7 @@ impl EditorWindow {
         ));
         let preset_name_input = cx.new(|cx| {
             let mut input = ui::TextInputState::single_line(window, cx);
-            input.set_placeholder("Preset name");
+            input.set_placeholder(tr::editor::window::presets::name_placeholder());
             input
         });
         text_events.push(cx.subscribe_in(
@@ -2019,8 +2451,17 @@ impl EditorWindow {
                 _ => {}
             },
         ));
+        let markers_state = markers::MarkersState::new(window, cx, &mut text_events);
         let player_frame_rect = crate::editor_canvas::canvas_rect_cell();
-        let preview = cx.new(|_| PreviewFrameView::new(player_frame_rect.clone()));
+        let preview_canvas_px = PreviewCanvasPx::default();
+        let preview_paints = Rc::new(PreviewPaints::default());
+        let preview = cx.new({
+            let frame_rect = player_frame_rect.clone();
+            let canvas_px = preview_canvas_px.clone();
+            let paints = preview_paints.clone();
+            let editor = cx.entity().downgrade();
+            move |_| PreviewFrameView::new(frame_rect, canvas_px, paints, editor)
+        });
         let editor = cx.entity();
         let header = cx.new({
             let editor = editor.clone();
@@ -2042,6 +2483,10 @@ impl EditorWindow {
             let editor = editor.clone();
             move |cx| EditorSectionView::new(&editor, EditorSection::Sidebar, cx)
         });
+        let transcript_view = cx.new({
+            let editor = editor.clone();
+            move |cx| EditorSectionView::new(&editor, EditorSection::Transcript, cx)
+        });
         let timeline_view =
             cx.new(move |cx| EditorSectionView::new(&editor, EditorSection::Timeline, cx));
 
@@ -2054,6 +2499,8 @@ impl EditorWindow {
             sharing: RecordingMeta::load_for_project(&project_path)
                 .ok()
                 .and_then(|meta| meta.sharing),
+            pending_save: Rc::new(RefCell::new(PendingProjectSave::new(project_path.clone()))),
+            open_project: None,
             project_path,
             state: LoadState::Loading,
             preparing_consumer: None,
@@ -2068,7 +2515,14 @@ impl EditorWindow {
             preparing_frame_presented: false,
             preparing_seed: None,
             latest_frame: None,
+            #[cfg(not(target_os = "macos"))]
+            preview_stream: gpui::StreamingImage::new(gpui::StreamingImageFormat::Rgba8),
             preview,
+            preview_paints,
+            waiting_frame: WaitingFrame::default(),
+            preview_canvas_px,
+            sharp_preview: None,
+            paused_requests: None,
             header,
             toolbar,
             transport_controls,
@@ -2076,6 +2530,7 @@ impl EditorWindow {
             timeline_view,
             frame_layout: None,
             instance: None,
+            audio_levels: None,
             focus: cx.focus_handle(),
             playing: false,
             playhead: 0.0,
@@ -2091,6 +2546,7 @@ impl EditorWindow {
             view: TimelineView::default(),
             playback_follow: timeline::PlaybackFollow::default(),
             fitted: false,
+            restore_transform: None,
             zoom_slider_track: ui::SliderTrack::default(),
             zoom_slider_drag: false,
             project: ProjectConfiguration::default(),
@@ -2106,14 +2562,18 @@ impl EditorWindow {
             playback_tick: 0,
             generating_auto_zoom: false,
             auto_zoom_message: None,
+            timeline_locale: crate::i18n::current(),
             zoom_prompt_dismissed: false,
             hovering_generate_zoom: false,
             generating_keyboard: false,
             keyboard_generation_message: None,
             clip_speed: None,
+            markers: markers_state,
+            transition_popover: None,
+            transition_drag_base: None,
             timeline_scroll: gpui::ScrollHandle::new(),
             minimap_drag: None,
-            drag_snap_targets: Vec::new(),
+            drag_snap_targets: snap::SnapTargets::default(),
             drag_snap_time: None,
             clip_draft: None,
             clip_anim: None,
@@ -2123,8 +2583,10 @@ impl EditorWindow {
             has_camera: false,
             multiple_clips: false,
             recorded_cursor_family: None,
-            pending_save: Rc::new(RefCell::new(PendingProjectSave::default())),
             save_task: None,
+            imported_waveforms_stale: true,
+            imported_waveforms_loading: false,
+            imported_waveform_requests: HashMap::new(),
             name_input,
             hex_inputs,
             picker_hex,
@@ -2147,9 +2609,21 @@ impl EditorWindow {
             canvas_drag_camera_rect: None,
             canvas_overlay_rect: None,
             snap_guides: Vec::new(),
+            shape_drag: None,
+            shape_hover: None,
+            shape_tool: None,
+            shape_tool_menu: false,
+            shape_tool_trigger: Rc::new(std::cell::Cell::new(None)),
+            last_shape_kind: cap_project::ShapeKind::Arrow,
+            shape_clipboard: Vec::new(),
             preview_quality: crate::store::GeneralSettings::load().editor_preview_quality,
+            preview_speed: crate::store::GeneralSettings::load().editor_preview_speed,
+            preview_enhance: crate::store::GeneralSettings::load().editor_preview_enhance,
+            preview_comparing: false,
             tracks: TrackLanes::from_project(&ProjectConfiguration::default(), false),
             toolbar_menu: None,
+            text_menu: None,
+            text_style_clipboard: None,
             frame_controls: frame::FrameControls::default(),
             add_track: None,
             add_track_opens: 0,
@@ -2167,15 +2641,40 @@ impl EditorWindow {
             timeline_resize: None,
             presets_menu: None,
             preset_dialog: None,
+            style_presets: style_preset_ui::StylePresetsState::load(),
             caption_sync_signature: None,
             export: None,
             clips: crate::editor_clips::ClipsState::default(),
+            transcript: crate::transcript::TranscriptState::new(cx.focus_handle()),
+            transcript_view,
+            panel: crate::editor_side_panel::PanelState::load(window.window_handle()),
         }
     }
 
     /// `frameNumberToRender`'s time: `previewTime ?? playbackTime`
     /// (`Editor.tsx:515-519`), floored at zero.
     /// Where the playhead stands, for the panels that mark the pose on it.
+    fn player_width(&self, viewport_width: f32) -> f32 {
+        editor_player_width(viewport_width, self.panel_width(viewport_width))
+    }
+
+    /// The right-hand panel's body: the sidebar's cached section (Style and
+    /// Clips) or the transcript's own, so a playing transcript repaints alone.
+    pub(crate) fn cached_panel_body(
+        &self,
+        transcript: bool,
+        style: StyleRefinement,
+    ) -> gpui::AnyElement {
+        if transcript {
+            self.transcript_view
+                .clone()
+                .cached(style)
+                .into_any_element()
+        } else {
+            self.sidebar_view.clone().cached(style).into_any_element()
+        }
+    }
+
     pub(crate) fn playhead_time(&self) -> f64 {
         self.playhead
     }
@@ -2197,18 +2696,16 @@ impl EditorWindow {
     /// Hand the close path the pending write, so a `.cap` closed inside the
     /// 250ms debounce still lands on disk -- `onCleanup(() => { ...
     /// flushProjectConfig() })` (`ED/context.ts:1246-1252`).
-    pub fn pending_save(&self) -> Rc<RefCell<PendingProjectSave>> {
+    pub(crate) fn pending_save(&self) -> Rc<RefCell<PendingProjectSave>> {
         self.pending_save.clone()
     }
 
     pub(crate) fn flush_pending_saves(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         self.commit_pretty_name(cx)?;
-        self.pending_save.borrow_mut().try_flush().map_err(|error| {
-            format!(
-                "Could not save {}. Keep the editor open and try again: {error}",
-                self.project_path.display()
-            )
-        })
+        self.pending_save
+            .borrow_mut()
+            .try_flush()
+            .map_err(|error| tr::editor::window::save_failed(self.project_path.display(), error))
     }
 
     /// Every lazily-created field's subscription lives here for the window's
@@ -2239,7 +2736,6 @@ impl EditorWindow {
         self.has_camera = summary.has_camera;
         self.multiple_clips = summary.multiple_clips;
         self.recorded_cursor_family = summary.recorded_cursor_family;
-        self.pending_save.borrow_mut().path = Some(self.project_path.clone());
         // `zoom: zoomOutLimit()` is the store's *initial* value
         // (`ED/context.ts:1455`), so it is set the moment a duration exists --
         // the on-mount 80px fit then narrows it on the first render that knows
@@ -2273,6 +2769,7 @@ impl EditorWindow {
         self.canvas_selection = None;
         self.project = config;
         self.synchronize_caption_track(true);
+        self.transcript.dirty = true;
         self.history = ProjectHistory::new(self.project.clone());
         self.tracks = TrackLanes::from_project(&self.project, self.has_camera);
         self.rebuild_timeline();
@@ -2290,9 +2787,11 @@ impl EditorWindow {
     /// the waveforms arrive separately and later, so whatever has landed is
     /// carried across.
     fn rebuild_timeline(&mut self) {
-        dismiss_indexed_sidebar_menu(&mut self.sidebar.menu);
+        self.dismiss_transient_menus();
         let mic = std::mem::take(&mut self.timeline.mic_waveforms);
         let system = std::mem::take(&mut self.timeline.system_waveforms);
+        let imported = std::mem::take(&mut self.timeline.imported_waveforms);
+        let waveform_paths = self.timeline.waveform_paths.clone();
         self.timeline = TimelineModel::build_with_lanes(
             &self.project,
             self.has_camera,
@@ -2301,8 +2800,34 @@ impl EditorWindow {
         );
         self.timeline.mic_waveforms = mic;
         self.timeline.system_waveforms = system;
+        self.timeline.imported_waveforms = imported;
+        self.timeline.waveform_paths = waveform_paths;
+        self.imported_waveforms_stale = true;
+        self.refresh_markers();
         if self.timeline.total_duration > 0.0 {
             self.total = self.timeline.total_duration;
+            // Deleting or trimming the clip under the playhead shortens the
+            // timeline past it; bring the playhead back to the new end the way
+            // `setPlayhead` clamps it (`ED/context.ts:2424`).
+            if let Some(end) = playhead_past_end(self.playhead, self.total) {
+                self.apply_seek(end);
+            }
+        }
+    }
+
+    /// The transient popovers a project change closes, shared by the full
+    /// rebuild and the frame-only path so the two cannot drift.
+    fn dismiss_transient_menus(&mut self) {
+        dismiss_indexed_sidebar_menu(&mut self.sidebar.menu);
+        self.text_menu = None;
+        if let Some(popover) = self.transition_popover {
+            let still_there = self.project.timeline.as_ref().is_some_and(|timeline| {
+                timeline.effective_transition(popover.index).is_some()
+                    && transition_clip_keys(timeline, popover.index) == Some(popover.clips)
+            });
+            if !still_there {
+                self.transition_popover = None;
+            }
         }
     }
 
@@ -2319,8 +2844,109 @@ impl EditorWindow {
     ) {
         self.timeline.mic_waveforms = mic;
         self.timeline.system_waveforms = system;
+        self.refresh_audio_levels();
         cx.notify();
         window.refresh();
+    }
+
+    /// Peak tables for imported audio. The samples come from the editor's
+    /// music decode cache, which the editor already fills on open and which
+    /// playback reads, so a file is decoded once for both and the waveform
+    /// only adds a single pass over samples already in memory. Nothing runs
+    /// while a drag is live; the drop's rebuild picks the final range up.
+    fn sync_imported_waveforms(&mut self, cx: &mut Context<Self>) {
+        if !self.imported_waveforms_stale
+            || self.imported_waveforms_loading
+            || self.drag.is_some()
+            || !self.project_ready()
+        {
+            return;
+        }
+        let Some(instance) = self.instance.clone() else {
+            return;
+        };
+        self.imported_waveforms_stale = false;
+
+        let wanted = cap_editor::music_track_ranges(&self.project);
+        if self
+            .timeline
+            .imported_waveforms
+            .keys()
+            .any(|path| !wanted.contains_key(path.as_str()))
+        {
+            let mut kept = (*self.timeline.imported_waveforms).clone();
+            kept.retain(|path, _| wanted.contains_key(path.as_str()));
+            self.timeline.imported_waveforms = Arc::new(kept);
+        }
+        self.imported_waveform_requests
+            .retain(|path, _| wanted.contains_key(path.as_str()));
+
+        let mut missing = Vec::new();
+        for (path, range) in wanted {
+            let drawn = self
+                .timeline
+                .imported_waveforms
+                .get(path)
+                .is_some_and(|waveform| waveform.covers(range));
+            let requested = self
+                .imported_waveform_requests
+                .get(path)
+                .is_some_and(|&(start, end)| start <= range.0 && range.1 <= end);
+            if !drawn && !requested {
+                self.imported_waveform_requests
+                    .insert(path.to_string(), range);
+                missing.push(path.to_string());
+            }
+        }
+        if missing.is_empty() {
+            return;
+        }
+
+        self.imported_waveforms_loading = true;
+        let project = self.project.clone();
+        let load =
+            gpui_tokio::Tokio::spawn(
+                cx,
+                async move { instance.load_music_tracks_for(project).await },
+            );
+        cx.spawn(async move |this, cx| {
+            let waveforms = match load.await {
+                Ok(tracks) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let started = Instant::now();
+                            let waveforms = missing
+                                .into_iter()
+                                .filter_map(|path| {
+                                    let waveform =
+                                        timeline::ImportedWaveform::from_audio(tracks.get(&path)?);
+                                    Some((path, waveform))
+                                })
+                                .collect::<Vec<_>>();
+                            tracing::info!(
+                                files = waveforms.len(),
+                                peaks_ms = started.elapsed().as_secs_f64() * 1e3,
+                                "imported audio waveforms ready"
+                            );
+                            waveforms
+                        })
+                        .await
+                }
+                Err(_) => Vec::new(),
+            };
+            this.update(cx, |view, cx| {
+                view.imported_waveforms_loading = false;
+                view.imported_waveforms_stale = true;
+                if !waveforms.is_empty() {
+                    let mut next = (*view.timeline.imported_waveforms).clone();
+                    next.extend(waveforms);
+                    view.timeline.imported_waveforms = Arc::new(next);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // -- Editing: the write path ---------------------------------------------
@@ -2353,6 +2979,97 @@ impl EditorWindow {
         true
     }
 
+    /// A double-click on a zoom or scene handle runs that edge to its
+    /// neighbour, and one inside an audio fade resets it. The segment the
+    /// first click selected stays selected, as it did in 0.6.0. `pointer_time`
+    /// is the time under the pointer without the snap to zero near the
+    /// timeline's start, the same mapping the hit test used.
+    #[allow(clippy::too_many_arguments)]
+    fn double_click_segment(
+        &mut self,
+        kind: TrackKind,
+        lane: u32,
+        hit: edits::Hit,
+        pointer_time: f64,
+        secs_per_pixel: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let selection = self.selection.clone();
+        let changed = match (kind, hit) {
+            (TrackKind::Zoom | TrackKind::Scene, edits::Hit::Handle { index, start }) => {
+                let segments = self.timeline.segments(kind);
+                if index >= segments.len() {
+                    return false;
+                }
+                let edge =
+                    edits::fill_gap_edge(segments, lane, index, start, self.total_duration());
+                let changed = self.edit(
+                    |timeline| {
+                        if start {
+                            edits::set_segment_start(timeline, kind, index, edge)
+                        } else {
+                            edits::set_segment_end(timeline, kind, index, edge)
+                        }
+                    },
+                    window,
+                    cx,
+                );
+                if changed {
+                    self.set_preview_time(edge);
+                    self.note_edit("fill-gap", Some(kind));
+                }
+                changed
+            }
+            // A short fade lies wholly inside the 10 px trim-handle zone, so a
+            // handle hit can be a fade double-click too.
+            (TrackKind::Audio, edits::Hit::Body { index } | edits::Hit::Handle { index, .. }) => {
+                let Some(fade_in) = self
+                    .project
+                    .timeline
+                    .as_ref()
+                    .and_then(|timeline| timeline.audio_segments.get(index))
+                    .and_then(|segment| {
+                        edits::fade_reset_at(
+                            segment.start,
+                            segment.end,
+                            segment.fade_in,
+                            segment.fade_out,
+                            pointer_time,
+                            FADE_RESET_MIN_PX * secs_per_pixel,
+                        )
+                    })
+                else {
+                    return false;
+                };
+                let changed = self.edit(
+                    |timeline| {
+                        let Some(segment) = timeline.audio_segments.get_mut(index) else {
+                            return false;
+                        };
+                        if fade_in {
+                            segment.fade_in = 0.;
+                        } else {
+                            segment.fade_out = 0.;
+                        }
+                        true
+                    },
+                    window,
+                    cx,
+                );
+                if changed {
+                    self.note_edit("fade-reset", Some(kind));
+                }
+                changed
+            }
+            _ => return false,
+        };
+        if changed {
+            self.set_selection(selection, cx);
+        }
+        changed
+    }
+
     fn edit(
         &mut self,
         change: impl FnOnce(&mut TimelineConfiguration) -> bool,
@@ -2371,7 +3088,7 @@ impl EditorWindow {
         )
     }
 
-    fn edit_timeline_project(
+    pub(crate) fn edit_timeline_project(
         &mut self,
         change: impl FnOnce(&mut ProjectConfiguration) -> bool,
         window: &mut Window,
@@ -2392,7 +3109,7 @@ impl EditorWindow {
     /// `note_transform` exists: a drag's arithmetic is only checkable end to
     /// end if the numbers come out of the running app. Intermediate drag
     /// frames log at `debug`; the line below is the settled one.
-    fn note_edit(&self, reason: &'static str, track: Option<TrackKind>) {
+    pub(crate) fn note_edit(&self, reason: &'static str, track: Option<TrackKind>) {
         let timeline = self.project.timeline.as_ref();
         // The affected track's boxes, four decimals, so a scripted drag's
         // predicted seconds can be checked against what actually landed.
@@ -2430,12 +3147,51 @@ impl EditorWindow {
     }
 
     pub(crate) fn project_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_changed_inner(true, window, cx);
+    }
+
+    /// [`Self::project_changed`] for edits that cannot change the drawn
+    /// timeline model.
+    ///
+    /// [`crate::editor_timeline::TimelineModel::build`] reads segment arrays,
+    /// track enabled flags, overlay order, audio levels, and whether a camera
+    /// exists; [`crate::editor_timeline::TrackLanes::from_project`] reads the
+    /// same segment and track state. Neither reads the frame, background
+    /// styling, camera geometry, cursor styling, caption/keyboard styling, or
+    /// color correction, so edits to those fields can skip the rebuild.
+    ///
+    /// The frame text fields, the classified background/camera/cursor/
+    /// caption/keyboard sliders, color-grade sliders, and animated-gradient
+    /// parameter/stop/add/remove/reset edits call this. Audio levels, clip
+    /// volume, panel sliders, animated-gradient preset selection, and any edit
+    /// that touches a field the timeline model or lanes read still go through
+    /// [`Self::project_changed`].
+    pub(crate) fn project_changed_without_timeline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_changed_inner(false, window, cx);
+    }
+
+    fn project_changed_inner(
+        &mut self,
+        rebuild_timeline: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.project_ready() {
             return;
         }
         self.synchronize_caption_track(false);
         self.history.record(&self.project);
-        self.rebuild_timeline();
+        self.transcript.dirty = true;
+        self.style_presets.close_menu();
+        if rebuild_timeline {
+            self.rebuild_timeline();
+        } else {
+            self.dismiss_transient_menus();
+        }
         self.publish_project();
         self.schedule_save(window, cx);
         cx.notify();
@@ -2448,8 +3204,68 @@ impl EditorWindow {
         }
         self.synchronize_caption_track(false);
         self.history.record(&self.project);
+        self.transcript.dirty = true;
         self.publish_project();
         cx.notify();
+    }
+
+    /// Swaps refined word times into the project and into every undo entry
+    /// they apply to, so the refinement is not an undo step of its own and
+    /// undoing an earlier edit keeps the refined times.
+    pub(crate) fn land_caption_refinement(
+        &mut self,
+        refined: &crate::transcription::RefinedCaptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.project_ready() {
+            return;
+        }
+        let durations = self.clip_display_durations.clone();
+        let removed_takes = self
+            .project
+            .timeline
+            .as_ref()
+            .map(|timeline| self.history.removed_takes(timeline))
+            .unwrap_or_default();
+        let energy = self.transcript.energy.clone();
+        let mut landing = crate::transcript::RefinementLanding::new(
+            refined,
+            &durations,
+            &removed_takes,
+            energy.as_deref(),
+        );
+        let moves_cuts = landing
+            .land(&mut self.project.clone())
+            .is_some_and(|moved| moved > 0);
+        if moves_cuts {
+            self.end_field_edit(cx);
+            self.close_color_picker(cx);
+            self.dismiss_frame_controls(cx);
+            self.canvas_mouse_up(window, cx);
+            self.end_timeline_gesture(window, cx);
+        }
+        let landed = landing.land(&mut self.project);
+        self.history.amend_all(|entry| {
+            landing.land(entry);
+        });
+        let Some(moved_cuts) = landed else {
+            return;
+        };
+        self.caption_sync_signature = self.caption_projection_signature();
+        self.transcript.dirty = true;
+        if moved_cuts > 0 {
+            self.transcript.selection = None;
+            self.transcript.hovered_cut = None;
+            self.set_selection(None, cx);
+            self.canvas_selection = None;
+            self.rebuild_timeline();
+            self.note_edit("caption-refinement", Some(TrackKind::Clip));
+        }
+        self.publish_project();
+        self.schedule_save(window, cx);
+        cx.notify();
+        window.refresh();
     }
 
     fn synchronize_caption_track(&mut self, force: bool) {
@@ -2508,7 +3324,9 @@ impl EditorWindow {
         let Some(instance) = &self.instance else {
             return;
         };
-        instance.project_config.0.send(self.project.clone()).ok();
+        let mut config = self.project.clone();
+        config.screen_enhancement = self.preview_screen_enhancement();
+        instance.project_config.0.send(config).ok();
         if !self.playing {
             let time = self.view.preview_time.unwrap_or(self.playhead).max(0.0);
             request_frame(
@@ -2526,11 +3344,18 @@ impl EditorWindow {
         if !self.project_ready() {
             return;
         }
-        self.pending_save.borrow_mut().config = Some(self.project.clone());
+        self.pending_save.borrow_mut().queue(self.project.clone());
         let pending = self.pending_save.clone();
         self.save_task = Some(cx.spawn_in(window, async move |_, cx| {
             cx.background_executor().timer(PROJECT_SAVE_DEBOUNCE).await;
-            pending.borrow_mut().flush();
+            let Some(save) = pending.borrow().snapshot() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { save.write() })
+                .await;
+            pending.borrow_mut().complete(result);
         }));
     }
 
@@ -2539,10 +3364,12 @@ impl EditorWindow {
     /// `projectHistory.undo()` -- reconcile the previous snapshot back over the
     /// store. The playhead is not moved and the selection is not restored;
     /// neither is in the snapshot (`editorState` is a separate store).
-    fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_frame_controls(window, cx);
         self.end_field_edit(cx);
         self.close_color_picker(cx);
+        self.canvas_mouse_up(window, cx);
+        self.end_timeline_gesture(window, cx);
         let Some(config) = self.history.undo().cloned() else {
             return;
         };
@@ -2550,10 +3377,12 @@ impl EditorWindow {
         self.note_edit("undo", None);
     }
 
-    fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn redo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_frame_controls(window, cx);
         self.end_field_edit(cx);
         self.close_color_picker(cx);
+        self.canvas_mouse_up(window, cx);
+        self.end_timeline_gesture(window, cx);
         let Some(config) = self.history.redo().cloned() else {
             return;
         };
@@ -2571,10 +3400,18 @@ impl EditorWindow {
     ) {
         self.sidebar.style_target = None;
         self.sidebar.menu = None;
+        self.text_menu = None;
+        self.style_presets.close_menu();
         self.selection = None;
         self.sidebar.image_asset_status = None;
         self.canvas_selection = None;
         self.canvas_drag = None;
+        self.canvas_drag_rect = None;
+        self.canvas_drag_camera_rect = None;
+        self.canvas_overlay_rect = None;
+        self.snap_guides.clear();
+        self.shape_drag = None;
+        self.shape_hover = None;
         let previous_animated_gradient = self.animated_gradient_config().cloned();
         let animated_background_changed = self.animated_gradient_config()
             != match &config.background.source {
@@ -2584,7 +3421,15 @@ impl EditorWindow {
             || crate::editor_sidebar::is_none_background(&self.project)
                 != crate::editor_sidebar::is_none_background(&config);
         self.project = config;
+        // History holds the project, not the row flags, and these two rows
+        // show exactly when their overlay renders.
+        let restored = TrackLanes::from_project(&self.project, self.has_camera);
+        self.tracks.caption = restored.caption;
+        self.tracks.keyboard = restored.keyboard;
         self.synchronize_caption_track(false);
+        self.transcript.dirty = true;
+        self.transcript.selection = None;
+        self.transcript.hovered_cut = None;
         self.rebuild_timeline();
         if self.animated_gradient_config().is_some() {
             self.sidebar.source_tab = crate::editor_sidebar::initial_source_tab(&self.project);
@@ -2863,6 +3708,12 @@ impl EditorWindow {
             .is_some_and(|current| Arc::ptr_eq(current, instance))
     }
 
+    pub(crate) fn holds_instance(&self, instance: &std::sync::Weak<EditorInstance>) -> bool {
+        self.instance
+            .as_ref()
+            .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), instance.as_ptr()))
+    }
+
     fn retry_preparing_candidate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.preparing_retry_pending {
             return;
@@ -2899,11 +3750,47 @@ impl EditorWindow {
         if instance.preparing_adoption().is_some() {
             self.ordinary_handoff_frame = None;
         }
+        instance.set_preview_speed(self.preview_speed);
+        // A restored Enhance toggle reaches the renderer before its first
+        // frame, not only once something publishes the project.
+        let enhancement = self.preview_screen_enhancement();
+        instance
+            .project_config
+            .0
+            .send_modify(|config| config.screen_enhancement = enhancement);
         self.instance = Some(instance);
     }
 
+    fn preview_screen_enhancement(&self) -> cap_project::ScreenEnhancement {
+        if self.preview_enhance && !self.preview_comparing {
+            cap_project::ScreenEnhancement::on()
+        } else {
+            cap_project::ScreenEnhancement::default()
+        }
+    }
+
+    pub(crate) fn hold_project(&mut self, project: crate::library::ProjectOpenInEditor) {
+        self.open_project = Some(project);
+    }
+
+    /// Every way an editor window goes away takes its engine first: closing,
+    /// reloading after an import, and the editor's own Delete.
     pub fn take_instance(&mut self) -> Option<Arc<EditorInstance>> {
+        self.open_project = None;
         self.instance.take()
+    }
+
+    pub(crate) fn unused_media_request(&self) -> Option<crate::unused_media::Request> {
+        let instance = self.instance.as_ref()?;
+        crate::unused_media::Request::new(&self.project, &instance.recordings)
+    }
+
+    pub fn timeline_transform(&self) -> Transform {
+        self.view.transform
+    }
+
+    pub fn restore_timeline_transform(&mut self, transform: Transform) {
+        self.restore_transform = Some(transform);
     }
 
     /// Hand the window its transport, the pump's counters, and the duration
@@ -2916,6 +3803,9 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The render device exists by now, so a software fallback has been
+        // noted and an unchosen default can step down to Half.
+        self.preview_quality = crate::store::GeneralSettings::load().editor_preview_quality;
         transport.set_resolution(self.preview_resolution());
         self.transport = Some(transport);
         self.stats = Some(stats);
@@ -2982,7 +3872,7 @@ impl EditorWindow {
     /// is `setEditorState("playbackTime", payload.playhead_position / FPS)`
     /// (`Editor.tsx:482-486`).
     pub fn playhead_changed(&mut self, frame: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let next = frame as f64 / EDITOR_PREVIEW_FPS as f64;
+        let next = frame_seconds(frame);
         if (next - self.playhead).abs() < f64::EPSILON {
             return;
         }
@@ -3018,6 +3908,7 @@ impl EditorWindow {
 
         self.last_playhead_redraw = Instant::now();
         self.invalidate_playback_chrome(window, cx);
+        self.transcript_sync_active(true, cx);
     }
 
     /// The pause half of `handlePlayPauseClick`, also used by the end-of-media
@@ -3041,6 +3932,11 @@ impl EditorWindow {
             self.view.playing = false;
             self.report_playback();
         }
+        self.paused_requests = self
+            .instance
+            .as_ref()
+            .map(|instance| instance.preview_tx.subscribe());
+        self.schedule_sharp_preview(Duration::ZERO, cx);
         cx.notify();
     }
 
@@ -3063,12 +3959,15 @@ impl EditorWindow {
     }
 
     fn start_playback(&mut self, from: f64, cx: &mut Context<Self>) {
+        // Compare only applies to a paused frame, so playing ends it.
+        self.set_preview_comparing(false, cx);
         let Some(transport) = &self.transport else {
             return;
         };
         self.ordinary_handoff_frame = None;
         self.preparing_presentation = None;
         self.preparing_seed = None;
+        self.sharp_preview = None;
         self.playback_follow.reset();
         // `Math.floor(editorState.playbackTime * FPS)`.
         let frame = (from.max(0.0) * EDITOR_PREVIEW_FPS as f64).floor() as u32;
@@ -3203,11 +4102,64 @@ impl EditorWindow {
     /// (`PlaybackHandle::seek`), so a scrub during playback holds the last
     /// picture for one decode instead of paying a warmup per tick.
     pub fn seek_to_time(&mut self, time: f64, cx: &mut Context<Self>) {
+        if self.apply_seek(time) {
+            self.transcript_sync_active(true, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn play_range(&mut self, from: f64, until: f64, cx: &mut Context<Self>) {
+        if self.playing {
+            self.stop_playback(cx);
+        }
+        self.start_playback(from.max(0.0), cx);
+        self.play_until = Some(until);
+        cx.notify();
+    }
+
+    /// One pointer move of a ruler scrub. While paused, the playhead is read
+    /// by the timeline, the transport clock and what the window itself renders
+    /// (the canvas overlay, the clip popover), so this invalidates those the
+    /// way [`Self::invalidate_hover_chrome`] does instead of rebuilding the
+    /// header, toolbar and sidebar on every move. The one sidebar reader is
+    /// the 3D panel's "on the playhead" pose marker, which is only redrawn
+    /// when it changes. Playing and handoff seeks keep the full invalidation.
+    fn scrub_to_time(&mut self, time: f64, cx: &mut Context<Self>) {
+        let poses = self.camera3d_poses_at_playhead();
+        if !self.apply_seek(time) {
+            return;
+        }
+        self.transcript_sync_active(true, cx);
+        if self.playing || self.ordinary_handoff_frame.is_some() {
+            cx.notify();
+            return;
+        }
+        self.invalidate_hover_chrome(cx);
+        if self.camera3d_poses_at_playhead() != poses {
+            self.sidebar_view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn camera3d_poses_at_playhead(&self) -> Vec<(usize, bool)> {
+        crate::editor_panels::camera3d_poses_at(
+            self.project
+                .timeline
+                .as_ref()
+                .map(|timeline| timeline.camera3d_segments.as_slice())
+                .unwrap_or(&[]),
+            self.playhead_time(),
+            EDITOR_PREVIEW_FPS,
+        )
+    }
+
+    /// `seek_to_time` minus the invalidation. False when the seek went to the
+    /// preparing transport, which redraws through its own events.
+    fn apply_seek(&mut self, time: f64) -> bool {
         // Moving the playhead by hand ends any shot audition.
         self.play_until = None;
         if self.preparing_transport_active() {
             self.preparing_command(Some(time), None);
-            return;
+            return false;
         }
         let Some(transport) = &self.transport else {
             if let Some(target) = self
@@ -3217,7 +4169,7 @@ impl EditorWindow {
             {
                 self.preparing_command(Some(target), None);
             }
-            return;
+            return false;
         };
         let time = time.clamp(0.0, self.total_duration());
         // `Math.round(newTime * FPS)` -- "round to nearest frame to prevent
@@ -3245,10 +4197,11 @@ impl EditorWindow {
         } else {
             transport.seek(frame);
         }
+        let time = seeked_playhead(time, frame, self.playing);
         self.playhead = time;
         self.view.playhead = time;
         self.view.playing = self.playing;
-        cx.notify();
+        true
     }
 
     /// The prev button (`Player.tsx:370-381`): stop, playhead to 0, and the
@@ -3296,11 +4249,130 @@ impl EditorWindow {
         self.seek_to_time(time, cx);
     }
 
+    /// Harness only (`CAP_GPUI_AUTO_FRAME_STATS`): redraws every frame for
+    /// `seconds` and logs the intervals between frames, so background work
+    /// can be checked for jank in the editor.
+    pub fn measure_frame_times(
+        &mut self,
+        seconds: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let started = std::time::Instant::now();
+        let refining = crate::transcription::ui_snapshot(&self.project_path).refining;
+        tracing::info!(seconds, refining, "frame stats: start");
+        self.frame_stats_tick(started, started, seconds, Vec::new(), window, cx);
+    }
+
+    fn frame_stats_tick(
+        &mut self,
+        started: std::time::Instant,
+        last: std::time::Instant,
+        seconds: f64,
+        mut intervals: Vec<f64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        if last != started {
+            intervals.push(now.duration_since(last).as_secs_f64() * 1000.0);
+        }
+        if now.duration_since(started).as_secs_f64() >= seconds {
+            intervals.sort_by(f64::total_cmp);
+            let at = |share: f64| {
+                intervals
+                    .get(((intervals.len() as f64 - 1.0) * share).round() as usize)
+                    .copied()
+                    .unwrap_or(0.0)
+            };
+            tracing::info!(
+                frames = intervals.len(),
+                p50_ms = format!("{:.2}", at(0.5)),
+                p99_ms = format!("{:.2}", at(0.99)),
+                max_ms = format!("{:.2}", at(1.0)),
+                refining = crate::transcription::ui_snapshot(&self.project_path).refining,
+                "frame stats"
+            );
+            return;
+        }
+        cx.on_next_frame(window, move |this, window, cx| {
+            this.frame_stats_tick(started, now, seconds, intervals, window, cx);
+        });
+        cx.notify();
+    }
+
     /// Harness only (`CAP_GPUI_AUTO_PLAYBACK`): stop and emit the run's
     /// numbers. Identical to pressing pause -- the report is emitted on every
     /// stop, this just guarantees one happens.
     pub fn stop_for_measurement(&mut self, cx: &mut Context<Self>) {
         self.stop_playback(cx);
+    }
+
+    pub(crate) fn has_waveforms(&self) -> (bool, bool) {
+        let present = |tables: &[Arc<Vec<f32>>]| tables.iter().any(|peaks| !peaks.is_empty());
+        (
+            present(&self.timeline.mic_waveforms),
+            present(&self.timeline.system_waveforms),
+        )
+    }
+
+    pub(crate) fn has_imported_waveforms(&self) -> bool {
+        !self.timeline.imported_waveforms.is_empty()
+    }
+
+    /// Every imported clip that can draw a waveform has its peak table, or its
+    /// load finished without one (disabled, silent or undecodable files).
+    pub(crate) fn imported_waveforms_settled(&self) -> bool {
+        self.project_ready() && !self.imported_waveforms_stale && !self.imported_waveforms_loading
+    }
+
+    pub(crate) fn waveform_cache_stats(&self) -> crate::editor_timeline::WaveformPathStats {
+        self.timeline.waveform_paths.stats()
+    }
+
+    pub(crate) fn bench_preview_canvas(&self, window: &Window) -> Option<[u32; 2]> {
+        let frame = self.player_frame_rect.get()?.frame;
+        let scale = window.scale_factor() * crate::editor_latency::backing_scale();
+        let device = |length: Pixels| (f32::from(length) * scale).round() as u32;
+        Some([device(frame.size.width), device(frame.size.height)])
+    }
+
+    pub(crate) fn bench_pump_snapshot(&self) -> Option<StatsSnapshot> {
+        self.stats.as_ref().map(|stats| stats.snapshot())
+    }
+
+    pub(crate) fn bench_zoom_end_handle(
+        &self,
+        index: usize,
+        viewport_width: f32,
+    ) -> Option<(u32, f32)> {
+        let segment = self.timeline.segments(TrackKind::Zoom).get(index)?;
+        let content = timeline::content_width(viewport_width);
+        let x = ((segment.end - self.view.transform.position) / self.secs_per_pixel(viewport_width))
+            as f32
+            - 2.;
+        (2.0..content)
+            .contains(&x)
+            .then(|| (segment.lane, timeline::content_left() + x))
+    }
+
+    pub(crate) fn bench_zoom_segment(&self, index: usize) -> Option<(f64, f64)> {
+        self.timeline
+            .segments(TrackKind::Zoom)
+            .get(index)
+            .map(|segment| (segment.start, segment.end))
+    }
+
+    pub(crate) fn bench_zoom_count(&self) -> usize {
+        self.timeline.segments(TrackKind::Zoom).len()
+    }
+
+    pub(crate) fn bench_zoom_to(&mut self, seconds: f64, cx: &mut Context<Self>) {
+        let total = self.total_duration();
+        self.view
+            .transform
+            .update_zoom(seconds, self.playhead, total);
+        cx.notify();
     }
 
     fn capture_playback_key(
@@ -3344,6 +4416,15 @@ impl EditorWindow {
         if !self.visual_ready() {
             return;
         }
+        self.on_ready_key(event, window, cx);
+    }
+
+    fn on_ready_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.frame_controls.is_open() && event.keystroke.key == "escape" {
             self.close_frame_controls(window, cx);
             cx.stop_propagation();
@@ -3382,6 +4463,40 @@ impl EditorWindow {
         // The canvas arrow-key nudge is scoped outside `useEditorShortcuts`
         // precisely so held keys repeat (`CanvasElementsOverlay.tsx:561-565`),
         // so it is the one editor shortcut that runs on a repeat.
+        if (self.shape_tool.is_some() || self.shape_tool_menu)
+            && event.keystroke.key == "escape"
+            && !event.is_held
+        {
+            self.arm_shape_tool(None, cx);
+            cx.stop_propagation();
+            window.refresh();
+            return;
+        }
+        if !event.keystroke.modifiers.platform
+            && !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !ui::text_input_has_focus(window, cx)
+            && self.canvas_overlay_visible()
+            && self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| selection.track == TrackKind::Shape)
+        {
+            let direction = match event.keystroke.key.as_str() {
+                "left" => Some((-1., 0.)),
+                "right" => Some((1., 0.)),
+                "up" => Some((0., -1.)),
+                "down" => Some((0., 1.)),
+                _ => None,
+            };
+            if let Some(direction) = direction
+                && self.shape_nudge(direction, event.keystroke.modifiers.shift, window, cx)
+            {
+                cx.stop_propagation();
+                window.refresh();
+                return;
+            }
+        }
         if !event.keystroke.modifiers.platform
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
@@ -3443,6 +4558,12 @@ impl EditorWindow {
             cx.stop_propagation();
             return;
         }
+        if self.text_menu.is_some() && event.keystroke.key.as_str() == "escape" {
+            self.text_menu = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.add_track.is_some() && event.keystroke.key.as_str() == "escape" {
             self.add_track = None;
             cx.stop_propagation();
@@ -3455,16 +4576,25 @@ impl EditorWindow {
             cx.notify();
             return;
         }
+        if self.transition_popover.is_some() && event.keystroke.key.as_str() == "escape" {
+            self.transition_popover = None;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.sidebar.color_picker.is_some() && event.keystroke.key.as_str() == "escape" {
             self.close_color_picker(cx);
             cx.stop_propagation();
             return;
         }
         if event.keystroke.key.as_str() == "escape"
-            && (self.presets_menu.is_some() || self.preset_dialog.is_some())
+            && (self.presets_menu.is_some()
+                || self.preset_dialog.is_some()
+                || self.style_presets.menu_open())
         {
             self.presets_menu = None;
             self.preset_dialog = None;
+            self.style_presets.close_menu();
             cx.stop_propagation();
             cx.notify();
             return;
@@ -3475,7 +4605,17 @@ impl EditorWindow {
             cx.stop_propagation();
             return;
         }
+        if event.keystroke.key.as_str() == "escape" && self.markers.popover_open() {
+            self.marker_escape(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if ui::text_input_has_focus(window, cx) {
+            return;
+        }
+        if self.marker_key(&event.keystroke, window, cx) {
+            cx.stop_propagation();
+            window.refresh();
             return;
         }
         let keystroke = &event.keystroke;
@@ -3511,6 +4651,33 @@ impl EditorWindow {
                     window.refresh();
                     return;
                 }
+                "d" if !keystroke.modifiers.shift
+                    && self
+                        .selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.track == TrackKind::Shape) =>
+                {
+                    cx.stop_propagation();
+                    self.duplicate_shapes(window, cx);
+                    window.refresh();
+                    return;
+                }
+                "c" if !keystroke.modifiers.shift
+                    && self
+                        .selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.track == TrackKind::Shape) =>
+                {
+                    cx.stop_propagation();
+                    self.copy_shapes();
+                    return;
+                }
+                "v" if !keystroke.modifiers.shift && !self.shape_clipboard.is_empty() => {
+                    cx.stop_propagation();
+                    self.paste_shapes(window, cx);
+                    window.refresh();
+                    return;
+                }
                 // `Cmd/Ctrl+A` expands the selection to the whole track.
                 "a" if !keystroke.modifiers.shift => {
                     cx.stop_propagation();
@@ -3541,6 +4708,13 @@ impl EditorWindow {
             }
             return;
         }
+        if let Some(faster) = preview_speed_shortcut(keystroke)
+            && !self.has_open_menu()
+        {
+            cx.stop_propagation();
+            self.step_preview_speed(faster, window, cx);
+            return;
+        }
         if keystroke.modifiers.platform
             || keystroke.modifiers.control
             || keystroke.modifiers.alt
@@ -3560,6 +4734,35 @@ impl EditorWindow {
             return;
         }
         match keystroke.key.as_str() {
+            "up" | "down" | "home" | "end" => {
+                if keystroke.modifiers.function
+                    || self.crop.is_some()
+                    || self.canvas_selection.is_some()
+                    || self.sidebar.menu.is_some()
+                    || self.toolbar_menu.is_some()
+                    || self.text_menu.is_some()
+                    || self.add_track.is_some()
+                    || self.clip_speed.is_some()
+                    || self.transition_popover.is_some()
+                    || self.sidebar.color_picker.is_some()
+                    || self.presets_menu.is_some()
+                    || self.preset_dialog.is_some()
+                    || self.style_presets.menu_open()
+                    || self.clips.has_open_menu()
+                    || self.audio_picker.is_some()
+                    || self.camera3d_picker
+                    || self.frame_controls.is_open()
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                self.view.preview_time = None;
+                self.scene_preview_time = None;
+                match keystroke.key.as_str() {
+                    "up" | "home" => self.jump_to_start(cx),
+                    _ => self.jump_to_end(cx),
+                }
+            }
             // `e.code === "Backspace" || (e.code === "Delete" &&
             // hasNoModifiers)` (`TL/index.tsx:963`). gpui reports the main
             // delete key as `backspace` and forward-delete as `delete`, which
@@ -3599,11 +4802,17 @@ impl EditorWindow {
                     self.close_camera3d_picker(cx);
                     return;
                 }
+                if self.marker_escape(window, cx) {
+                    window.refresh();
+                    return;
+                }
                 if self.split_mode {
                     self.toggle_split_mode(cx);
                 } else if self.selection.is_some() {
                     self.set_selection(None, cx);
                     self.note_edit("deselect", None);
+                } else {
+                    self.panel_escape(window, cx);
                 }
                 window.refresh();
             }
@@ -3746,7 +4955,11 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn invalidate_playback_chrome(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn invalidate_playback_chrome(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.timeline_view.update(cx, |_, cx| cx.notify());
         self.transport_controls.update(cx, |_, cx| cx.notify());
         // While playing, nothing else the parent renders reads the playhead:
@@ -3754,9 +4967,11 @@ impl EditorWindow {
         // scene-mode pane gates on it too. Notifying the parent here would
         // rebuild every cached section -- header, toolbar, sidebar included --
         // at the 60Hz playhead rate, which is the same class of rebuild that
-        // measured 40ms/frame on the text-panel sidebar. Paused paths (hover,
-        // seeks) keep the full invalidation: the overlay's element boxes
-        // appear and disappear as the playhead crosses segments.
+        // measured 40ms/frame on the text-panel sidebar. A paused playhead
+        // change keeps the full invalidation: the overlay's element boxes
+        // appear and disappear as the playhead crosses segments. Pointer hover
+        // goes through `invalidate_hover_chrome` instead, and an arriving
+        // paused frame whose layout changed still notifies the whole editor.
         if !self.playing {
             cx.notify();
         }
@@ -3777,10 +4992,145 @@ impl EditorWindow {
         );
     }
 
+    /// Redraw the paused frame once at the canvas's device-pixel size.
+    ///
+    /// Playback and paused interactions keep rendering at the saved preview
+    /// quality, so their cost does not change. Half and Full frames are
+    /// smaller than a large Retina canvas and get magnified, so once the
+    /// preview has been still for `delay` (a pause, the end of a scrub or an
+    /// edit, a resize) the same frame is rendered again at the canvas size.
+    /// Quarter is an explicit choice for speed and is drawn as chosen.
+    pub(crate) fn schedule_sharp_preview(
+        &mut self,
+        delay: Duration,
+        cx: &mut Context<Self>,
+    ) -> SharpPreview {
+        self.sharp_preview = None;
+        if self.playing {
+            return SharpPreview::Playing;
+        }
+        if self.preview_quality == crate::store::EditorPreviewQuality::Quarter {
+            return SharpPreview::ChosenQuality;
+        }
+        if self.preparing_presentation.is_some()
+            || self.ordinary_handoff_frame.is_some()
+            || self.preparing_transport_active()
+        {
+            return SharpPreview::Handoff;
+        }
+        let Some(instance) = self.instance.clone() else {
+            return SharpPreview::NoEngine;
+        };
+        let Some(canvas) = self.preview_canvas_px.get() else {
+            return SharpPreview::NoCanvas;
+        };
+        if !sharp_preview_needed(canvas, self.preview.read(cx).frame_size) {
+            return SharpPreview::AlreadySharp;
+        }
+        // A newer paused request means the preview is moving again; its frame
+        // schedules its own redraw when it lands.
+        let requests = instance.preview_tx.subscribe();
+        self.sharp_preview = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let engine = instance.playback_watch();
+            let mut waited = Duration::ZERO;
+            while *engine.borrow() {
+                if waited >= SHARP_PREVIEW_ENGINE_WAIT {
+                    return;
+                }
+                cx.background_executor()
+                    .timer(SHARP_PREVIEW_ENGINE_POLL)
+                    .await;
+                waited += SHARP_PREVIEW_ENGINE_POLL;
+            }
+            if requests.has_changed().unwrap_or(true) {
+                return;
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.playing || !view.is_instance(&instance) {
+                    return;
+                }
+                let Some(canvas) = view.preview_canvas_px.get() else {
+                    return;
+                };
+                // The frame on screen, not one rebuilt from the playhead: a
+                // stale hover time or a seconds round trip would redraw a
+                // different moment.
+                let frame = view.preview.read(cx).frame_number;
+                // A paused request sent before this was scheduled but not yet
+                // answered: redrawing the old frame would replace it.
+                let requested_since_pause = view
+                    .paused_requests
+                    .as_ref()
+                    .is_none_or(|requests| requests.has_changed().unwrap_or(true));
+                let duration = instance
+                    .project_config
+                    .1
+                    .borrow()
+                    .timeline
+                    .as_ref()
+                    .map_or(0.0, |timeline| timeline.duration());
+                let pending = instance
+                    .preview_tx
+                    .borrow()
+                    .is_some_and(|(requested, _, _)| {
+                        last_preview_frame(duration).map_or(requested, |last| requested.min(last))
+                            != frame
+                    });
+                if requested_since_pause && pending {
+                    return;
+                }
+                instance.preview_tx.send_modify(|value| {
+                    *value = Some((frame, EDITOR_PREVIEW_FPS, XY::new(canvas[0], canvas[1])))
+                });
+            });
+        }));
+        SharpPreview::Scheduled
+    }
+
+    /// A handoff from the preparing preview finished. While it was running the
+    /// guards above turned every redraw away, including the one the handoff's
+    /// own frame asked for, so a paused editor asks again here.
+    fn paused_handoff_done(&mut self, cx: &mut Context<Self>) -> Option<SharpPreview> {
+        (!self.playing).then(|| self.schedule_sharp_preview(Duration::ZERO, cx))
+    }
+
+    fn finish_ordinary_handoff(
+        &mut self,
+        target: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SharpPreview> {
+        if self.ordinary_handoff_frame != Some(target) {
+            return None;
+        }
+        self.ordinary_handoff_frame = None;
+        let resume = self
+            .preparing_presentation
+            .take()
+            .is_some_and(|presentation| presentation.playback.playing);
+        self.preparing_seed = None;
+        if resume {
+            self.start_playback(self.playhead, cx);
+        }
+        let sharp = self.paused_handoff_done(cx);
+        cx.notify();
+        window.refresh();
+        sharp
+    }
+
+    pub(crate) fn preview_frames_presented(&self) -> Option<u64> {
+        self.stats
+            .as_ref()
+            .map(|stats| stats.presented.load(Ordering::Relaxed))
+    }
+
     /// `onMouseMove` on the timeline container (`TL/index.tsx:1170-1188`):
     /// while paused, the pointer's time becomes `previewTime`; outside the
     /// content column, and at all times while playing, it is cleared.
-    fn timeline_hover(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn timeline_hover(&mut self, x: f32, window: &mut Window, cx: &mut Context<Self>) {
         // `if (editorState.playing) return;` -- the handler bails *before* it
         // writes, so a preview time set while paused survives a play rather
         // than being cleared. The ghost is hidden by the render's own
@@ -3793,17 +5143,39 @@ impl EditorWindow {
         if next != self.view.preview_time {
             self.view.preview_time = next;
             self.emit_preview_frame();
-            self.invalidate_playback_chrome(window, cx);
+            self.invalidate_hover_chrome(cx);
         }
     }
 
-    fn timeline_hover_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn timeline_hover_leave(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.playing || self.view.preview_time.is_none() {
             return;
         }
         self.view.preview_time = None;
         self.emit_preview_frame();
-        self.invalidate_playback_chrome(window, cx);
+        self.invalidate_hover_chrome(cx);
+    }
+
+    /// Pointer-hover state that only the timeline, the transport and the
+    /// canvas overlay read. Notifying `self` would rebuild the header, toolbar
+    /// and sidebar on every pointer move, because each section observes the
+    /// editor. Notifying a child view marks its ancestors dirty instead, so
+    /// this window and its canvas overlay still re-render while the untouched
+    /// sections are reused from their cache.
+    fn invalidate_hover_chrome(&mut self, cx: &mut Context<Self>) {
+        self.timeline_view.update(cx, |_, cx| cx.notify());
+        self.transport_controls.update(cx, |_, cx| cx.notify());
+    }
+
+    /// State only the sidebar draws, such as a caption model download's
+    /// progress. Same idea as [`Self::invalidate_hover_chrome`]: the header,
+    /// toolbar, transport and timeline stay cached.
+    pub(crate) fn invalidate_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_view.update(cx, |_, cx| cx.notify());
+    }
+
+    pub(crate) fn invalidate_transcript(&mut self, cx: &mut Context<Self>) {
+        self.transcript_view.update(cx, |_, cx| cx.notify());
     }
 
     fn set_hovered_track(
@@ -3832,7 +5204,7 @@ impl EditorWindow {
         )
     }
 
-    fn timeline_mouse_down(
+    pub(crate) fn timeline_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         ruler: bool,
@@ -3855,7 +5227,7 @@ impl EditorWindow {
         cx.notify();
     }
 
-    fn timeline_mouse_move(
+    pub(crate) fn timeline_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
         window: &mut Window,
@@ -3876,7 +5248,7 @@ impl EditorWindow {
         // supersedes is simply overwritten, and the preview renderer cancels
         // in-flight work when it sees a newer instruction
         // (`editor_instance.rs:563-575`).
-        self.seek_to_time(time, cx);
+        self.scrub_to_time(time, cx);
     }
 
     /// The **timeline's own** mouseup, the one the source registers on
@@ -3884,6 +5256,7 @@ impl EditorWindow {
     /// over the timeline seeks to where it landed.
     fn timeline_mouse_up(&mut self, cx: &mut Context<Self>) {
         if let Some(Scrub::Press { time }) = self.scrub.take() {
+            self.clear_marker_selection();
             self.seek_to_time(time, cx);
             // The other half of that listener: a press on bare timeline also
             // clears the selection (`TL/index.tsx:1157-1163`). It is gated on
@@ -3904,7 +5277,7 @@ impl EditorWindow {
     /// dispose())`) and to end a ruler scrub. It runs after the timeline's own
     /// handler -- gpui bubbles child to parent -- so a press released *outside*
     /// the timeline is dropped rather than seeking.
-    fn window_mouse_up(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn window_mouse_up(&mut self, cx: &mut Context<Self>) {
         if self.scrub.take().is_some() {
             cx.notify();
         }
@@ -3913,7 +5286,7 @@ impl EditorWindow {
     // -- Editing: the pointer ------------------------------------------------
 
     /// `secsPerPixel()` (`TL/context.ts:91-92`), over the clip track's own box.
-    fn secs_per_pixel(&self, viewport_width: f32) -> f64 {
+    pub(crate) fn secs_per_pixel(&self, viewport_width: f32) -> f64 {
         self.view
             .transform
             .secs_per_pixel(timeline::content_width(viewport_width))
@@ -3954,7 +5327,10 @@ impl EditorWindow {
 
     /// `setEditorState("timeline", "selection", ...)`.
     pub(crate) fn set_selection(&mut self, selection: Option<Selection>, cx: &mut Context<Self>) {
+        self.follow_selection_to_style(selection.as_ref(), cx);
         if self.selection != selection {
+            self.text_menu = None;
+            self.style_presets.close_menu();
             self.dismiss_frame_controls(cx);
             self.end_field_edit(cx);
             self.close_color_picker(cx);
@@ -3972,9 +5348,17 @@ impl EditorWindow {
                     TrackKind::Image => Some(crate::editor_canvas::CanvasSelection::Image(index)),
                     TrackKind::Text => Some(crate::editor_canvas::CanvasSelection::Text(index)),
                     TrackKind::Mask => Some(crate::editor_canvas::CanvasSelection::Mask(index)),
+                    TrackKind::Shape => Some(crate::editor_canvas::CanvasSelection::Shape(index)),
                     _ => None,
                 }
             });
+            if selection.is_some() {
+                self.clear_marker_selection();
+                if self.audio_import_pending != Some(self.audio_picker_generation) {
+                    self.audio_picker = None;
+                    self.audio_picker_request = None;
+                }
+            }
             self.selection = selection;
             self.refresh_image_asset_status();
             cx.notify();
@@ -4045,7 +5429,7 @@ impl EditorWindow {
     /// a handle trims, a body moves (or splits, in split mode), and bare track
     /// falls through to the timeline container's own press-to-seek -- except on
     /// the zoom track, which creates a segment there.
-    fn track_mouse_down(
+    pub(crate) fn track_mouse_down(
         &mut self,
         kind: TrackKind,
         lane: u32,
@@ -4128,7 +5512,17 @@ impl EditorWindow {
                 } else if kind == TrackKind::Audio {
                     cx.stop_propagation();
                     self.open_audio_picker(lane, cx);
-                } else if matches!(kind, TrackKind::Text | TrackKind::Mask | TrackKind::Scene) {
+                } else if kind == TrackKind::Caption {
+                    cx.stop_propagation();
+                    let length = (1.0_f64).max(secs_per_pixel * 80.);
+                    if self.add_caption_at(press_time, length, true, window, cx) {
+                        self.seek_to_time(press_time, cx);
+                        self.view.preview_time = None;
+                    }
+                } else if matches!(
+                    kind,
+                    TrackKind::Text | TrackKind::Shape | TrackKind::Mask | TrackKind::Scene
+                ) {
                     cx.stop_propagation();
                     let time = if kind == TrackKind::Scene {
                         let Some(time) = timeline::preview_time_from_x(
@@ -4167,6 +5561,20 @@ impl EditorWindow {
             return;
         }
 
+        if event.click_count == 2
+            && self.double_click_segment(
+                kind,
+                lane,
+                hit,
+                position + x * secs_per_pixel,
+                secs_per_pixel,
+                window,
+                cx,
+            )
+        {
+            return;
+        }
+
         let modifiers = (
             event.modifiers.shift,
             event.modifiers.platform || event.modifiers.control,
@@ -4185,6 +5593,14 @@ impl EditorWindow {
             .and_then(|timeline| timeline.segments.get(index))
             .map(|segment| (segment.start, segment.end));
 
+        let audio_segment = if kind == TrackKind::Audio {
+            self.project
+                .timeline
+                .as_ref()
+                .and_then(|timeline| timeline.audio_segments.get(index))
+        } else {
+            None
+        };
         let kind_of_drag = match (kind, hit) {
             // The clip's handles: recording-domain, no promotion threshold, no
             // selection on release.
@@ -4194,22 +5610,27 @@ impl EditorWindow {
             (TrackKind::Clip, Hit::Handle { start: false, .. }) => {
                 source_edges.map(|(_, end)| DragKind::ClipTrimEnd { end })
             }
-            // The clip's *body* drag is a crossfade-duration drag, not a move
-            // (`TL/ClipTrack.tsx:849-945`); transitions have no drawn
-            // affordance here, so a body press only ever selects.
+            // The clip's *body* drag is a transition-duration drag, not a
+            // move (`TL/ClipTrack.tsx:849-945`): see `press_clip_body`.
             (TrackKind::Clip, Hit::Body { .. }) => None,
             (_, Hit::Handle { start: true, .. }) => {
                 let min = edits::min_segment_duration(kind, secs_per_pixel);
+                let bounds = edits::trim_start_bounds(segments, lane, index, min, total);
                 Some(DragKind::TrimStart {
                     start,
-                    bounds: edits::trim_start_bounds(segments, lane, index, min, total),
+                    bounds: audio_segment.map_or(bounds, |segment| {
+                        edits::audio_trim_start_bounds(segment, bounds)
+                    }),
                 })
             }
             (_, Hit::Handle { start: false, .. }) => {
                 let min = edits::min_segment_duration(kind, secs_per_pixel);
+                let bounds = edits::trim_end_bounds(segments, lane, index, min, total);
                 Some(DragKind::TrimEnd {
                     end,
-                    bounds: edits::trim_end_bounds(segments, lane, index, min, total),
+                    bounds: audio_segment.map_or(bounds, |segment| {
+                        edits::audio_trim_end_bounds(segment, bounds)
+                    }),
                 })
             }
             (_, Hit::Body { .. }) => Some(DragKind::Move {
@@ -4220,35 +5641,32 @@ impl EditorWindow {
             (_, Hit::Empty) => None,
         };
 
+        // A caption tied to its clip stays on that clip's piece: its handles
+        // and body stop at the piece's edges.
+        let kind_of_drag = match kind {
+            TrackKind::Caption => kind_of_drag.map(|drag| {
+                crate::transcription::tied_caption_window(
+                    &self.project,
+                    index,
+                    &self.clip_display_durations,
+                )
+                .map_or(drag, |window| keep_drag_in_window(drag, window))
+            }),
+            _ => kind_of_drag,
+        };
         let clip_handle = matches!(
             kind_of_drag,
             Some(DragKind::ClipTrimStart { .. } | DragKind::ClipTrimEnd { .. })
         );
         let Some(drag_kind) = kind_of_drag else {
-            // A clip body press: select on release, nothing else.
-            self.drag = Some(Drag {
-                track: kind,
+            self.press_clip_body(
                 index,
-                kind: DragKind::Move {
-                    start,
-                    end,
-                    bounds: DragBounds { min: 0., max: 0. },
-                },
-                down_x: f32::from(event.position.x),
-                origin_x: None,
-                moved: false,
-                // 4px, the clip body's own promotion (`TL/ClipTrack.tsx:875`).
-                // Nothing happens past it here -- the transition drag is not
-                // reproduced -- but the threshold still decides whether the
-                // release selects.
-                threshold: 4.,
-                selects_on_click: true,
-                shift: modifiers.0,
-                multi: modifiers.1,
+                (start, end),
+                f32::from(event.position.x),
+                modifiers,
                 press_time,
-                paused: false,
-            });
-            cx.notify();
+                cx,
+            );
             return;
         };
 
@@ -4282,6 +5700,7 @@ impl EditorWindow {
             TrackKind::Style
                 | TrackKind::Image
                 | TrackKind::Text
+                | TrackKind::Shape
                 | TrackKind::Mask
                 | TrackKind::Audio
         )
@@ -4534,6 +5953,29 @@ impl EditorWindow {
         cx.notify();
     }
 
+    /// Ends a held timeline gesture before undo or redo moves the history
+    /// under it. A drag that moved commits as one entry, so the undo reverts
+    /// that drag; a press that never moved and a lane reorder are dropped.
+    /// Left live, either would apply its next move by a segment index or lane
+    /// from before the undo.
+    fn end_timeline_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_some_and(|drag| drag.moved) {
+            self.drag_mouse_up(window, cx);
+        } else if let Some(drag) = self.drag.take() {
+            self.drag_snap_targets = snap::SnapTargets::default();
+            self.drag_snap_time = None;
+            self.clip_draft = None;
+            if matches!(drag.kind, DragKind::TransitionDuration { .. }) {
+                self.transition_drag_base = None;
+            }
+            if drag.paused {
+                let config = self.project.clone();
+                self.history.resume(&config);
+            }
+        }
+        self.cancel_lane_reorder(cx);
+    }
+
     fn cancel_lane_reorder(&mut self, cx: &mut Context<Self>) {
         let Some(reorder) = self.lane_reorder.take() else {
             return;
@@ -4570,7 +6012,7 @@ impl EditorWindow {
             });
         let Some((preview, (start, end))) = ghost else {
             if kind == TrackKind::ThreeD {
-                self.show_notice(scenes::CAMERA3D_NO_ROOM, window, cx);
+                self.show_notice(tr::editor::window::no_room_for_3d_shot(), window, cx);
             }
             return;
         };
@@ -4629,6 +6071,7 @@ impl EditorWindow {
             TrackKind::Caption,
             TrackKind::Keyboard,
             TrackKind::Text,
+            TrackKind::Shape,
             TrackKind::Mask,
             TrackKind::Audio,
             TrackKind::Zoom,
@@ -4646,7 +6089,7 @@ impl EditorWindow {
                 targets.push(segment.end);
             }
         }
-        self.drag_snap_targets = targets;
+        self.drag_snap_targets = snap::SnapTargets::new(targets);
         self.drag_snap_time = None;
     }
 
@@ -4661,14 +6104,7 @@ impl EditorWindow {
             return (value, None);
         }
         let radius = DRAG_SNAP_PX * secs_per_pixel;
-        let mut best: Option<f64> = None;
-        for &target in &self.drag_snap_targets {
-            let distance = (target - value).abs();
-            if distance <= radius && best.is_none_or(|b| (b - value).abs() > distance) {
-                best = Some(target);
-            }
-        }
-        match best {
+        match self.drag_snap_targets.nearest(value, radius) {
             Some(target) => (target, Some(target)),
             None => (value, None),
         }
@@ -4677,7 +6113,7 @@ impl EditorWindow {
     /// A pointer move with a segment drag live. Runs off the root's handler, so
     /// a drag that leaves its own row keeps tracking -- which is what
     /// `createEventListenerMap(window, ...)` gives the source.
-    fn drag_mouse_move(
+    pub(crate) fn drag_mouse_move(
         &mut self,
         x: f32,
         snap_disabled: bool,
@@ -4689,7 +6125,11 @@ impl EditorWindow {
         };
         // The promotion: `Math.abs(event.clientX - downEvent.clientX) > 2`,
         // capturing `initialMouseX` the first time it holds.
-        if (x - drag.down_x).abs() > drag.threshold && !drag.moved {
+        let starts_nothing = matches!(
+            drag.kind,
+            DragKind::TransitionDuration { initial, from_body: true, .. } if initial <= 0.
+        ) && x > drag.down_x;
+        if (x - drag.down_x).abs() > drag.threshold && !drag.moved && !starts_nothing {
             drag.moved = true;
             if drag.origin_x.is_none() {
                 drag.origin_x = Some(x);
@@ -4713,22 +6153,14 @@ impl EditorWindow {
                 let mut engaged = None;
                 if !snap_disabled {
                     let radius = DRAG_SNAP_PX * secs_per_pixel;
-                    let mut best = f64::INFINITY;
-                    for &target in &self.drag_snap_targets {
-                        for edge in [start + raw, end + raw] {
-                            let adjust = target - edge;
-                            if adjust.abs() <= radius && adjust.abs() < best.abs() {
-                                best = adjust;
-                                engaged = Some(target);
-                            }
-                        }
-                    }
-                    if best.is_finite() {
-                        let snapped = bounds.clamp(raw + best);
-                        if (snapped - (raw + best)).abs() < 1e-9 {
+                    if let Some((adjustment, target)) =
+                        self.drag_snap_targets
+                            .move_adjustment(start + raw, end + raw, radius)
+                    {
+                        let snapped = bounds.clamp(raw + adjustment);
+                        if (snapped - (raw + adjustment)).abs() < 1e-9 {
                             shift = snapped;
-                        } else {
-                            engaged = None;
+                            engaged = Some(target);
                         }
                     }
                 }
@@ -4765,6 +6197,17 @@ impl EditorWindow {
                     cx,
                 ) {
                     self.set_preview_time(next);
+                }
+            }
+            DragKind::TransitionDuration {
+                index,
+                initial,
+                grow,
+                kind,
+                ..
+            } => {
+                if drag.moved {
+                    self.drag_transition(index, (initial, grow * delta), kind, cx);
                 }
             }
             DragKind::ClipTrimStart { start } => {
@@ -5145,45 +6588,7 @@ pub(crate) struct EditorNotice {
 /// How long a notice stays up.
 const EDITOR_NOTICE_DURATION: Duration = Duration::from_millis(2500);
 
-fn caption_text_from_words(words: &[cap_project::CaptionWord]) -> String {
-    let mut text = String::new();
-    for word in words {
-        let value = word.text.trim();
-        if value.is_empty() {
-            continue;
-        }
-        let attaches = value.chars().next().is_some_and(|value| {
-            matches!(
-                value,
-                ',' | '.'
-                    | '!'
-                    | '?'
-                    | ';'
-                    | ':'
-                    | '%'
-                    | ')'
-                    | ']'
-                    | '}'
-                    | '\''
-                    | '’'
-                    | '、'
-                    | '。'
-                    | '！'
-                    | '？'
-                    | '；'
-                    | '：'
-                    | '，'
-            )
-        });
-        if !text.is_empty() && !attaches {
-            text.push(' ');
-        }
-        text.push_str(value);
-    }
-    text
-}
-
-fn fresh_caption_source_id(project: &ProjectConfiguration) -> String {
+fn fresh_caption_source_id(project: &ProjectConfiguration, prefix: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
 
     loop {
@@ -5194,7 +6599,7 @@ fn fresh_caption_source_id(project: &ProjectConfiguration) -> String {
         let random = std::collections::hash_map::RandomState::new()
             .build_hasher()
             .finish();
-        let id = format!("cap-split-{millis}-{random:x}");
+        let id = format!("{prefix}-{millis}-{random:x}");
         if project
             .captions
             .as_ref()
@@ -5234,18 +6639,24 @@ fn split_caption_segment(
     };
     let split_output = track.start + at;
     let source_range = Some((f64::from(source.start), f64::from(source.end)));
-    let Some(split_source) = crate::transcription::map_edited_time_to_source(
+    let Some((split_source, _)) = crate::transcription::map_edited_time_to_source(
         split_output,
         timeline,
         recording_durations,
         source_range,
+        source.recording_clip,
     ) else {
         return false;
     };
     if split_source <= f64::from(source.start) || split_source >= f64::from(source.end) {
         return false;
     }
-    let tail_id = fresh_caption_source_id(project);
+    let tail_prefix = if crate::transcription::is_manual_caption(&source) {
+        crate::transcription::MANUAL_CAPTION_PREFIX.trim_end_matches('-')
+    } else {
+        "cap-split"
+    };
+    let tail_id = fresh_caption_source_id(project, tail_prefix);
     let Some(timeline) = project.timeline.as_mut() else {
         return false;
     };
@@ -5319,7 +6730,14 @@ impl EditorWindow {
         EditorVerticalLayout::new(viewport_height, value).timeline_height
     }
 
-    fn preferred_timeline_height(&self) -> f32 {
+    pub(crate) fn preferred_timeline_height(&self) -> f32 {
+        if let Some(height) = self
+            .shape_drag
+            .as_ref()
+            .and_then(|drag| drag.timeline_height)
+        {
+            return height;
+        }
         self.timeline_height_override.unwrap_or_else(|| {
             DEFAULT_TIMELINE_HEIGHT
                 + self.initial_timeline_rows.map_or(0., |initial| {
@@ -5396,11 +6814,7 @@ impl EditorWindow {
     fn close_stale_audio_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.audio_picker = None;
         self.audio_picker_request = None;
-        self.show_notice(
-            "This audio segment changed. Select it and choose a replacement again.",
-            window,
-            cx,
-        );
+        self.show_notice(tr::editor::window::audio_segment_changed(), window, cx);
     }
 
     pub(crate) fn add_library_track(
@@ -5511,7 +6925,16 @@ impl EditorWindow {
     ) {
         let project_path = self.project_path.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let imported = match crate::platform::open_audio_panel() {
+            #[cfg(target_os = "linux")]
+            let source = crate::platform::open_file_panel_async(
+                &[(tr::editor::window::audio_filter(), AUDIO_IMPORT_EXTENSIONS)],
+                None,
+                cx,
+            )
+            .await;
+            #[cfg(not(target_os = "linux"))]
+            let source = crate::platform::open_audio_panel();
+            let imported = match source {
                 Some(source)
                     if this
                         .update_in(cx, |this, _, _| {
@@ -5558,10 +6981,66 @@ impl EditorWindow {
         }
     }
 
+    /// Generated zooms become the first history entry rather than an undo
+    /// step, so undo cannot strip them from a recording that opened with them.
+    pub(crate) fn apply_pending_auto_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.project.auto_zoom_pending {
+            return;
+        }
+        let path = self.project_path.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let clicks = cx
+                .background_executor()
+                .spawn(async move { load_recording_clicks(&path) })
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                this.land_pending_auto_zoom(&clicks, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn land_pending_auto_zoom(
+        &mut self,
+        clicks: &[Vec<cap_project::CursorClickEvent>],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.project.auto_zoom_pending || !self.project_ready() {
+            return;
+        }
+        let untouched = self.history.is_untouched();
+        let settings = crate::store::GeneralSettings::load();
+        let amount = f64::from(settings.zoom_amount_for(self.project.auto_zoom_version));
+        let generated = edits::settle_pending_auto_zoom(
+            &mut self.project,
+            clicks,
+            !untouched,
+            settings.auto_zoom_on_clicks,
+            amount,
+        );
+        if generated {
+            self.history = ProjectHistory::new(self.project.clone());
+        } else {
+            self.history
+                .amend_all(|entry| entry.auto_zoom_pending = false);
+        }
+        if generated {
+            self.tracks = TrackLanes::from_project(&self.project, self.has_camera);
+            self.rebuild_timeline();
+            self.publish_project();
+            self.note_edit("auto-zoom-on-open", Some(TrackKind::Zoom));
+        }
+        self.schedule_save(window, cx);
+        cx.notify();
+        window.refresh();
+    }
+
     /// `handleGenerateZoomSegments` (`TL/ZoomTrack.tsx:84-93`): read the
     /// recorded clicks off the bundle, run the auto-zoom pass, and land the
     /// result as the zoom track.
-    fn generate_auto_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn generate_auto_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.generating_auto_zoom {
             return;
         }
@@ -5569,30 +7048,32 @@ impl EditorWindow {
         self.auto_zoom_message = None;
         cx.notify();
         let path = self.project_path.clone();
-        let duration = self.recording_duration;
-        let amount = f64::from(
-            crate::store::GeneralSettings::load()
-                .default_zoom_amount
-                .unwrap_or(edits::DEFAULT_AUTO_ZOOM_AMOUNT as f32),
-        );
+        let version = self.project.auto_zoom_version;
+        let amount = new_zoom_amount(version);
         cx.spawn_in(window, async move |this, cx| {
-            let segments = cx
+            let clicks = cx
                 .background_executor()
-                .spawn(async move {
-                    let clicks = load_recording_clicks(&path);
-                    edits::generate_zoom_segments_from_clicks(clicks, duration, amount)
-                })
+                .spawn(async move { load_recording_clicks(&path) })
                 .await;
             this.update_in(cx, |this, window, cx| {
                 this.generating_auto_zoom = false;
                 this.hovering_generate_zoom = false;
+                edits::ensure_timeline(&mut this.project, &this.clip_display_durations);
+                let segments = this
+                    .project
+                    .timeline
+                    .as_ref()
+                    .map_or_else(Vec::new, |timeline| {
+                        edits::generate_zoom_segments_for_timeline(
+                            &clicks, timeline, amount, version,
+                        )
+                    });
                 if segments.is_empty() {
                     tracing::info!("auto zoom produced no segments");
-                    this.auto_zoom_message = Some(NO_AUTO_ZOOM_CLICKS_MESSAGE);
+                    this.auto_zoom_message = Some(tr::editor::window::zoom_lane::no_clicks);
                     cx.notify();
                     return;
                 }
-                edits::ensure_timeline(&mut this.project, &this.clip_display_durations);
                 let applied = this.edit(
                     |timeline| {
                         timeline.zoom_segments = segments;
@@ -5619,6 +7100,7 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) -> usize {
         edits::ensure_timeline(&mut self.project, &self.clip_display_durations);
+        let auto_zoom_version = self.project.auto_zoom_version;
         let mut index = 0;
         self.edit(
             |timeline| {
@@ -5629,9 +7111,12 @@ impl EditorWindow {
                         timeline,
                         crate::editor_panels::new_camera3d_shot(start, end),
                     ),
-                    _ => {
-                        edits::insert_zoom_segment(timeline, start, end, edits::DEFAULT_ZOOM_AMOUNT)
-                    }
+                    _ => edits::insert_zoom_segment(
+                        timeline,
+                        start,
+                        end,
+                        new_zoom_amount(auto_zoom_version),
+                    ),
                 };
                 true
             },
@@ -5686,6 +7171,15 @@ impl EditorWindow {
                     .collect();
                 edits::find_placement(&lane_segments, time, length, total)
             }
+            TrackKind::Shape => {
+                let lane_segments: Vec<_> = timeline
+                    .shape_segments
+                    .iter()
+                    .filter(|segment| segment.track == lane)
+                    .cloned()
+                    .collect();
+                edits::find_placement(&lane_segments, time, length, total)
+            }
             TrackKind::Scene => timeline::new_scene_segment(&self.timeline, time),
             _ => None,
         };
@@ -5695,20 +7189,30 @@ impl EditorWindow {
         match kind {
             TrackKind::Text => self.tracks.text = self.tracks.text.max(lane + 1),
             TrackKind::Mask => self.tracks.mask = self.tracks.mask.max(lane + 1),
+            TrackKind::Shape => self.tracks.shape = self.tracks.shape.max(lane + 1),
             TrackKind::Scene => self.tracks.scene = true,
             _ => {}
         }
+        let new_shape =
+            (kind == TrackKind::Shape).then(|| self.new_shape_segment(start, end, lane));
+        let reveal = new_shape
+            .as_ref()
+            .map(|shape| (shape.animation_in_duration, shape.animation_out_duration));
         let mut index = 0;
         let inserted = self.edit(
             |timeline| {
                 index = match kind {
                     TrackKind::Text => edits::insert_text_segment(
                         timeline,
-                        edits::default_text_segment(start, end, lane),
+                        crate::style_presets::new_text_segment(start, end, lane),
                     ),
+                    TrackKind::Shape => match new_shape {
+                        Some(shape) => edits::insert_shape_segment(timeline, shape),
+                        None => return false,
+                    },
                     TrackKind::Mask => edits::insert_mask_segment(
                         timeline,
-                        edits::default_mask_segment(start, end, lane),
+                        crate::style_presets::new_mask_segment(start, end, lane),
                     ),
                     TrackKind::Scene => edits::insert_scene_segment(
                         timeline,
@@ -5725,22 +7229,96 @@ impl EditorWindow {
             return;
         }
         self.set_selection(Some(Selection::single(kind, index)), cx);
-        self.seek_to_time(time.clamp(start, end), cx);
+        let target = match reveal {
+            Some((animation_in, animation_out)) => {
+                crate::editor_shapes::reveal_time(time, start, end, animation_in, animation_out)
+            }
+            None => time.clamp(start, end),
+        };
+        self.seek_to_time(target, cx);
         self.view.preview_time = None;
         self.audio_picker = None;
         self.note_edit("add-track", Some(kind));
     }
 
+    pub(crate) fn add_caption_at(
+        &mut self,
+        time: f64,
+        length: f64,
+        centered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let durations = self.clip_display_durations.clone();
+        if !edits::ensure_timeline(&mut self.project, &durations) {
+            return false;
+        }
+        let total = self.total_duration();
+        let length = length.min(total);
+        let desired = if centered { time } else { time + length / 2.0 };
+        let placement = self.project.timeline.as_ref().and_then(|timeline| {
+            edits::find_placement(&timeline.caption_segments, desired, length, total)
+        });
+        let id = fresh_caption_source_id(
+            &self.project,
+            crate::transcription::MANUAL_CAPTION_PREFIX.trim_end_matches('-'),
+        );
+        let showed_track = self.tracks.caption;
+        self.tracks.caption = true;
+        let mut added = false;
+        if let Some((start, end)) = placement {
+            self.edit_timeline_project(
+                |project| {
+                    added = edits::add_caption_segment(
+                        project,
+                        start..end,
+                        id.clone(),
+                        tr::editor::tabs::captions::new_caption(),
+                        &durations,
+                    )
+                    .is_some();
+                    added
+                },
+                window,
+                cx,
+            );
+        }
+        if !added {
+            self.tracks.caption = showed_track;
+            self.show_notice(tr::editor::window::no_room_for_caption(), window, cx);
+            return false;
+        }
+        let index = self.project.timeline.as_ref().and_then(|timeline| {
+            timeline
+                .caption_segments
+                .iter()
+                .position(|segment| cap_project::source_caption_id(&segment.id) == id)
+        });
+        if let Some(index) = index {
+            self.set_selection(Some(Selection::single(TrackKind::Caption, index)), cx);
+        }
+        self.note_edit("add-caption", Some(TrackKind::Caption));
+        true
+    }
+
     /// `finish(e)`: resume the history, and -- if the drag never promoted --
     /// select instead, which also moves the playhead
     /// (`props.handleUpdatePlayhead(e)`).
-    fn drag_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.drag_snap_targets = Vec::new();
+    pub(crate) fn drag_mouse_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_snap_targets = snap::SnapTargets::default();
         self.drag_snap_time = None;
         let Some(drag) = self.drag.take() else {
             self.clip_draft = None;
             return;
         };
+        let transition_drag = matches!(drag.kind, DragKind::TransitionDuration { .. });
+        if transition_drag {
+            self.transition_drag_base = None;
+            if drag.moved {
+                self.view.preview_time = None;
+                self.emit_preview_frame();
+            }
+        }
 
         // The ghost trim's single commit, before the history resume below so
         // the resumed snapshot records the committed config.
@@ -5797,7 +7375,9 @@ impl EditorWindow {
 
         if matches!(
             drag.kind,
-            DragKind::ClipTrimStart { .. } | DragKind::ClipTrimEnd { .. }
+            DragKind::ClipTrimStart { .. }
+                | DragKind::ClipTrimEnd { .. }
+                | DragKind::TransitionDuration { .. }
         ) {
             self.on_handle_released(cx);
         }
@@ -5805,6 +7385,7 @@ impl EditorWindow {
         self.note_edit(
             match (drag.moved, drag.kind) {
                 (_, DragKind::CreateZoom { .. }) => "create",
+                (true, DragKind::TransitionDuration { .. }) => "clip-transition",
                 (true, DragKind::Move { .. }) => "move",
                 (true, _) => "trim",
                 (false, _) => "select",
@@ -5890,7 +7471,7 @@ impl EditorWindow {
             changed = true;
         }
         if changed {
-            cx.notify();
+            self.invalidate_hover_chrome(cx);
         }
     }
 
@@ -6003,6 +7584,11 @@ impl EditorWindow {
     /// them in reverse and refuses to empty itself, and the scene track's
     /// action takes one index at a time for the same reason.
     pub(crate) fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popover) = self.transition_popover.take() {
+            self.set_clip_transition(popover.index, None, window, cx);
+            cx.notify();
+            return;
+        }
         let Some(selection) = self.selection.clone() else {
             return;
         };
@@ -6058,6 +7644,7 @@ impl EditorWindow {
             TrackKind::Image => &mut self.tracks.image,
             TrackKind::Text => &mut self.tracks.text,
             TrackKind::Mask => &mut self.tracks.mask,
+            TrackKind::Shape => &mut self.tracks.shape,
             TrackKind::Audio => &mut self.tracks.audio,
             _ => return,
         };
@@ -6067,6 +7654,7 @@ impl EditorWindow {
             (TrackKind::Image, Some(timeline)) => edits::used_lane_count(&timeline.image_segments),
             (TrackKind::Text, Some(timeline)) => edits::used_lane_count(&timeline.text_segments),
             (TrackKind::Mask, Some(timeline)) => edits::used_lane_count(&timeline.mask_segments),
+            (TrackKind::Shape, Some(timeline)) => edits::used_lane_count(&timeline.shape_segments),
             (TrackKind::Audio, Some(timeline)) => edits::used_lane_count(&timeline.audio_segments),
             _ => 0,
         };
@@ -6076,6 +7664,7 @@ impl EditorWindow {
             TrackKind::Image => self.tracks.image = next,
             TrackKind::Text => self.tracks.text = next,
             TrackKind::Mask => self.tracks.mask = next,
+            TrackKind::Shape => self.tracks.shape = next,
             TrackKind::Audio => self.tracks.audio = next,
             _ => {}
         }
@@ -6271,7 +7860,58 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.display_frame(frame, true, window, cx);
+        let Some(instance) = self.instance.as_ref() else {
+            self.display_frame(frame, true, window, cx);
+            return;
+        };
+        let may_wait = self.playing
+            && self.ordinary_handoff_frame.is_none()
+            && self.preparing_candidate_frame.is_none()
+            && instance.preparing_adoption().is_none();
+        let previous_unpainted = {
+            let preview = self.preview.read(cx);
+            preview.frame.is_some() && preview.frame_sequence != self.preview_paints.painted.get()
+        };
+        let frame = (Arc::downgrade(instance), frame);
+        let show = self
+            .waiting_frame
+            .arrive(frame, may_wait, previous_unpainted);
+        self.preview_paints
+            .waiting
+            .set(self.waiting_frame.is_some());
+        for (instance, frame) in show.into_iter().flatten() {
+            if self.holds_instance(&instance) {
+                self.display_frame(frame, true, window, cx);
+            }
+        }
+    }
+
+    fn show_waiting_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_paints.waiting.set(false);
+        if let Some((instance, frame)) = self.waiting_frame.take()
+            && self.holds_instance(&instance)
+        {
+            self.display_frame(frame, true, window, cx);
+        }
+    }
+
+    /// The only place the preview texture is written.
+    fn accepted_picture(&mut self, frame: ArrivingFrame) -> Option<EditorPreviewFrame> {
+        match frame {
+            ArrivingFrame::Ready(picture) => Some(picture),
+            #[cfg(not(target_os = "macos"))]
+            ArrivingFrame::Rgba(rgba) => {
+                let started = Instant::now();
+                let streamed = stream_frame(&self.preview_stream, rgba);
+                if let Some(stats) = &self.stats {
+                    stats
+                        .convert_nanos
+                        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    stats.convert_samples.fetch_add(1, Ordering::Relaxed);
+                }
+                streamed.then(|| EditorPreviewFrame::Stream(self.preview_stream.clone()))
+            }
+        }
     }
 
     fn display_frame(
@@ -6312,9 +7952,16 @@ impl EditorWindow {
         {
             return;
         }
+        let Some(picture) = self.accepted_picture(frame.frame) else {
+            return;
+        };
         let handoff_target = self.transport.as_ref().and(self.ordinary_handoff_frame);
         let first_frame = self.latest_frame.is_none();
-        let layout_changed = self.frame_layout != Some(frame.layout);
+        let overlay_live = self.player_panel_hovered || self.canvas_drag.is_some();
+        let layout_changed = self
+            .frame_layout
+            .map(|layout| canvas_hit_layout(layout, overlay_live))
+            != Some(canvas_hit_layout(frame.layout, overlay_live));
         if self.frame_layout.map(|layout| layout.output_size) != Some(frame.layout.output_size) {
             tracing::info!(
                 output_size = ?frame.layout.output_size,
@@ -6336,15 +7983,33 @@ impl EditorWindow {
             frame.layout.output_size[0] as f32,
             frame.layout.output_size[1] as f32,
         );
-        self.latest_frame = Some(frame.frame.clone());
+        self.latest_frame = Some(picture.clone());
         let previous = self.preview.update(cx, |preview, cx| {
-            preview.set_frame(frame.frame, frame_size, self.stats.clone(), cx)
+            preview.set_frame(picture, frame.number, frame_size, self.stats.clone(), cx)
         });
         if let Some(EditorPreviewFrame::Image(previous)) = previous {
             let _ = window.drop_image(previous);
         }
         if let Some(stats) = &self.stats {
             stats.presented.fetch_add(1, Ordering::Relaxed);
+        }
+        let interactive = self.preview_resolution();
+        if !self.playing
+            && frame_size.0 <= interactive.x as f32
+            && frame_size.1 <= interactive.y as f32
+        {
+            // Frames the engine finished after a pause are still playback, not
+            // a scrub: nothing is moving, so redraw them without the idle wait.
+            let playback_tail = self
+                .paused_requests
+                .as_ref()
+                .is_some_and(|requests| !requests.has_changed().unwrap_or(true));
+            let delay = if playback_tail {
+                Duration::ZERO
+            } else {
+                SHARP_PREVIEW_IDLE
+            };
+            self.schedule_sharp_preview(delay, cx);
         }
         if frame_layout_requires_editor_invalidation(
             first_frame,
@@ -6375,6 +8040,7 @@ impl EditorWindow {
                     this.preparing_seed = None;
                     this.ordinary_handoff_frame = None;
                     drop(this.preparing_consumer.take());
+                    this.paused_handoff_done(cx);
                 } else {
                     this.retry_preparing_candidate(window, cx);
                 }
@@ -6384,20 +8050,7 @@ impl EditorWindow {
             window.refresh();
         } else if let Some(target) = handoff_target {
             cx.on_next_frame(window, move |this, window, cx| {
-                if this.ordinary_handoff_frame != Some(target) {
-                    return;
-                }
-                this.ordinary_handoff_frame = None;
-                let resume = this
-                    .preparing_presentation
-                    .take()
-                    .is_some_and(|presentation| presentation.playback.playing);
-                this.preparing_seed = None;
-                if resume {
-                    this.start_playback(this.playhead, cx);
-                }
-                cx.notify();
-                window.refresh();
+                this.finish_ordinary_handoff(target, window, cx);
             });
             window.refresh();
         }
@@ -6405,6 +8058,23 @@ impl EditorWindow {
 
     fn sync_appearance(&mut self, window: &Window, cx: &gpui::App) {
         self.theme.refresh(window, cx, false);
+    }
+
+    fn auto_zoom_prompt(&self) -> &'static str {
+        self.auto_zoom_message
+            .unwrap_or(tr::editor::window::zoom_lane::prompt)()
+    }
+
+    /// Track, clip and segment placeholder names live in the timeline model,
+    /// so a language change rebuilds it.
+    fn sync_locale(&mut self) {
+        let locale = crate::i18n::current();
+        if self.timeline_locale != locale {
+            self.timeline_locale = locale;
+            if self.project_ready() {
+                self.rebuild_timeline();
+            }
+        }
     }
 
     /// `NameEditor`'s commit (`Header.tsx:303-318`), verbatim.
@@ -6427,8 +8097,8 @@ impl EditorWindow {
             tracing::error!(%error, "recording title was not saved");
             cx.spawn(async move |_, _| {
                 crate::platform::alert_dialog(
-                    "Title not saved",
-                    &format!("{error}\n\nYour title is still in the editor. Try saving it again."),
+                    tr::editor::window::title::not_saved(),
+                    &tr::editor::window::title::not_saved_message(error),
                 );
             })
             .detach();
@@ -6468,25 +8138,20 @@ impl EditorWindow {
         // history is `createStoreHistory` over the *project* store alone
         // (`ED/context.ts:1920-1930`), so a rename is not undoable there either.
         let path = self.project_path.clone();
-        let mut meta = RecordingMeta::load_for_project(&path).map_err(|error| {
-            format!(
-                "Could not read the recording title for {}: {error}",
-                path.display()
-            )
-        })?;
+        let mut meta = RecordingMeta::load_for_project(&path)
+            .map_err(|error| tr::editor::window::title::read_failed(path.display(), error))?;
         meta.pretty_name = draft.clone();
-        meta.save_for_project().map_err(|error| {
-            format!(
-                "Could not save the recording title for {}: {error}",
-                path.display()
-            )
-        })?;
+        meta.save_for_project()
+            .map_err(|error| tr::editor::window::title::save_failed(path.display(), error))?;
         if let LoadState::Ready(summary) = &mut self.state {
             summary.pretty_name = draft.clone();
         }
         self.name_input
             .update(cx, |input, cx| input.set_text(draft.clone(), cx));
         tracing::info!(name = %draft, "renamed project");
+        // The main window, Settings and the tray list recordings by name, and
+        // closing the editor refreshes them only when the thumbnail changed.
+        cx.defer(crate::app_windows::refresh_library_after_delete);
         cx.notify();
         Ok(())
     }
@@ -6736,7 +8401,14 @@ impl EditorWindow {
         ui::EditorButton::plain(&theme, id)
             .left_icon(icon)
             .disabled(!enabled)
-            .tooltip(&theme, if undo { "Undo" } else { "Redo" })
+            .tooltip(
+                &theme,
+                if undo {
+                    tr::editor::window::undo()
+                } else {
+                    tr::editor::window::redo()
+                },
+            )
             .on_click(cx.listener(move |this, _, window, cx| {
                 if !(this.history.can_undo() || this.history.can_redo() || this.selection.is_some())
                 {
@@ -6757,37 +8429,126 @@ impl EditorWindow {
 
     fn aspect_ratio_label(aspect: Option<&cap_project::AspectRatio>) -> &'static str {
         match aspect {
-            None => "Auto",
-            Some(cap_project::AspectRatio::Wide) => "Wide",
-            Some(cap_project::AspectRatio::Vertical) => "Vertical",
-            Some(cap_project::AspectRatio::Square) => "Square",
-            Some(cap_project::AspectRatio::Classic) => "Classic",
-            Some(cap_project::AspectRatio::Tall) => "Tall",
+            None => tr::editor::window::aspect::auto(),
+            Some(cap_project::AspectRatio::Wide) => tr::editor::window::aspect::wide(),
+            Some(cap_project::AspectRatio::Vertical) => tr::editor::window::aspect::vertical(),
+            Some(cap_project::AspectRatio::Square) => tr::editor::window::aspect::square(),
+            Some(cap_project::AspectRatio::Classic) => tr::editor::window::aspect::classic(),
+            Some(cap_project::AspectRatio::Tall) => tr::editor::window::aspect::tall(),
         }
     }
 
     fn toolbar_menu_items(&self, kind: ToolbarMenu) -> Vec<ui::MenuItem> {
         match kind {
             ToolbarMenu::AspectRatio => {
-                const OPTIONS: &[(Option<cap_project::AspectRatio>, &str)] = &[
-                    (None, "Auto"),
-                    (Some(cap_project::AspectRatio::Wide), "Wide ⋅16:9"),
-                    (Some(cap_project::AspectRatio::Vertical), "Vertical ⋅9:16"),
-                    (Some(cap_project::AspectRatio::Square), "Square ⋅1:1"),
-                    (Some(cap_project::AspectRatio::Classic), "Classic ⋅4:3"),
-                    (Some(cap_project::AspectRatio::Tall), "Tall ⋅3:4"),
+                type Label = fn() -> &'static str;
+                const OPTIONS: &[(Option<cap_project::AspectRatio>, Label)] = &[
+                    (None, tr::editor::window::aspect::auto),
+                    (
+                        Some(cap_project::AspectRatio::Wide),
+                        tr::editor::window::aspect::wide_ratio,
+                    ),
+                    (
+                        Some(cap_project::AspectRatio::Vertical),
+                        tr::editor::window::aspect::vertical_ratio,
+                    ),
+                    (
+                        Some(cap_project::AspectRatio::Square),
+                        tr::editor::window::aspect::square_ratio,
+                    ),
+                    (
+                        Some(cap_project::AspectRatio::Classic),
+                        tr::editor::window::aspect::classic_ratio,
+                    ),
+                    (
+                        Some(cap_project::AspectRatio::Tall),
+                        tr::editor::window::aspect::tall_ratio,
+                    ),
                 ];
                 OPTIONS
                     .iter()
                     .map(|(value, label)| {
                         ui::MenuItem::new(
-                            *label,
+                            label(),
                             aspect_ratio_eq(value, &self.project.aspect_ratio),
                         )
                     })
                     .collect()
             }
+            ToolbarMenu::PreviewSpeed => cap_editor::PreviewSpeed::ALL
+                .iter()
+                .map(|speed| ui::MenuItem::new(speed.label(), *speed == self.preview_speed))
+                .collect(),
+            ToolbarMenu::CaptionDownload => crate::caption_export::CaptionFormat::ALL
+                .iter()
+                .map(|format| ui::MenuItem::new(format.label(), false))
+                .collect(),
         }
+    }
+
+    pub(crate) fn caption_download_menu_open(&self) -> bool {
+        self.toolbar_menu
+            .as_ref()
+            .is_some_and(|menu| menu.kind == ToolbarMenu::CaptionDownload)
+    }
+
+    pub(crate) fn open_caption_download_menu(
+        &mut self,
+        trigger_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_toolbar_menu(ToolbarMenu::CaptionDownload, trigger_bounds, window, cx);
+    }
+
+    pub(crate) fn download_captions(
+        &mut self,
+        format: crate::caption_export::CaptionFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cues = crate::caption_export::cues(&self.project);
+        if cues.is_empty() {
+            return;
+        }
+        let contents = crate::caption_export::format(&cues, format);
+        let extension = format.extension();
+        let pretty_name = self
+            .summary()
+            .map(|summary| summary.pretty_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| "Cap Recording".into());
+        let name = crate::editor_export::export_file_name(&pretty_name, extension);
+        tracing::info!(format = extension, cues = cues.len(), "caption download");
+        cx.spawn_in(window, async move |this, cx| {
+            let Some(path) = crate::platform::save_file_panel_async(&name, &[extension], cx).await
+            else {
+                return;
+            };
+            let written = cx
+                .background_executor()
+                .spawn({
+                    let path = path.clone();
+                    async move { std::fs::write(&path, contents) }
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match written {
+                Ok(()) => {
+                    tracing::info!(path = %path.display(), "captions saved");
+                    this.show_notice(tr::editor::transcript::captions_saved(), window, cx);
+                }
+                Err(error) => {
+                    tracing::error!(%error, "saving captions failed");
+                    this.show_notice(
+                        tr::editor::transcript::captions_save_failed(error.to_string()),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn open_toolbar_menu(
@@ -6860,6 +8621,16 @@ impl EditorWindow {
                     true
                 });
             }
+            ToolbarMenu::PreviewSpeed => {
+                if let Some(speed) = cap_editor::PreviewSpeed::ALL.get(index) {
+                    self.set_preview_speed(*speed, window, cx);
+                }
+            }
+            ToolbarMenu::CaptionDownload => {
+                if let Some(format) = crate::caption_export::CaptionFormat::ALL.get(index) {
+                    self.download_captions(*format, window, cx);
+                }
+            }
         }
         cx.notify();
         window.refresh();
@@ -6871,7 +8642,11 @@ impl EditorWindow {
         let items = self.toolbar_menu_items(kind);
         Some(
             ui::Menu::editor(&self.theme, "toolbar-menu", items, &menu.state)
-                .min_width(px(200.))
+                .min_width(match kind {
+                    ToolbarMenu::AspectRatio => px(200.),
+                    ToolbarMenu::PreviewSpeed => px(96.),
+                    ToolbarMenu::CaptionDownload => px(160.),
+                })
                 .on_select(cx.listener(move |this, index: &usize, window, cx| {
                     this.choose_toolbar_menu(kind, *index, window, cx);
                 }))
@@ -6883,11 +8658,94 @@ impl EditorWindow {
         )
     }
 
+    /// Preview only: the playback engine and the audio callback read the
+    /// shared speed on their next frame, so a running playback changes pace
+    /// in place without a restart, and export never sees it.
+    fn set_preview_speed(
+        &mut self,
+        speed: cap_editor::PreviewSpeed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if speed == self.preview_speed {
+            return;
+        }
+        self.preview_speed = speed;
+        if let Some(instance) = &self.instance {
+            instance.set_preview_speed(speed);
+        }
+        tracing::info!(speed = speed.as_f64(), "preview speed");
+        if !crate::store::set_store_setting(
+            crate::store::GENERAL_SETTINGS,
+            crate::store::EDITOR_PREVIEW_SPEED_KEY,
+            serde_json::json!(speed.as_f64()),
+        ) {
+            tracing::warn!("failed to persist preview speed");
+        }
+        self.invalidate_playback_chrome(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_preview_enhance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_enhance = !self.preview_enhance;
+        self.preview_comparing = false;
+        if !crate::store::set_store_setting(
+            crate::store::GENERAL_SETTINGS,
+            crate::store::EDITOR_PREVIEW_ENHANCE_KEY,
+            serde_json::json!(self.preview_enhance),
+        ) {
+            tracing::warn!("failed to persist the preview enhance toggle");
+        }
+        self.publish_project();
+        cx.notify();
+        window.refresh();
+    }
+
+    /// Holding Compare shows the original paused frame; letting go shows the
+    /// enhanced one again.
+    fn set_preview_comparing(&mut self, comparing: bool, cx: &mut Context<Self>) {
+        if self.preview_comparing == comparing {
+            return;
+        }
+        self.preview_comparing = comparing;
+        self.publish_project();
+        cx.notify();
+    }
+
+    fn has_open_menu(&self) -> bool {
+        self.sidebar.menu.is_some()
+            || self.toolbar_menu.is_some()
+            || self.text_menu.is_some()
+            || self.add_track.is_some()
+            || self.clip_speed.is_some()
+            || self.sidebar.color_picker.is_some()
+            || self.presets_menu.is_some()
+            || self.preset_dialog.is_some()
+            || self.clips.has_open_menu()
+            || self.audio_picker.is_some()
+            || self.camera3d_picker
+            || self.frame_controls.is_open()
+    }
+
+    fn step_preview_speed(&mut self, faster: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let next = if faster {
+            self.preview_speed.faster()
+        } else {
+            self.preview_speed.slower()
+        };
+        if let Some(next) = next {
+            self.set_preview_speed(next, window, cx);
+        }
+    }
+
     fn set_preview_quality(
         &mut self,
         quality: crate::store::EditorPreviewQuality,
         cx: &mut Context<Self>,
     ) {
+        if !crate::store::set_editor_preview_quality(quality) {
+            tracing::warn!("failed to persist preview quality");
+        }
         if quality == self.preview_quality {
             return;
         }
@@ -6897,14 +8755,6 @@ impl EditorWindow {
         let resolution = self.preview_resolution();
         if let Some(transport) = &self.transport {
             transport.set_resolution(resolution);
-        }
-        let value = serde_json::Value::String(quality.as_json().to_string());
-        if !crate::store::set_store_setting(
-            crate::store::GENERAL_SETTINGS,
-            "editorPreviewQuality",
-            value,
-        ) {
-            tracing::warn!("failed to persist preview quality");
         }
         if was_playing {
             self.stop_playback(cx);
@@ -6917,10 +8767,7 @@ impl EditorWindow {
 
     fn open_recording_bundle(&mut self, cx: &mut Context<Self>) {
         self.set_selection(None, cx);
-        crate::library::open_recording_folder(
-            &self.project_path,
-            crate::library::RecordingMode::Studio,
-        );
+        crate::library::reveal_path(&self.project_path, cx);
     }
 
     fn delete_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -6938,11 +8785,9 @@ impl EditorWindow {
             .as_ref()
             .is_some_and(|export| export.phase.is_busy())
         {
-            Some(
-                "Wait for the export or its cancellation to finish before closing or deleting this recording.",
-            )
+            Some(tr::editor::window::busy::export())
         } else if self.clips.is_importing() {
-            Some("Wait for the clip import to finish before closing or deleting this recording.")
+            Some(tr::editor::window::busy::clip_import())
         } else {
             None
         }
@@ -6951,7 +8796,7 @@ impl EditorWindow {
     pub(crate) fn deletion_blocked_reason(&self) -> Option<&'static str> {
         self.busy_reason().or((self.instance.is_none()
             && !matches!(self.state, LoadState::Failed(_)))
-        .then_some("Wait for the recording to finish opening before deleting it."))
+        .then(tr::editor::window::busy::opening))
     }
 
     pub(crate) fn prepare_for_deletion(
@@ -6964,7 +8809,7 @@ impl EditorWindow {
         self.pending_save
             .borrow_mut()
             .try_flush()
-            .map_err(|error| format!("Could not save the recording before deleting it: {error}"))?;
+            .map_err(tr::editor::window::busy::save_before_delete_failed)?;
         self.save_task = None;
         self.stop_playback(cx);
         self.export = None;
@@ -7051,17 +8896,35 @@ impl EditorWindow {
         self.apply_project_preset(next, window, cx);
     }
 
+    /// An automation's Apply preset. The preset is on disk when this returns,
+    /// not 250 ms later, because the rule's next action (an Export, say)
+    /// reads the project from disk straight away.
+    pub(crate) fn apply_preset_config(
+        &mut self,
+        config: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !self.project_ready() {
+            return Err(crate::automation::EDITOR_LOADING.to_string());
+        }
+        let next = crate::presets::apply_preset(config, &self.project)
+            .ok_or_else(|| "The preset could not be read".to_string())?;
+        self.apply_project_preset(next, window, cx);
+        self.pending_save
+            .borrow_mut()
+            .try_flush()
+            .map_err(|error| tr::editor::window::save_failed(self.project_path.display(), error))
+    }
+
     /// The built-in Default row: Cap's own look, with this project's timeline
     /// and clips kept.
     fn apply_default_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = crate::presets::default_project_config();
-        next.timeline = self.project.timeline.clone();
-        next.overlay_order = self.project.overlay_order.clone();
-        next.clips = self.project.clips.clone();
+        let next = crate::presets::default_project_config(&self.project);
         self.apply_project_preset(next, window, cx);
     }
 
-    fn apply_project_preset(
+    pub(crate) fn apply_project_preset(
         &mut self,
         next: ProjectConfiguration,
         window: &mut Window,
@@ -7158,6 +9021,11 @@ impl EditorWindow {
                     tracing::warn!("the presets store could not be written");
                 }
             }
+            PresetDialog::Style(dialog) => {
+                if !self.commit_style_dialog(dialog, &name, window, cx) {
+                    return;
+                }
+            }
         }
         self.preset_dialog = None;
         let focus = self.focus.clone();
@@ -7169,7 +9037,7 @@ impl EditorWindow {
         timeline::scene_available(&self.project, self.has_camera)
     }
 
-    fn toggle_track(
+    pub(crate) fn toggle_track(
         &mut self,
         kind: TrackKind,
         next: bool,
@@ -7261,6 +9129,7 @@ impl EditorWindow {
             TrackKind::Text | TrackKind::Mask => {
                 self.add_overlay_segment(kind, window, cx);
             }
+            TrackKind::Shape => self.add_shape_at_playhead(window, cx),
             _ => {}
         }
         cx.notify();
@@ -7293,6 +9162,10 @@ impl EditorWindow {
                 .tracks
                 .mask
                 .max(edits::used_lane_count(&timeline.mask_segments)),
+            TrackKind::Shape => self
+                .tracks
+                .shape
+                .max(edits::used_lane_count(&timeline.shape_segments)),
             _ => return,
         };
 
@@ -7312,6 +9185,15 @@ impl EditorWindow {
                 TrackKind::Mask => {
                     let lane_segments: Vec<_> = timeline
                         .mask_segments
+                        .iter()
+                        .filter(|segment| segment.track == index)
+                        .cloned()
+                        .collect();
+                    edits::place_segment_at_time(&lane_segments, time, length, total)
+                }
+                TrackKind::Shape => {
+                    let lane_segments: Vec<_> = timeline
+                        .shape_segments
                         .iter()
                         .filter(|segment| segment.track == index)
                         .cloned()
@@ -7338,6 +9220,7 @@ impl EditorWindow {
             match kind {
                 TrackKind::Text => self.tracks.text += 1,
                 TrackKind::Mask => self.tracks.mask += 1,
+                TrackKind::Shape => self.tracks.shape += 1,
                 _ => {}
             }
             self.rebuild_timeline();
@@ -7354,17 +9237,31 @@ impl EditorWindow {
         } else {
             self.tracks.mask
         };
+        self.tracks.shape = if kind == TrackKind::Shape {
+            lane_count.max(lane + 1)
+        } else {
+            self.tracks.shape
+        };
 
+        let new_shape =
+            (kind == TrackKind::Shape).then(|| self.new_shape_segment(start, end, lane));
+        let reveal = new_shape
+            .as_ref()
+            .map(|shape| (shape.animation_in_duration, shape.animation_out_duration));
         let inserted = self.edit(
             |timeline| {
                 let index = match kind {
+                    TrackKind::Shape => match new_shape {
+                        Some(shape) => edits::insert_shape_segment(timeline, shape),
+                        None => return false,
+                    },
                     TrackKind::Text => edits::insert_text_segment(
                         timeline,
-                        edits::default_text_segment(start, end, lane),
+                        crate::style_presets::new_text_segment(start, end, lane),
                     ),
                     TrackKind::Mask => edits::insert_mask_segment(
                         timeline,
-                        edits::default_mask_segment(start, end, lane),
+                        crate::style_presets::new_mask_segment(start, end, lane),
                     ),
                     _ => return false,
                 };
@@ -7400,11 +9297,29 @@ impl EditorWindow {
                         .rposition(|segment| segment.start == start && segment.track == lane)
                 })
                 .unwrap_or(0),
+            TrackKind::Shape => self
+                .project
+                .timeline
+                .as_ref()
+                .and_then(|timeline| {
+                    timeline
+                        .shape_segments
+                        .iter()
+                        .rposition(|segment| segment.start == start && segment.track == lane)
+                })
+                .unwrap_or(0),
             _ => 0,
         };
         self.set_selection(Some(Selection::single(kind, index)), cx);
-        let pad = 0.15_f64.min(length / 4.0);
-        let target = time.max(start + pad).min(end - pad);
+        let target = match reveal {
+            Some((animation_in, animation_out)) => {
+                crate::editor_shapes::reveal_time(time, start, end, animation_in, animation_out)
+            }
+            None => {
+                let pad = 0.15_f64.min(length / 4.0);
+                time.max(start + pad).min(end - pad)
+            }
+        };
         if (target - time).abs() > f64::EPSILON {
             self.seek_to_time(target, cx);
         }
@@ -7436,12 +9351,7 @@ impl EditorWindow {
             |timeline| {
                 index = edits::insert_style_segment(
                     timeline,
-                    cap_project::StyleSegment {
-                        start,
-                        end,
-                        track: lane,
-                        ..Default::default()
-                    },
+                    crate::style_presets::new_style_segment(start, end, lane),
                 );
                 true
             },
@@ -7528,14 +9438,20 @@ impl EditorWindow {
         cx.spawn_in(window, async move |this, cx| {
             #[cfg(target_os = "linux")]
             let source = crate::platform::open_file_panel_async(
-                &[("Images", crate::import::OVERLAY_IMAGE_EXTENSIONS)],
+                &[(
+                    tr::editor::window::image::filter(),
+                    crate::import::OVERLAY_IMAGE_EXTENSIONS,
+                )],
                 None,
                 cx,
             )
             .await;
             #[cfg(not(target_os = "linux"))]
             let source = crate::import::pick_import_file(
-                &[("Images", crate::import::OVERLAY_IMAGE_EXTENSIONS)],
+                &[(
+                    tr::editor::window::image::filter(),
+                    crate::import::OVERLAY_IMAGE_EXTENSIONS,
+                )],
                 cx,
             )
             .await;
@@ -7558,14 +9474,23 @@ impl EditorWindow {
                 match imported {
                     Some(Ok(imported)) => {
                         if let Some((index, fingerprint)) = replace {
-                            if edits::replace_image_asset(&mut this.project, index, &fingerprint, imported.path, imported.name) {
+                            if edits::replace_image_asset(
+                                &mut this.project,
+                                index,
+                                &fingerprint,
+                                imported.path,
+                                imported.name,
+                            ) {
                                 this.project_changed(window, cx);
                                 this.refresh_image_asset_status();
                             } else {
-                                this.sidebar.image_import_error = Some("This image changed while choosing a replacement. Select it and try again.".into());
+                                this.sidebar.image_import_error =
+                                    Some(tr::editor::window::image::changed().into());
                                 cx.notify();
                             }
-                        } else { this.commit_image_import(lane, time, imported, window, cx); }
+                        } else {
+                            this.commit_image_import(lane, time, imported, window, cx);
+                        }
                     }
                     Some(Err(error)) => {
                         this.sidebar.image_import_error = Some(error);
@@ -7589,27 +9514,21 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) {
         if !edits::ensure_timeline(&mut self.project, &self.clip_display_durations) {
-            self.sidebar.image_import_error = Some(
-                "The recording is no longer available for this image. Please reopen the project."
-                    .into(),
-            );
+            self.sidebar.image_import_error =
+                Some(tr::editor::window::image::recording_unavailable().into());
             cx.notify();
             return;
         }
         let total = self.total_duration();
         if total <= 0.0 {
-            self.sidebar.image_import_error = Some(
-                "The recording is no longer available for this image. Please reopen the project."
-                    .into(),
-            );
+            self.sidebar.image_import_error =
+                Some(tr::editor::window::image::recording_unavailable().into());
             cx.notify();
             return;
         }
         let Some(timeline) = self.project.timeline.as_ref() else {
-            self.sidebar.image_import_error = Some(
-                "The recording is no longer available for this image. Please reopen the project."
-                    .into(),
-            );
+            self.sidebar.image_import_error =
+                Some(tr::editor::window::image::recording_unavailable().into());
             cx.notify();
             return;
         };
@@ -7755,7 +9674,8 @@ impl EditorWindow {
     ) {
         let focus = self.focus_handle_for_menu();
         window.focus(&focus, cx);
-        let menu = clip_menu_placement(index, origin, window.viewport_size());
+        self.text_menu = None;
+        let menu = clip_menu_placement(index, origin, window.viewport_size(), CLIP_MENU_WIDTH);
         tracing::info!(
             index,
             left = f32::from(menu.left),
@@ -7781,6 +9701,7 @@ impl EditorWindow {
             "keyboard" => TrackKind::Keyboard,
             "text" => TrackKind::Text,
             "mask" => TrackKind::Mask,
+            "shape" => TrackKind::Shape,
             "audio" => TrackKind::Audio,
             "scene" => TrackKind::Scene,
             "3d" => TrackKind::ThreeD,
@@ -7832,10 +9753,26 @@ impl EditorWindow {
         self.open_clip_menu_at(index, origin, window, cx);
     }
 
+    /// A click on a card in the panel's Clips tab: select that clip on the
+    /// timeline and move the playhead to its first frame, scrolling the strip
+    /// when the clip starts outside the visible window.
+    pub(crate) fn select_clip_from_panel(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(start) = self.timeline.clips.get(index).map(|clip| clip.start) else {
+            return;
+        };
+        self.set_selection(Some(Selection::single(TrackKind::Clip, index)), cx);
+        let Transform { zoom, position } = self.view.transform;
+        if start < position || start > position + zoom * 0.9 {
+            let total = self.total_duration();
+            self.view.transform.set_position(start - zoom * 0.1, total);
+        }
+        self.seek_to_time(start, cx);
+        cx.notify();
+    }
+
     /// `onContextMenu` on a clip's `SegmentRoot` (`TL/ClipTrack.tsx`): select
     /// the clip unless it is already part of the selection, then open its
-    /// menu at the pointer. Other tracks have no context menu, and split mode
-    /// keeps every press for the cut.
+    /// menu at the pointer. Split mode keeps every press for the cut.
     fn track_context_menu(
         &mut self,
         kind: TrackKind,
@@ -7844,7 +9781,10 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if kind != TrackKind::Clip || self.split_mode || self.transport.is_none() {
+        if !matches!(kind, TrackKind::Clip | TrackKind::Text)
+            || self.split_mode
+            || self.transport.is_none()
+        {
             return;
         }
         let viewport_width: f32 = window.viewport_size().width.into();
@@ -7861,13 +9801,249 @@ impl EditorWindow {
             return;
         };
         cx.stop_propagation();
-        let already_selected = self.selection.as_ref().is_some_and(|selection| {
-            selection.track == TrackKind::Clip && selection.indices.contains(&index)
-        });
+        let already_selected = self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.contains(kind, index));
         if !already_selected {
-            self.set_selection(Some(Selection::single(TrackKind::Clip, index)), cx);
+            self.set_selection(Some(Selection::single(kind, index)), cx);
         }
-        self.open_clip_menu_at(index, event.position, window, cx);
+        match kind {
+            TrackKind::Clip => self.open_clip_menu_at(index, event.position, window, cx),
+            _ => self.open_text_menu_at(index, event.position, window, cx),
+        }
+    }
+
+    fn open_text_menu_at(
+        &mut self,
+        index: usize,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = self.focus_handle_for_menu();
+        window.focus(&focus, cx);
+        self.clip_speed = None;
+        self.add_track = None;
+        let indices = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.contains(TrackKind::Text, index))
+            .map_or_else(|| vec![index], |selection| selection.indices.clone());
+        self.text_menu = Some(OpenTextMenu {
+            index,
+            indices,
+            placement: clip_menu_placement(index, origin, window.viewport_size(), TEXT_MENU_WIDTH),
+        });
+        cx.notify();
+    }
+
+    fn copy_text_style(&mut self, index: usize) {
+        let segment = self
+            .project
+            .timeline
+            .as_ref()
+            .and_then(|timeline| timeline.text_segments.get(index));
+        let Some(segment) = segment else {
+            return;
+        };
+        self.text_style_clipboard = Some(crate::editor_panels::TextStyle::of(segment));
+        tracing::info!(index, "text style copied");
+    }
+
+    fn paste_text_style(&mut self, indices: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        let Some(style) = self.text_style_clipboard.clone() else {
+            return;
+        };
+        let mut changed = false;
+        self.edit_project("text-paste-style", window, cx, |project| {
+            let Some(timeline) = project.timeline.as_mut() else {
+                return false;
+            };
+            for index in indices {
+                if let Some(segment) = timeline.text_segments.get_mut(*index)
+                    && style.apply_to(segment)
+                {
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            self.note_edit("text-paste-style", Some(TrackKind::Text));
+        }
+    }
+
+    fn render_text_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.text_menu.as_ref()?;
+        let theme = self.theme;
+        let timeline = self.project.timeline.as_ref()?;
+        let segment = timeline.text_segments.get(menu.index)?;
+        let index = menu.index;
+        let indices = menu.indices.clone();
+        let count = indices.len();
+        let can_paste = self.text_style_clipboard.is_some();
+        let title: SharedString = if count > 1 {
+            tr::editor::window::text_menu::segments(count).into()
+        } else {
+            let content = segment.content.trim();
+            if content.is_empty() {
+                tr::editor::window::text_menu::untitled().into()
+            } else {
+                content.to_string().into()
+            }
+        };
+        let summary = crate::editor_clips::format_clip_duration(segment.end - segment.start);
+        let paste_label: &'static str = if count > 1 {
+            tr::editor::window::text_menu::paste_style_all()
+        } else {
+            tr::editor::window::text_menu::paste_style()
+        };
+        let delete_label: &'static str = if count > 1 {
+            tr::editor::window::text_menu::delete_segments()
+        } else {
+            tr::editor::window::text_menu::delete_segment()
+        };
+        let divider = || div().h(px(1.)).bg(Hsla::from(theme.editor.line));
+
+        let mut card = div()
+            .id("text-menu-popover")
+            .absolute()
+            .left(menu.placement.left)
+            .w(px(TEXT_MENU_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(Hsla::from(theme.editor.line))
+            .bg(Hsla::from(theme.editor.card))
+            .p(px(6.))
+            .shadow(theme.editor.pop_shadow())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            );
+        card = match menu.placement.anchor {
+            ClipMenuAnchor::Above { bottom } => card.bottom(bottom),
+            ClipMenuAnchor::Below { top } => card.top(top),
+        };
+
+        let paste_indices = indices.clone();
+        let card = card
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(Hsla::from(theme.editor.text_1))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.5))
+                            .text_color(Hsla::from(theme.editor.text_3))
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        clip_menu_row(
+                            &theme,
+                            "text-menu-copy-style",
+                            "icons/copy.svg",
+                            tr::editor::window::text_menu::copy_style(),
+                            ClipMenuTrailing::None,
+                            true,
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
+                                this.text_menu = None;
+                                this.copy_text_style(index);
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        clip_menu_row(
+                            &theme,
+                            "text-menu-paste-style",
+                            "icons/clipboard-paste.svg",
+                            paste_label,
+                            if can_paste {
+                                ClipMenuTrailing::None
+                            } else {
+                                ClipMenuTrailing::Hint(
+                                    tr::editor::window::text_menu::copy_style_first(),
+                                )
+                            },
+                            can_paste,
+                            false,
+                        )
+                        .when(can_paste, |this| {
+                            this.on_click(cx.listener(move |this, _, window, cx| {
+                                this.text_menu = None;
+                                this.paste_text_style(&paste_indices, window, cx);
+                                cx.notify();
+                            }))
+                        }),
+                    ),
+            )
+            .child(divider())
+            .child(
+                clip_menu_row(
+                    &theme,
+                    "text-menu-delete",
+                    "icons/trash.svg",
+                    delete_label,
+                    ClipMenuTrailing::Kbd("backspace"),
+                    true,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.text_menu = None;
+                    this.delete_selection(window, cx);
+                    cx.notify();
+                })),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .child(
+                    div()
+                        .id("text-menu-backdrop")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.text_menu = None;
+                            cx.notify();
+                        })),
+                )
+                .child(card)
+                .into_any_element(),
+        )
     }
 
     fn set_clip_timescale(
@@ -7902,6 +10078,19 @@ impl EditorWindow {
         }
         self.project_changed(window, cx);
         self.note_edit("clip-volume", Some(TrackKind::Clip));
+    }
+
+    fn open_clip_voice_eq(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.clip_speed = None;
+        if self.sidebar.tab != crate::editor_sidebar::SidebarTab::Audio
+            && let Some(position) = crate::editor_sidebar::SidebarTab::ALL
+                .iter()
+                .position(|tab| *tab == crate::editor_sidebar::SidebarTab::Audio)
+        {
+            self.select_sidebar_tab(position, window, cx);
+        }
+        self.set_selection(Some(Selection::single(TrackKind::Clip, index)), cx);
+        cx.notify();
     }
 
     fn set_clip_muted(
@@ -7953,6 +10142,32 @@ impl EditorWindow {
         }
         self.project_changed(window, cx);
         self.note_edit("clip-hide-cursor", Some(TrackKind::Clip));
+    }
+
+    /// The clip menu's transition chips (`setClipTransition`,
+    /// `TL/ClipTrack.tsx`): a `kind` transition `duration` long on clip
+    /// `index`'s leading boundary, or, with `None`, no transition.
+    pub(crate) fn set_clip_transition(
+        &mut self,
+        index: usize,
+        transition: Option<(cap_project::ClipTransitionType, f64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(timeline) = self.project.timeline.as_mut() else {
+            return;
+        };
+        let changed = match transition {
+            Some((kind, duration)) => {
+                crate::editor_clips::set_clip_transition(timeline, index, kind, duration)
+            }
+            None => crate::editor_clips::drop_clip_transition(timeline, index),
+        };
+        if !changed {
+            return;
+        }
+        self.project_changed(window, cx);
+        self.note_edit("clip-transition", Some(TrackKind::Clip));
     }
 
     fn merge_clip(
@@ -8091,6 +10306,9 @@ impl EditorWindow {
         let muted = edits::clip_is_muted(segment);
         let audio_mode = segment.speed_audio_mode.unwrap_or_default();
         let cursor_hidden = segment.hides_cursor();
+        let voice_eq_active = segment.active_voice_eq().is_some();
+        let voice_eq_summary = crate::editor_voice_eq::voice_eq_summary(segment);
+        let has_microphone = self.summary().is_some_and(|summary| summary.has_microphone);
         let normal_speed = (timescale - 1.0).abs() < f64::EPSILON;
         let title = match self.timeline.clips.get(index).map(|clip| &clip.detail) {
             Some(timeline::SegmentDetail::Clip { name, .. }) => name.clone(),
@@ -8116,6 +10334,9 @@ impl EditorWindow {
         let merge_next =
             edits::clip_merge_blocker(&timeline.segments, index, edits::ClipMergeDirection::Next);
         let can_delete = timeline.segments.len() > 1;
+        let transition = timeline.effective_transition(index);
+        let transition_room = crate::editor_clips::max_transition_duration(timeline, index);
+        let can_transition = transition_room >= cap_project::MIN_CLIP_TRANSITION_DURATION;
         let rename_input = self
             .clips
             .rename_in_progress()
@@ -8123,9 +10344,18 @@ impl EditorWindow {
             .map(|(_, input)| input);
         let speeds = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
         let audio_modes = [
-            (ClipSpeedAudioMode::Mute, "Mute"),
-            (ClipSpeedAudioMode::MaintainPitch, "Keep pitch"),
-            (ClipSpeedAudioMode::MatchSpeed, "Match speed"),
+            (
+                ClipSpeedAudioMode::Mute,
+                tr::editor::window::clip_menu::mute(),
+            ),
+            (
+                ClipSpeedAudioMode::MaintainPitch,
+                tr::editor::window::clip_menu::keep_pitch(),
+            ),
+            (
+                ClipSpeedAudioMode::MatchSpeed,
+                tr::editor::window::clip_menu::match_speed(),
+            ),
         ];
         let chip = |id: SharedString, selected: bool, label: String| {
             div()
@@ -8177,6 +10407,7 @@ impl EditorWindow {
             .bg(Hsla::from(theme.editor.card))
             .p(px(6.))
             .shadow(theme.editor.pop_shadow())
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.stop_propagation()),
@@ -8219,7 +10450,10 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(clip_menu_section(&theme, "SPEED"))
+                    .child(clip_menu_section(
+                        &theme,
+                        tr::editor::window::clip_menu::speed(),
+                    ))
                     .child(chip_row().children(speeds.into_iter().map(|speed| {
                         let selected = (timescale - speed).abs() < 1e-6;
                         chip(
@@ -8239,9 +10473,12 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(clip_menu_section(&theme, "AUDIO"))
+                    .child(clip_menu_section(
+                        &theme,
+                        tr::editor::window::clip_menu::audio(),
+                    ))
                     .child(self.slider_field_disabled(
-                        "Volume",
+                        tr::editor::window::clip_menu::volume(),
                         crate::editor_sidebar::SliderKey::ClipVolume(index),
                         "%",
                         muted,
@@ -8252,8 +10489,8 @@ impl EditorWindow {
                             &theme,
                             "clip-menu-mute",
                             "icons/volume-x.svg",
-                            "Mute clip",
-                            "Silence this clip's audio",
+                            tr::editor::window::clip_menu::mute_clip(),
+                            tr::editor::window::clip_menu::mute_clip_description(),
                             muted,
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -8277,6 +10514,64 @@ impl EditorWindow {
                                 ))
                             }))
                             .into_any_element()
+                    })
+                    .when(has_microphone, |section| {
+                        section.child(
+                            div()
+                                .id("clip-menu-voice-eq")
+                                .h(px(40.))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .rounded(px(8.))
+                                .px(px(8.))
+                                .cursor_pointer()
+                                .hover(|this| this.bg(Hsla::from(theme.editor.ctl_hover)))
+                                .child(
+                                    svg()
+                                        .path("icons/sliders-horizontal.svg")
+                                        .size(px(14.))
+                                        .flex_none()
+                                        .text_color(Hsla::from(if voice_eq_active {
+                                            theme.editor.accent
+                                        } else {
+                                            theme.editor.text_2
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(Hsla::from(theme.editor.text_1))
+                                                .child(tr::editor::window::clip_menu::voice_eq()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(Hsla::from(theme.editor.text_3))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(voice_eq_summary),
+                                        ),
+                                )
+                                .child(
+                                    svg()
+                                        .path("icons/chevron-right.svg")
+                                        .size(px(12.))
+                                        .flex_none()
+                                        .text_color(Hsla::from(theme.editor.text_3)),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_clip_voice_eq(index, window, cx);
+                                })),
+                        )
                     }),
             )
             .child(
@@ -8284,14 +10579,17 @@ impl EditorWindow {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .child(clip_menu_section(&theme, "CURSOR"))
+                    .child(clip_menu_section(
+                        &theme,
+                        tr::editor::window::clip_menu::cursor(),
+                    ))
                     .child(
                         clip_menu_toggle_row(
                             &theme,
                             "clip-menu-hide-cursor",
                             "icons/mouse-pointer-ban.svg",
-                            "Hide cursor",
-                            "Fades out while this clip plays",
+                            tr::editor::window::clip_menu::hide_cursor(),
+                            tr::editor::window::clip_menu::hide_cursor_description(),
                             cursor_hidden,
                         )
                         .on_click(cx.listener(
@@ -8301,6 +10599,38 @@ impl EditorWindow {
                         )),
                     ),
             )
+            .when(index > 0 && can_transition, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(clip_menu_section(
+                            &theme,
+                            tr::editor::window::clip_menu::transition(),
+                        ))
+                        .child(
+                            clip_menu_row(
+                                &theme,
+                                "clip-menu-transition",
+                                "icons/arrow-left-right.svg",
+                                transition.map_or(
+                                    tr::editor::window::clip_menu::transition_none(),
+                                    |current| transitions::transition_label(current.kind),
+                                ),
+                                ClipMenuTrailing::None,
+                                true,
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                move |this, event: &gpui::ClickEvent, window, cx| {
+                                    this.clip_speed = None;
+                                    this.edit_transition_at(index, event.position(), window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
             .child(divider())
             .child(
                 div()
@@ -8312,11 +10642,11 @@ impl EditorWindow {
                             &theme,
                             "clip-menu-split",
                             "icons/scissors.svg",
-                            "Split at playhead",
+                            tr::editor::window::clip_menu::split(),
                             if can_split {
                                 ClipMenuTrailing::Kbd("C")
                             } else {
-                                ClipMenuTrailing::Hint("Move the playhead into this clip")
+                                ClipMenuTrailing::Hint(tr::editor::window::clip_menu::split_hint())
                             },
                             can_split,
                             false,
@@ -8332,7 +10662,7 @@ impl EditorWindow {
                             &theme,
                             "clip-menu-merge-previous",
                             "icons/arrow-left-to-line.svg",
-                            "Merge with previous clip",
+                            tr::editor::window::clip_menu::merge_previous(),
                             merge_previous.map_or(ClipMenuTrailing::None, |blocker| {
                                 ClipMenuTrailing::Hint(blocker.hint())
                             }),
@@ -8355,7 +10685,7 @@ impl EditorWindow {
                             &theme,
                             "clip-menu-merge-next",
                             "icons/arrow-right-to-line.svg",
-                            "Merge with next clip",
+                            tr::editor::window::clip_menu::merge_next(),
                             merge_next.map_or(ClipMenuTrailing::None, |blocker| {
                                 ClipMenuTrailing::Hint(blocker.hint())
                             }),
@@ -8381,7 +10711,7 @@ impl EditorWindow {
                             &theme,
                             "clip-menu-rename-row",
                             "icons/pencil.svg",
-                            "Rename clip",
+                            tr::editor::window::clip_menu::rename(),
                             ClipMenuTrailing::None,
                             true,
                             false,
@@ -8398,11 +10728,11 @@ impl EditorWindow {
                     &theme,
                     "clip-menu-delete",
                     "icons/trash.svg",
-                    "Delete clip",
+                    tr::editor::window::clip_menu::delete(),
                     if can_delete {
                         ClipMenuTrailing::Kbd("backspace")
                     } else {
-                        ClipMenuTrailing::Hint("Can't delete the only clip")
+                        ClipMenuTrailing::Hint(tr::editor::window::clip_menu::delete_only_clip())
                     },
                     can_delete,
                     true,
@@ -8444,16 +10774,16 @@ impl EditorWindow {
         let theme = self.theme;
         let scene_available = self.scene_available();
         let hint: SharedString = match menu.hovered {
-            None => "Choose a track to add to your timeline.".into(),
+            None => tr::editor::window::add_track::hint().into(),
             Some(kind) => {
                 if kind == TrackKind::Scene && !scene_available {
                     kind.picker_unavailable().into()
                 } else if kind == TrackKind::ThreeD && self.tracks.is_active(kind) {
                     // The 3D tile only shows and hides the lane; the shots on
                     // it survive either way.
-                    "Hide the 3D track.".into()
+                    tr::editor::window::add_track::hide_3d().into()
                 } else if !kind.supports_multiple() && self.tracks.is_active(kind) {
-                    format!("Remove the {} track.", kind.picker_label()).into()
+                    kind.picker_remove().into()
                 } else {
                     kind.picker_description().into()
                 }
@@ -8698,12 +11028,12 @@ impl EditorWindow {
     fn render_presets_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let menu = self.presets_menu.as_ref()?;
         let theme = self.theme;
-        let store = menu.store.clone();
+        let store = &menu.store;
         let submenu = menu.submenu;
 
         let mut rows: Vec<gpui::AnyElement> = vec![self.render_preset_row(
             PresetRow::Default,
-            "Default".into(),
+            tr::editor::window::presets::default().into(),
             store.default.is_none(),
             cx,
         )];
@@ -8716,7 +11046,7 @@ impl EditorWindow {
                     .h(px(32.))
                     .text_size(px(12.))
                     .text_color(Hsla::from(theme.editor.text_3))
-                    .child("No saved presets")
+                    .child(tr::editor::window::presets::none_saved())
                     .into_any_element(),
             );
         } else {
@@ -8796,7 +11126,11 @@ impl EditorWindow {
                                         .hover(|this| this.bg(Hsla::from(theme.editor.ctl_hover)))
                                         .text_size(px(14.))
                                         .text_color(Hsla::from(theme.editor.text_1))
-                                        .child(div().flex_1().child("Create new preset"))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(tr::editor::window::presets::create_new()),
+                                        )
                                         .child(
                                             svg()
                                                 .path("icons/circle-plus.svg")
@@ -8864,7 +11198,7 @@ impl EditorWindow {
                         .text_size(px(11.))
                         .bg(Hsla::from(theme.editor.ctl))
                         .text_color(Hsla::from(theme.editor.text_2))
-                        .child("Default"),
+                        .child(tr::editor::window::presets::default_badge()),
                 )
             })
             .child(
@@ -8958,20 +11292,26 @@ impl EditorWindow {
             .bg(Hsla::from(theme.editor.card))
             .shadow(theme.editor.pop_shadow())
             .child(
-                menu_row("preset-apply".into(), "Apply", false).on_click(cx.listener(
-                    move |this, _, window, cx| match row {
-                        PresetRow::Default => this.apply_default_preset(window, cx),
-                        PresetRow::Saved(index) => this.apply_preset_at(index, window, cx),
-                    },
-                )),
+                menu_row(
+                    "preset-apply".into(),
+                    tr::editor::window::presets::apply(),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| match row {
+                    PresetRow::Default => this.apply_default_preset(window, cx),
+                    PresetRow::Saved(index) => this.apply_preset_at(index, window, cx),
+                })),
             )
             .when(row == PresetRow::Default, |this| {
                 this.child(
-                    menu_row("preset-clear-default".into(), "Set as default", false).on_click(
-                        cx.listener(move |this, _, _window, cx| {
-                            this.mutate_presets(cx, |store| store.clear_default());
-                        }),
-                    ),
+                    menu_row(
+                        "preset-clear-default".into(),
+                        tr::editor::window::presets::set_default(),
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.mutate_presets(cx, |store| store.clear_default());
+                    })),
                 )
             })
             .when_some(
@@ -8981,29 +11321,49 @@ impl EditorWindow {
                 },
                 |this, index| {
                     this.child(
-                        menu_row("preset-save".into(), "Save settings to preset", false).on_click(
-                            cx.listener(move |this, _, _window, cx| {
+                        menu_row(
+                            "preset-save".into(),
+                            tr::editor::window::presets::save_settings(),
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
                                 let config = crate::presets::preset_config(&this.project);
                                 this.mutate_presets(cx, |store| store.save_to(index, config));
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .child(
-                        menu_row("preset-default".into(), "Set as default", false).on_click(
-                            cx.listener(move |this, _, _window, cx| {
+                        menu_row(
+                            "preset-default".into(),
+                            tr::editor::window::presets::set_default(),
+                            false,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, _window, cx| {
                                 this.mutate_presets(cx, |store| store.set_default(index));
-                            }),
-                        ),
+                            },
+                        )),
                     )
                     .child(
-                        menu_row("preset-rename".into(), "Rename", false).on_click(cx.listener(
+                        menu_row(
+                            "preset-rename".into(),
+                            tr::editor::window::presets::rename(),
+                            false,
+                        )
+                        .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.open_preset_dialog(PresetDialog::Rename { index }, window, cx);
                             },
                         )),
                     )
                     .child(
-                        menu_row("preset-delete".into(), "Delete", true).on_click(cx.listener(
+                        menu_row(
+                            "preset-delete".into(),
+                            tr::editor::window::presets::delete(),
+                            true,
+                        )
+                        .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.open_preset_dialog(PresetDialog::Delete { index }, window, cx);
                             },
@@ -9020,24 +11380,51 @@ impl EditorWindow {
         let dialog = self.preset_dialog?;
         let theme = self.theme;
 
+        self.preset_name_input.update(cx, |input, _| {
+            input.set_placeholder(tr::editor::window::presets::name_placeholder())
+        });
+        let style_parts = match dialog {
+            PresetDialog::Style(style) => Some(self.style_dialog_parts(style, cx)),
+            _ => None,
+        };
         let (title, primary, danger) = match dialog {
-            PresetDialog::Create { .. } => ("Create Preset", "Create", false),
-            PresetDialog::Rename { .. } => ("Rename Preset", "Rename", false),
-            PresetDialog::Delete { .. } => ("Delete Preset", "Delete", true),
+            PresetDialog::Style(_) => style_parts
+                .as_ref()
+                .map(|(title, primary, danger, _)| (*title, *primary, *danger))
+                .unwrap_or_default(),
+            PresetDialog::Create { .. } => (
+                tr::editor::window::presets::create_title(),
+                tr::editor::window::presets::create(),
+                false,
+            ),
+            PresetDialog::Rename { .. } => (
+                tr::editor::window::presets::rename_title(),
+                tr::editor::window::presets::rename(),
+                false,
+            ),
+            PresetDialog::Delete { .. } => (
+                tr::editor::window::presets::delete_title(),
+                tr::editor::window::presets::delete(),
+                true,
+            ),
         };
 
         let body: gpui::AnyElement = match dialog {
+            PresetDialog::Style(_) => style_parts
+                .map(|(_, _, _, body)| body)
+                .unwrap_or_else(|| div().into_any_element()),
             PresetDialog::Delete { index } => div()
                 .text_size(px(14.))
                 .text_color(Hsla::from(theme.editor.text_2))
-                .child(SharedString::from(format!(
-                    "Are you sure you want to delete \"{}\"?",
-                    crate::presets::PresetsStore::load()
-                        .presets
-                        .get(index)
-                        .map(|entry| entry.name.clone())
-                        .unwrap_or_default()
-                )))
+                .child(SharedString::from(
+                    tr::editor::window::presets::delete_confirm(
+                        crate::presets::PresetsStore::load()
+                            .presets
+                            .get(index)
+                            .map(|entry| entry.name.clone())
+                            .unwrap_or_default(),
+                    ),
+                ))
                 .into_any_element(),
             PresetDialog::Create { default } => div()
                 .flex()
@@ -9060,7 +11447,7 @@ impl EditorWindow {
                             div()
                                 .text_size(px(14.))
                                 .text_color(Hsla::from(theme.editor.text_1))
-                                .child("Set as default"),
+                                .child(tr::editor::window::presets::set_default()),
                         )
                         .child(
                             ui::Toggle::plain(&theme, "preset-default", default)
@@ -9108,6 +11495,8 @@ impl EditorWindow {
                 )
                 .child(
                     div()
+                        .debug_selector(|| "preset-dialog".into())
+                        .occlude()
                         .w(px(400.))
                         .flex()
                         .flex_col()
@@ -9144,7 +11533,7 @@ impl EditorWindow {
                                         ui::ButtonVariant::Gray,
                                         ui::ButtonSize::Md,
                                     )
-                                    .label("Cancel")
+                                    .label(tr::common::cancel())
                                     .on_click(cx.listener(
                                         |this, _, _window, cx| {
                                             this.preset_dialog = None;
@@ -9252,16 +11641,10 @@ impl EditorWindow {
     fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let name_focused = self.name_input.read(cx).focus_handle().is_focused(window);
-        let has_captions = self.project.captions.as_ref().is_some_and(|captions| {
-            captions
-                .segments
-                .iter()
-                .any(|segment| !segment.words.is_empty())
-        });
         let compact = compact_header_controls(
             f32::from(window.viewport_size().width),
             cfg!(target_os = "windows"),
-            has_captions,
+            true,
         );
 
         let drag_area = |area: gpui::Div| {
@@ -9352,7 +11735,7 @@ impl EditorWindow {
                     .child(
                         ui::EditorButton::plain(&theme, "open-recording-bundle")
                             .left_icon("icons/folder.svg")
-                            .tooltip(&theme, "Open recording bundle")
+                            .tooltip(&theme, tr::editor::window::header::open_bundle())
                             .disabled(!self.visual_ready())
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.open_recording_bundle(cx);
@@ -9361,7 +11744,7 @@ impl EditorWindow {
                     .child(
                         ui::EditorButton::plain(&theme, "delete-recording")
                             .left_icon("icons/trash.svg")
-                            .tooltip(&theme, "Delete recording")
+                            .tooltip(&theme, tr::editor::window::header::delete_recording())
                             .disabled(!self.visual_ready())
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.delete_recording(window, cx);
@@ -9384,21 +11767,16 @@ impl EditorWindow {
                     .child(
                         ui::EditorButton::plain(&theme, "presets")
                             .left_icon("icons/presets.svg")
-                            .when(!compact, |button| button.label("Presets"))
-                            .tooltip(&theme, "Presets")
+                            .when(!compact, |button| {
+                                button.label(tr::editor::window::header::presets())
+                            })
+                            .tooltip(&theme, tr::editor::window::header::presets())
                             .disabled(!self.project_ready())
                             .right_icon("icons/chevron-down.svg")
                             .pressed(self.presets_menu.is_some())
                             .on_open(cx.listener(|this, bounds: &Bounds<Pixels>, window, cx| {
                                 this.open_presets_menu(bounds.bottom_left(), window, cx);
                             })),
-                    )
-                    .child(self.render_clips_pill(compact, cx))
-                    // `<Show when={hasTranscript()}>`: the button only exists
-                    // once a transcript with words does.
-                    .children(
-                        has_captions
-                            .then(|| self.header_pill("icons/captions.svg", "Captions", compact)),
                     )
                     .child(div().w(px(6.)).flex_none())
                     .when(self.sharing.is_some(), |group| {
@@ -9436,22 +11814,6 @@ impl EditorWindow {
             .mx(px(6.))
             .flex_none()
             .bg(Hsla::from(self.theme.editor.line_strong))
-    }
-
-    /// The Captions toggle. Inert -- the transcript layout mode does not exist
-    /// yet. Clips has its own live button (`crate::editor_clips`).
-    fn header_pill(
-        &self,
-        icon: &'static str,
-        label: &'static str,
-        compact: bool,
-    ) -> impl IntoElement {
-        let theme = self.theme;
-        ui::EditorButton::plain(&theme, "editor-captions-pill")
-            .left_icon(icon)
-            .when(!compact, |button| button.label(label))
-            .tooltip(&theme, label)
-            .disabled(true)
     }
 
     /// The Export button: the one primary control in the editor, a vertical
@@ -9515,7 +11877,7 @@ impl EditorWindow {
                     .flex_shrink_0()
                     .text_color(gpui::white()),
             )
-            .child("Export")
+            .child(tr::editor::window::header::export())
             .when(self.project_ready(), |button| {
                 button.on_click(cx.listener(|this, _, window, cx| {
                     if this.project_ready() {
@@ -9605,14 +11967,11 @@ impl EditorWindow {
 
     fn render_preparing_sidebar(&self, animated: bool) -> gpui::AnyElement {
         let theme = self.theme;
+        // The panel card around it is the root's; this is only its body.
         div()
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(self.card_line())
-            .bg(self.panel_bg())
             .overflow_hidden()
             .child(
                 div()
@@ -9621,7 +11980,7 @@ impl EditorWindow {
                     .items_center()
                     .justify_between()
                     .px(px(10.))
-                    .h(px(44.))
+                    .h(px(SIDEBAR_TAB_BAR_HEIGHT))
                     .flex_none()
                     .children(
                         crate::editor_sidebar::SidebarTab::ALL
@@ -9650,7 +12009,7 @@ impl EditorWindow {
     /// preview-resolution control on the right.
     fn render_player_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let narrow = editor_player_width(f32::from(window.viewport_size().width)) < 560.;
+        let narrow = self.player_width(f32::from(window.viewport_size().width)) < 560.;
         div()
             .w_full()
             .h_full()
@@ -9675,7 +12034,7 @@ impl EditorWindow {
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(Hsla::from(theme.editor.text_2))
-                            .child("Preview"),
+                            .child(tr::editor::window::preview::label()),
                     )
                     .child(self.render_preview_quality(cx)),
             )
@@ -9702,7 +12061,7 @@ impl EditorWindow {
                                 .as_ref(),
                         ))
                     })
-                    .tooltip(&theme, "Aspect Ratio")
+                    .tooltip(&theme, tr::editor::window::aspect::tooltip())
                     .disabled(!self.project_ready())
                     .pressed(
                         self.toolbar_menu
@@ -9719,8 +12078,8 @@ impl EditorWindow {
                 ui::EditorButton::plain(&theme, "crop")
                     .text(&theme)
                     .left_icon("icons/crop.svg")
-                    .when(!narrow, |button| button.label("Crop"))
-                    .tooltip(&theme, "Crop Video")
+                    .when(!narrow, |button| button.label(tr::editor::window::crop()))
+                    .tooltip(&theme, tr::editor::window::crop_tooltip())
                     .disabled(!self.project_ready())
                     .pressed(self.crop.is_some())
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -9728,6 +12087,7 @@ impl EditorWindow {
                     })),
             )
             .child(self.render_frame_button(narrow, cx))
+            .child(self.render_shape_tool_button(narrow, cx))
     }
 
     /// The preview-resolution control: a segmented `Full | Half | Quarter`.
@@ -9779,7 +12139,17 @@ impl EditorWindow {
                                 .hover(|style| style.bg(Hsla::from(editor.ctl_hover)))
                         }
                     })
-                    .child(quality.label())
+                    .child(match quality {
+                        crate::store::EditorPreviewQuality::Quarter => {
+                            tr::editor::window::preview::quarter()
+                        }
+                        crate::store::EditorPreviewQuality::Half => {
+                            tr::editor::window::preview::half()
+                        }
+                        crate::store::EditorPreviewQuality::Full => {
+                            tr::editor::window::preview::full()
+                        }
+                    })
                     .when(self.project_ready(), |button| {
                         button.on_click(cx.listener(move |this, _, _window, cx| {
                             this.set_preview_quality(quality, cx);
@@ -9799,8 +12169,11 @@ impl EditorWindow {
     /// the sprite atlas.
     fn render_preview_canvas(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
+        let audio_card =
+            self.project_ready() && self.is_audio_only() && !self.audio_visuals_enabled();
         let body = match (&self.state, self.latest_frame.is_some()) {
             (LoadState::Failed(message), _) => self.render_error_state(message).into_any_element(),
+            _ if audio_card => self.render_audio_card(cx),
             (_, true) => loading::reveal(
                 "editor-preview-ready",
                 self.preview
@@ -9812,16 +12185,22 @@ impl EditorWindow {
         };
 
         div()
+            .debug_selector(|| "editor-preview-canvas".into())
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .bg(Hsla::from(theme.editor.card))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    this.focus_root(window, cx);
+                }
+            }))
             .child(body)
             // `CanvasElementsOverlay` + `SnapGuidesOverlay`
             // (`Player.tsx:636-643`), both mounted inside the letterbox
             // wrapper and only while a frame exists.
-            .children(if self.project_ready() {
+            .children(if self.project_ready() && !audio_card {
                 self.render_canvas_overlay(cx)
             } else {
                 None
@@ -9852,7 +12231,7 @@ impl EditorWindow {
                     .text_size(px(15.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(Hsla::from(theme.editor.text_1))
-                    .child("This recording could not be opened"),
+                    .child(tr::editor::window::open::failed()),
             )
             .child(
                 div()
@@ -9881,9 +12260,9 @@ impl EditorWindow {
     ) -> impl IntoElement {
         let theme = self.theme;
         let (label, key) = if factor > 1. {
-            ("Zoom out", "-")
+            (tr::editor::window::transport::zoom_out(), "-")
         } else {
-            ("Zoom in", "+")
+            (tr::editor::window::transport::zoom_in(), "+")
         };
         let modifier = if cfg!(target_os = "macos") {
             "meta"
@@ -9947,7 +12326,7 @@ impl EditorWindow {
     fn render_transport(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let editor = theme.editor;
-        let player_width = editor_player_width(f32::from(window.viewport_size().width));
+        let player_width = self.player_width(f32::from(window.viewport_size().width));
         let compact = player_width < 760.;
         let narrow = player_width < 620.;
         let total = self.total_duration();
@@ -10002,26 +12381,35 @@ impl EditorWindow {
                     .flex_row()
                     .items_center()
                     .flex_none()
-                    .text_size(px(13.))
-                    .when(narrow, |clock| clock.text_size(px(12.)))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(Hsla::from(editor.text_1))
-                            .child(timeline::format_time(current)),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_none()
+                            .text_size(px(13.))
+                            .when(narrow, |clock| clock.text_size(px(12.)))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Hsla::from(editor.text_1))
+                                    .child(timeline::format_time(current)),
+                            )
+                            .children((!narrow).then(|| {
+                                div().text_color(Hsla::from(editor.text_3)).child(
+                                    SharedString::from(format!(
+                                        " / {}",
+                                        if total > 0.0 {
+                                            timeline::format_time(total)
+                                        } else {
+                                            "--:--".into()
+                                        }
+                                    )),
+                                )
+                            })),
                     )
-                    .children((!narrow).then(|| {
-                        div()
-                            .text_color(Hsla::from(editor.text_3))
-                            .child(SharedString::from(format!(
-                                " / {}",
-                                if total > 0.0 {
-                                    timeline::format_time(total)
-                                } else {
-                                    "--:--".into()
-                                }
-                            )))
-                    })),
+                    .child(self.render_preview_enhance(player_width >= 920., cx)),
             )
             .child(
                 div()
@@ -10039,6 +12427,9 @@ impl EditorWindow {
                             .justify_center()
                             .gap(px(14.))
                             .when(!live, |this| this.opacity(0.5))
+                            .when(!narrow, |this| {
+                                this.child(div().w(px(PREVIEW_SPEED_BUTTON_WIDTH)).flex_none())
+                            })
                             .child(skip(
                                 "transport-prev",
                                 "icons/prev.svg",
@@ -10052,9 +12443,12 @@ impl EditorWindow {
                                     .flex()
                                     .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
                                     .tooltip(move |_window, cx| {
-                                        ui::Tooltip::new(&theme, "Play/Pause video")
-                                            .keys(["Space"])
-                                            .view(cx)
+                                        ui::Tooltip::new(
+                                            &theme,
+                                            tr::editor::window::transport::play_pause(),
+                                        )
+                                        .keys(["Space"])
+                                        .view(cx)
                                     })
                                     .child(
                                         ui::IconButton::new("transport-play", icon)
@@ -10077,7 +12471,8 @@ impl EditorWindow {
                                 "transport-next",
                                 "icons/next.svg",
                                 Box::new(cx.listener(|this, _, _window, cx| this.jump_to_end(cx))),
-                            )),
+                            ))
+                            .child(self.render_preview_speed(cx)),
                     ),
             )
             .child(
@@ -10088,15 +12483,20 @@ impl EditorWindow {
                     .gap(px(2.))
                     .justify_end()
                     .items_center()
+                    .child(self.render_markers_button(compact, cx))
+                    .child(self.header_divider())
                     // The split toggle (`Player.tsx:409-427`).
                     .child(
                         div()
                             .id("transport-split-tooltip")
                             .tooltip_show_delay(crate::ui::TOOLTIP_SHOW_DELAY)
                             .tooltip(move |_, cx| {
-                                ui::Tooltip::new(&theme, "Click a segment to split. Esc to finish.")
-                                    .keys(["S"])
-                                    .view(cx)
+                                ui::Tooltip::new(
+                                    &theme,
+                                    tr::editor::window::transport::split_tooltip(),
+                                )
+                                .keys(["S"])
+                                .view(cx)
                             })
                             .child(
                                 ui::Button::plain(
@@ -10111,9 +12511,9 @@ impl EditorWindow {
                                 )
                                 .icon("icons/scissors.svg")
                                 .label(if self.split_mode {
-                                    "Done splitting"
+                                    tr::editor::window::transport::done_splitting()
                                 } else {
-                                    "Split"
+                                    tr::editor::window::transport::split()
                                 })
                                 .radius(px(7.))
                                 .disabled(!self.project_ready())
@@ -10165,6 +12565,163 @@ impl EditorWindow {
             )
     }
 
+    /// The Enhance toggle and, while it is on, Compare: hold it to see the
+    /// paused frame without enhancement.
+    fn render_preview_enhance(&self, labels: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let ready = self.project_ready();
+        let enhance = ui::Button::plain(
+            &theme,
+            "transport-enhance",
+            if self.preview_enhance {
+                ui::ButtonVariant::Primary
+            } else {
+                ui::ButtonVariant::Gray
+            },
+            ui::ButtonSize::Sm,
+        )
+        .icon("icons/scan-text.svg")
+        .when(labels, |button| {
+            button.label(tr::editor::window::transport::enhance())
+        })
+        .radius(px(7.))
+        .disabled(!ready)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_preview_enhance(window, cx);
+        }));
+        let comparing = self.preview_comparing;
+        let can_compare = ready && !self.playing;
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .id("transport-enhance-tooltip")
+                    .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
+                    .tooltip(move |_, cx| {
+                        ui::Tooltip::new(&theme, tr::editor::window::transport::enhance_tooltip())
+                            .view(cx)
+                    })
+                    .child(enhance),
+            )
+            .children(self.preview_enhance.then(|| {
+                div()
+                    .id("transport-compare")
+                    .tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
+                    .tooltip(move |_, cx| {
+                        ui::Tooltip::new(&theme, tr::editor::window::transport::compare_tooltip())
+                            .view(cx)
+                    })
+                    .when(can_compare, |this| {
+                        this.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                                this.set_preview_comparing(true, cx);
+                            }),
+                        )
+                    })
+                    // Release always ends Compare, even once playback has
+                    // disabled the button under the held mouse.
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.set_preview_comparing(false, cx);
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                            this.set_preview_comparing(false, cx);
+                        }),
+                    )
+                    .child(
+                        ui::Button::plain(
+                            &theme,
+                            "transport-compare-button",
+                            if comparing {
+                                ui::ButtonVariant::Primary
+                            } else {
+                                ui::ButtonVariant::Gray
+                            },
+                            ui::ButtonSize::Sm,
+                        )
+                        .icon("icons/columns-2.svg")
+                        .when(labels, |button| {
+                            button.label(tr::editor::window::transport::compare())
+                        })
+                        .radius(px(7.))
+                        .disabled(!can_compare),
+                    )
+            }))
+    }
+
+    fn render_preview_speed(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme;
+        let editor = theme.editor;
+        let enabled = self.visual_ready();
+        let open = self
+            .toolbar_menu
+            .as_ref()
+            .is_some_and(|menu| menu.kind == ToolbarMenu::PreviewSpeed);
+        let changed = !self.preview_speed.is_normal();
+        let accent = Hsla::from(editor.accent);
+        let trigger = div()
+            .id("transport-speed")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(px(PREVIEW_SPEED_BUTTON_WIDTH))
+            .h(px(24.))
+            .rounded(px(7.))
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .map(|this| {
+                if changed {
+                    this.bg(accent.opacity(if open { 0.22 } else { 0.14 }))
+                        .text_color(accent)
+                } else if open {
+                    this.bg(Hsla::from(editor.ctl_hover))
+                        .text_color(Hsla::from(editor.text_1))
+                } else {
+                    this.text_color(Hsla::from(editor.text_2))
+                }
+            })
+            .when(!enabled, |this| this.opacity(0.45))
+            .when(enabled && !open, |this| {
+                this.cursor_pointer().hover(move |style| {
+                    if changed {
+                        style.bg(accent.opacity(0.22))
+                    } else {
+                        style
+                            .bg(Hsla::from(editor.ctl_hover))
+                            .text_color(Hsla::from(editor.text_1))
+                    }
+                })
+            })
+            .when(!open, |this| {
+                this.tooltip_show_delay(ui::TOOLTIP_SHOW_DELAY)
+                    .tooltip(move |_window, cx| {
+                        ui::Tooltip::new(&theme, tr::editor::window::transport::speed())
+                            .keys(["<", ">"])
+                            .view(cx)
+                    })
+            })
+            .child(self.preview_speed.label());
+        if enabled {
+            ui::Menu::trigger(
+                trigger,
+                cx.listener(|this, bounds: &Bounds<Pixels>, window, cx| {
+                    this.open_toolbar_menu(ToolbarMenu::PreviewSpeed, *bounds, window, cx);
+                }),
+            )
+        } else {
+            trigger
+        }
+    }
+
     // -- Timeline ------------------------------------------------------------
 
     fn render_timeline(
@@ -10174,6 +12731,7 @@ impl EditorWindow {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
+        self.timeline.waveform_paths.sweep();
         if !self.project_ready() {
             if self
                 .preparing_presentation
@@ -10219,6 +12777,7 @@ impl EditorWindow {
                 self.playing,
                 self.playhead_epoch_live,
                 self.last_playhead_redraw.elapsed().as_secs_f64(),
+                self.preview_speed.as_f64(),
             );
             if ahead > 0.0 {
                 view.playhead = (view.playhead + ahead).min(self.total_duration());
@@ -10341,6 +12900,7 @@ impl EditorWindow {
             // while paused and while the pointer is over the content
             // column.
             .children(ghost_x.map(|x| timeline::render_preview_line(&theme, x)))
+            .children(self.render_marker_lines(viewport_width))
             // The playhead (`:1279-1295`). It dims to 50 % in split
             // mode, where the cut line is the thing to watch
             // (`TL/index.tsx:1281`).
@@ -10428,7 +12988,12 @@ impl EditorWindow {
                             .flex_none()
                             .text_color(Hsla::from(theme.editor.card)),
                     )
-                    .child(div().flex_none().whitespace_nowrap().child("Add track"))
+                    .child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .child(tr::editor::window::add_track::button()),
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
                         this.open_add_track(window, cx);
@@ -10456,6 +13021,7 @@ impl EditorWindow {
                         ),
                 )
             })
+            .children(self.render_marker_flags(viewport_width, cx))
     }
 
     /// The scroll body (`TL/index.tsx:1317-1499`): `relative flex-1 min-h-0`
@@ -10469,6 +13035,15 @@ impl EditorWindow {
     ) -> impl IntoElement {
         let theme = self.theme;
         let camera3d_preview = self.camera3d_auto_preview();
+        // The ghost trim and its release animation draw from a patched copy
+        // of the model; everything else draws the real one.
+        let display = self.display_timeline_model();
+        let model = display.as_ref().unwrap_or(&self.timeline);
+        let keyboard_prompt = model.segments(TrackKind::Keyboard).is_empty()
+            && self
+                .summary()
+                .is_some_and(|summary| summary.has_keyboard_data)
+            && self.transport.is_some();
         let ui = timeline::SegmentUi {
             selection: self.selection.as_ref(),
             split_mode: self.split_mode,
@@ -10478,15 +13053,13 @@ impl EditorWindow {
                 Some(crate::editor_audio::AudioPicker::Add { lane }) => Some(lane),
                 _ => None,
             },
-            hovering_generate_zoom: self.hovering_generate_zoom,
+            // No create ghost while a generated set is on its way either.
+            hovering_generate_zoom: self.hovering_generate_zoom || self.generating_auto_zoom,
+            keyboard_generate_prompt: keyboard_prompt,
             scene_preview_time: self.scene_preview_time,
             camera3d_preview: &camera3d_preview,
             camera3d_editing_end: self.sidebar.editing_end_pose,
         };
-        // The ghost trim and its release animation draw from a patched copy
-        // of the model; everything else draws the real one.
-        let display = self.display_timeline_model();
-        let model = display.as_ref().unwrap_or(&self.timeline);
         let mut rows = div()
             .flex()
             .flex_col()
@@ -10566,14 +13139,17 @@ impl EditorWindow {
             // segments. The clip row has none.
             let delete_label = match kind {
                 TrackKind::Clip => None,
-                TrackKind::Caption | TrackKind::Keyboard => Some("Delete"),
+                TrackKind::Caption | TrackKind::Keyboard => {
+                    Some(tr::editor::window::track::delete())
+                }
                 TrackKind::Text
+                | TrackKind::Shape
                 | TrackKind::Mask
                 | TrackKind::Audio
                 | TrackKind::Style
-                | TrackKind::Image => Some("Delete"),
+                | TrackKind::Image => Some(tr::editor::window::track::delete()),
                 TrackKind::Zoom | TrackKind::ThreeD | TrackKind::Scene => {
-                    (!model.segments(kind).is_empty()).then_some("Clear all")
+                    (!model.segments(kind).is_empty()).then(tr::editor::window::track::clear_all)
                 }
             };
             rows = rows.child(
@@ -10583,6 +13159,7 @@ impl EditorWindow {
                         (kind as usize as u64) << 16 | row.lane as u64,
                     ))
                     .relative()
+                    .debug_selector(move || format!("timeline-row-{kind:?}-{lane}"))
                     // Every track sets `hoveredTrack` on enter and clears it
                     // on leave (`TL/ZoomTrack.tsx:170-171` and its eight
                     // siblings); the zoom and 3D tracks read it to decide
@@ -10696,6 +13273,10 @@ impl EditorWindow {
                     // session-dismiss X, shown while cursor data exists.
                     .children(
                         (kind == TrackKind::Clip)
+                            .then(|| self.render_transition_overlays(model, viewport_width, cx)),
+                    )
+                    .children(
+                        (kind == TrackKind::Clip)
                             .then(|| self.render_clip_speed_overlays(model, viewport_width, cx)),
                     )
                     // The empty zoom lane's prompt, as the same dashed row
@@ -10705,24 +13286,33 @@ impl EditorWindow {
                         let hovering = self.hovering_generate_zoom;
                         div()
                             .id("zoom-generate-prompt")
+                            .debug_selector(|| "zoom-generate-prompt".into())
                             .absolute()
                             .left(px(timeline::TRACK_GUTTER))
                             .right_0()
                             .top_0()
                             .bottom_0()
+                            // Only the copy and its buttons take the press;
+                            // the rest of the lane still creates a zoom
+                            // (`TL/ZoomTrack.tsx:308-313`). While generating,
+                            // the whole lane holds still: the result replaces
+                            // every zoom, so one made meanwhile would vanish.
+                            .when(generating, |lane| {
+                                lane.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                )
+                            })
                             .child(
                                 div()
-                                    .id("zoom-generate-hit")
                                     .absolute()
                                     .inset_0()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_center()
-                                    .gap(px(10.))
                                     .pl(px(10.))
                                     .pr(px(32.))
-                                    .rounded(px(8.))
                                     .text_size(px(12.))
                                     .line_height(px(16.))
                                     .text_color(Hsla::from(if hovering {
@@ -10730,42 +13320,58 @@ impl EditorWindow {
                                     } else {
                                         theme.editor.text_3
                                     }))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                                    )
-                                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                        if this.hovering_generate_zoom != *hovered {
-                                            this.hovering_generate_zoom = *hovered;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(div().min_w_0().truncate().child(
-                                        self.auto_zoom_message.unwrap_or("Add zooms automatically"),
-                                    ))
                                     .child(
-                                        ui::Button::plain(
-                                            &theme,
-                                            "zoom-generate-button",
-                                            ui::ButtonVariant::Primary,
-                                            ui::ButtonSize::Sm,
-                                        )
-                                        .label(if generating {
-                                            "Generating…"
-                                        } else {
-                                            "Generate"
-                                        })
-                                        .radius(px(7.))
-                                        .disabled(generating)
-                                        .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.generate_auto_zoom(window, cx);
-                                            }),
-                                        ),
+                                        div()
+                                            .id("zoom-generate-hit")
+                                            .debug_selector(|| "zoom-generate-hit".into())
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                            )
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                if this.hovering_generate_zoom != *hovered {
+                                                    this.hovering_generate_zoom = *hovered;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(self.auto_zoom_prompt()),
+                                            )
+                                            .child(
+                                                ui::Button::plain(
+                                                    &theme,
+                                                    "zoom-generate-button",
+                                                    ui::ButtonVariant::Primary,
+                                                    ui::ButtonSize::Sm,
+                                                )
+                                                .label(if generating {
+                                                    tr::editor::window::zoom_lane::generating()
+                                                } else {
+                                                    tr::editor::window::zoom_lane::generate()
+                                                })
+                                                .radius(px(7.))
+                                                .disabled(generating)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.generate_auto_zoom(window, cx);
+                                                })),
+                                            ),
                                     ),
                             )
                             .child(
                                 div()
+                                    .id("zoom-generate-dismiss-hit")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
                                     .absolute()
                                     .top(px((model.track_height() - 20.) / 2.))
                                     .right(px(6.))
@@ -10781,6 +13387,69 @@ impl EditorWindow {
                                                 this.hovering_generate_zoom = false;
                                                 cx.notify();
                                             })),
+                                    ),
+                            )
+                    }))
+                    .children((kind == TrackKind::Keyboard && keyboard_prompt).then(|| {
+                        let generating = self.generating_keyboard;
+                        let message = self
+                            .keyboard_generation_message
+                            .as_deref()
+                            .unwrap_or(tr::editor::tabs::keyboard::empty_title())
+                            .to_owned();
+                        div()
+                            .id("keyboard-generate-prompt")
+                            .debug_selector(|| "keyboard-generate-prompt".into())
+                            .absolute()
+                            .left(px(timeline::TRACK_GUTTER))
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .px(px(10.))
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .text_color(Hsla::from(if row_hovered {
+                                theme.editor.text_2
+                            } else {
+                                theme.editor.text_3
+                            }))
+                            .child(
+                                div()
+                                    .id("keyboard-generate-hit")
+                                    .debug_selector(|| "keyboard-generate-hit".into())
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                                    )
+                                    .child(div().min_w_0().truncate().child(message))
+                                    .child(
+                                        ui::Button::plain(
+                                            &theme,
+                                            "keyboard-generate-button",
+                                            ui::ButtonVariant::Primary,
+                                            ui::ButtonSize::Sm,
+                                        )
+                                        .label(if generating {
+                                            tr::editor::tabs::keyboard::generating()
+                                        } else {
+                                            tr::editor::tabs::keyboard::generate()
+                                        })
+                                        .radius(px(7.))
+                                        .disabled(generating)
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.generate_keyboard_segments_clicked(window, cx);
+                                            }),
+                                        ),
                                     ),
                             )
                     }))
@@ -10818,7 +13487,7 @@ impl EditorWindow {
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .child("Add cinematic 3D shots to your recording"),
+                                        .child(tr::editor::window::camera3d_lane::prompt()),
                                 )
                                 .child(
                                     ui::Button::plain(
@@ -10827,7 +13496,7 @@ impl EditorWindow {
                                         ui::ButtonVariant::Primary,
                                         ui::ButtonSize::Sm,
                                     )
-                                    .label("Auto scene")
+                                    .label(tr::editor::window::camera3d_lane::auto_scene())
                                     .radius(px(7.))
                                     .on_click(cx.listener(
                                         |this, _, _window, cx| {
@@ -10845,7 +13514,7 @@ impl EditorWindow {
                                         .min_w_0()
                                         .truncate()
                                         .text_color(Hsla::from(theme.editor.text_2))
-                                        .child("How many shots?"),
+                                        .child(tr::editor::window::camera3d_lane::how_many()),
                                 )
                                 .child(self.render_camera3d_count_pills("lane", 0, maximum, cx))
                                 .child(
@@ -10866,7 +13535,7 @@ impl EditorWindow {
                                     ui::ButtonVariant::Outline,
                                     ui::ButtonSize::Sm,
                                 )
-                                .label("+ Add shot")
+                                .label(tr::editor::window::camera3d_lane::add_shot())
                                 .radius(px(7.))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
@@ -10927,6 +13596,7 @@ impl EditorWindow {
                                                     this.delete_single_track(kind, window, cx);
                                                 }
                                                 TrackKind::Text
+                                                | TrackKind::Shape
                                                 | TrackKind::Mask
                                                 | TrackKind::Audio
                                                 | TrackKind::Style
@@ -11100,11 +13770,37 @@ const MAX_PLAYHEAD_EXTRAPOLATION: f64 = 0.25;
 /// back: the "playhead jumps on play, then goes back" glitch. So: no epoch
 /// sample yet, no extrapolation -- the line holds still, which is exactly
 /// what the engine is doing.
-fn playhead_extrapolation(playing: bool, epoch_has_sample: bool, since_last_sample: f64) -> f64 {
+fn playhead_extrapolation(
+    playing: bool,
+    epoch_has_sample: bool,
+    since_last_sample: f64,
+    speed: f64,
+) -> f64 {
     if !playing || !epoch_has_sample {
         return 0.0;
     }
-    since_last_sample.clamp(0.0, MAX_PLAYHEAD_EXTRAPOLATION)
+    since_last_sample.clamp(0.0, MAX_PLAYHEAD_EXTRAPOLATION) * speed
+}
+
+/// `<` and `>` step the preview speed down and up. Matched on the typed
+/// character, so the keys follow the keyboard layout: Shift-comma and
+/// Shift-period on US layouts, the dedicated `<>` key on many European ones.
+fn preview_speed_shortcut(keystroke: &gpui::Keystroke) -> Option<bool> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.platform || modifiers.control || modifiers.alt || modifiers.function {
+        return None;
+    }
+    let typed = keystroke.key_char.as_deref();
+    let shifted = |key: &str, symbol: &str| {
+        modifiers.shift && keystroke.key == key && typed.is_none_or(|typed| typed == symbol)
+    };
+    if typed == Some(">") || keystroke.key == ">" || shifted(".", ">") {
+        Some(true)
+    } else if typed == Some("<") || keystroke.key == "<" || shifted(",", "<") {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 fn dismiss_indexed_sidebar_menu(menu: &mut Option<crate::editor_tabs::OpenMenu>) {
@@ -11115,6 +13811,7 @@ fn dismiss_indexed_sidebar_menu(menu: &mut Option<crate::editor_tabs::OpenMenu>)
         | SidebarMenu::TextWeight(_)
         | SidebarMenu::Camera3DEasing(_) => true,
         SidebarMenu::BackgroundCornerStyle
+        | SidebarMenu::BackgroundPaddingMode
         | SidebarMenu::CameraBlur
         | SidebarMenu::CameraShape
         | SidebarMenu::CameraCornerStyle
@@ -11146,6 +13843,8 @@ fn is_playback_shortcut(
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_appearance(window, cx);
+        self.sync_locale();
+        self.sync_imported_waveforms(cx);
         let title_disabled = !self.visual_ready();
         if self.name_input.read(cx).is_disabled() != title_disabled {
             self.name_input
@@ -11163,6 +13862,7 @@ impl Render for EditorWindow {
         });
         self.prepare_frame_fields(window, cx);
         self.sync_crop_container(window);
+        self.sidebar.release_retired_images(window);
         let theme = self.theme;
         // The timeline's own bounds are what `secsPerPixel` divides by, and
         // this window is resizable, so read them off the viewport rather than
@@ -11182,9 +13882,17 @@ impl Render for EditorWindow {
         if !self.fitted && self.total_duration() > 0.0 {
             self.fitted = true;
             let total = self.total_duration();
-            self.view
-                .transform
-                .fit_on_mount(timeline::content_width(viewport_width), total);
+            match self
+                .restore_transform
+                .take()
+                .and_then(|saved| Transform::restored(saved, total))
+            {
+                Some(transform) => self.view.transform = transform,
+                None => self
+                    .view
+                    .transform
+                    .fit_on_mount(timeline::content_width(viewport_width), total),
+            }
         }
 
         if self.export.is_some() {
@@ -11192,7 +13900,8 @@ impl Render for EditorWindow {
                 .size_full()
                 .flex()
                 .flex_col()
-                .font_family("Geist")
+                .font_family(crate::theme::UI_FONT)
+                .locale_font()
                 .bg(self.root_bg())
                 .text_color(Hsla::from(theme.gray_12))
                 .track_focus(&self.focus)
@@ -11206,7 +13915,8 @@ impl Render for EditorWindow {
                 DragKind::TrimStart { .. }
                 | DragKind::TrimEnd { .. }
                 | DragKind::ClipTrimStart { .. }
-                | DragKind::ClipTrimEnd { .. } => gpui::CursorStyle::ResizeLeftRight,
+                | DragKind::ClipTrimEnd { .. }
+                | DragKind::TransitionDuration { .. } => gpui::CursorStyle::ResizeLeftRight,
                 DragKind::CreateZoom { .. } => gpui::CursorStyle::Arrow,
             })
             .or(self
@@ -11219,7 +13929,8 @@ impl Render for EditorWindow {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Geist")
+            .font_family(crate::theme::UI_FONT)
+            .locale_font()
             .bg(self.root_bg())
             .text_color(Hsla::from(theme.gray_12))
             .track_focus(&self.focus)
@@ -11285,6 +13996,7 @@ impl Render for EditorWindow {
                                         && this.drag.is_none()
                                         && this.lane_reorder.is_none()
                                         && this.minimap_drag.is_none()
+                                        && this.markers.drag.is_none()
                                     {
                                         return;
                                     }
@@ -11293,6 +14005,7 @@ impl Render for EditorWindow {
                                         // window never heard about (another
                                         // app, a system gesture): settle the
                                         // drag at its last state.
+                                        this.marker_drag_up(window, cx);
                                         this.window_mouse_up(cx);
                                         this.drag_mouse_up(window, cx);
                                         this.cancel_lane_reorder(cx);
@@ -11303,6 +14016,14 @@ impl Render for EditorWindow {
                                     }
                                     if this.lane_reorder.is_some() {
                                         this.update_lane_reorder(event.position, window, cx);
+                                        return;
+                                    }
+                                    if this.markers.drag.is_some() {
+                                        this.marker_drag_move(
+                                            f32::from(event.position.x),
+                                            window,
+                                            cx,
+                                        );
                                         return;
                                     }
                                     if let Some(drag) = this.minimap_drag {
@@ -11337,9 +14058,11 @@ impl Render for EditorWindow {
                                         && this.drag.is_none()
                                         && this.lane_reorder.is_none()
                                         && this.minimap_drag.is_none()
+                                        && this.markers.drag.is_none()
                                     {
                                         return;
                                     }
+                                    this.marker_drag_up(window, cx);
                                     this.window_mouse_up(cx);
                                     this.drag_mouse_up(window, cx);
                                     this.finish_lane_reorder(window, cx);
@@ -11408,18 +14131,12 @@ impl Render for EditorWindow {
                                             .overflow_hidden()
                                             .child(self.render_player(cx)),
                                     )
-                                    // The 8px gutter is the wrapper's, not the
-                                    // sidebar view's: a margin inside a cached
-                                    // element is not honoured.
-                                    .child(
-                                        div().flex_none().h_full().pl(px(8.)).child(
-                                            self.sidebar_view.clone().cached(
-                                                StyleRefinement::default()
-                                                    .w(px(SIDEBAR_WIDTH))
-                                                    .h_full(),
-                                            ),
-                                        ),
-                                    ),
+                                    // The gap carries the panel's resize grip;
+                                    // the panel is one card whatever its tab,
+                                    // at one width, so a switch never moves
+                                    // the player.
+                                    .child(self.render_panel_grip(cx))
+                                    .child(self.render_side_panel(viewport_width, window, cx)),
                             )
                             // The timeline card: the wrapper is owned here so
                             // `render_timeline` keeps laying out inside a plain
@@ -11529,6 +14246,19 @@ impl Render for EditorWindow {
                 )
                 .cursor(gpui::CursorStyle::ResizeRow)
             }))
+            .children(self.panel.resize.is_some().then(|| {
+                ui::Slider::drag_layer(
+                    "editor-panel-resize-drag",
+                    cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        let viewport_width = f32::from(window.viewport_size().width);
+                        this.panel_resize_move(f32::from(event.position.x), viewport_width, cx);
+                    }),
+                    cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                        this.panel_resize_end(cx);
+                    }),
+                )
+                .cursor(gpui::CursorStyle::ResizeLeftRight)
+            }))
             .children(self.zoom_slider_drag.then(|| {
                 ui::Slider::drag_layer(
                     "timeline-zoom-drag",
@@ -11557,6 +14287,18 @@ impl Render for EditorWindow {
             // {mousemove, mouseup})` is exactly what the pad's own press
             // installs (`ConfigSidebar.tsx:6264-6271`), and its release is
             // what closes the pad's undo bracket.
+            .children(self.voice_eq_dragging().then(|| {
+                ui::Slider::drag_layer(
+                    "voice-eq-drag",
+                    cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        this.voice_eq_mouse_move(event.position, window, cx);
+                    }),
+                    cx.listener(|this, _: &MouseUpEvent, _window, cx| {
+                        this.voice_eq_mouse_up(cx);
+                    }),
+                )
+                .cursor(gpui::CursorStyle::ClosedHand)
+            }))
             .children(self.pad_dragging().then(|| {
                 ui::Slider::drag_layer(
                     "sidebar-pad-drag",
@@ -11595,6 +14337,18 @@ impl Render for EditorWindow {
                 )
                 .cursor(cursor)
             }))
+            .children(self.shape_drag.as_ref().map(|drag| {
+                ui::Slider::drag_layer(
+                    "canvas-shape-drag",
+                    cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                        this.shape_drag_move(event, window, cx);
+                    }),
+                    cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                        this.shape_drag_up(window, cx);
+                    }),
+                )
+                .cursor(drag.cursor())
+            }))
             // The open `KSelect` menu, painted last of all so it is over the
             // sidebar and the drag layers alike.
             .children(
@@ -11613,9 +14367,12 @@ impl Render for EditorWindow {
             )
             .children(self.with_style_controls(|this| this.render_sidebar_menu(cx)))
             .children(self.render_toolbar_menu(cx))
+            .children(self.render_text_menu(cx))
             .children(self.render_frame_controls(window, cx))
             .children(self.render_add_track_popover(cx))
+            .children(self.render_shape_tool_popover(cx))
             .children(self.render_clip_speed_popover(cx))
+            .children(self.render_transition_popover(cx))
             // The config sidebar's sliders take the same layer, for the same
             // reason -- and its release is what closes the undo bracket, so a
             // drag that ends outside the 32px row still records exactly one
@@ -11633,7 +14390,9 @@ impl Render for EditorWindow {
             }))
             .children(self.with_style_controls(|this| this.render_color_picker_popover(cx)))
             .children(self.render_presets_menu(cx))
+            .children(self.render_style_presets_menu(cx))
             .children(self.render_preset_dialog(cx))
+            .children(self.render_marker_overlays(window, cx))
             // The clips overlays: import menu, record modal, and the card
             // drag's window-wide layer with its floating ghost.
             .children(self.render_clips_overlays(cx))
@@ -11663,6 +14422,8 @@ impl Render for EditorWindow {
     }
 }
 
+const AUDIO_IMPORT_EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "ogg", "flac", "aac"];
+
 struct ImportedAudio {
     path: String,
     name: String,
@@ -11677,13 +14438,14 @@ fn import_audio_file(
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
-        .ok_or_else(|| "Audio file has no extension".to_string())?;
-    const EXTENSIONS: &[&str] = &["mp3", "wav", "m4a", "ogg", "flac", "aac"];
-    if !EXTENSIONS.contains(&extension.as_str()) {
-        return Err(format!("Unsupported audio format: .{extension}"));
+        .ok_or_else(|| tr::editor::window::audio_import::no_extension().to_string())?;
+    if !AUDIO_IMPORT_EXTENSIONS.contains(&extension.as_str()) {
+        return Err(tr::editor::window::audio_import::unsupported(extension));
     }
     if !source.exists() {
-        return Err(format!("Audio file not found: {}", source.display()));
+        return Err(tr::editor::window::audio_import::not_found(
+            source.display(),
+        ));
     }
     let display_name = source
         .file_stem()
@@ -11692,14 +14454,14 @@ fn import_audio_file(
         .to_string();
     let audio_dir = project_path.join("assets").join("audio");
     std::fs::create_dir_all(&audio_dir)
-        .map_err(|error| format!("Failed to create audio directory: {error}"))?;
+        .map_err(tr::editor::window::audio_import::directory_failed)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
     let dest_name = format!("{stamp}.{extension}");
     let dest = audio_dir.join(&dest_name);
-    std::fs::copy(source, &dest).map_err(|error| format!("Failed to copy audio file: {error}"))?;
+    std::fs::copy(source, &dest).map_err(tr::editor::window::audio_import::copy_failed)?;
     Ok(ImportedAudio {
         path: format!("assets/audio/{dest_name}"),
         name: display_name,
@@ -11767,10 +14529,39 @@ fn split_camera3d_segment(timeline: &mut TimelineConfiguration, index: usize, at
     true
 }
 
+/// Playback frames are drawn without screen enhancement, so with the preview's
+/// Enhance toggle on, pausing redraws the frame under the playhead once the
+/// engine has stopped. With it off the last playback frame stays, as before.
+async fn rerender_paused_frame_enhanced(instance: &EditorInstance, resolution: XY<u32>) {
+    let enhanced = instance
+        .project_config
+        .1
+        .borrow()
+        .screen_enhancement
+        .effective_strength()
+        > 0.0;
+    if !enhanced {
+        return;
+    }
+    let mut active = instance.playback_watch();
+    let stopped = tokio::time::timeout(
+        Duration::from_millis(500),
+        active.wait_for(|playing| !*playing),
+    )
+    .await
+    .is_ok_and(|result| result.is_ok());
+    if !stopped {
+        return;
+    }
+    let frame = instance.state.lock().await.playhead_position;
+    request_frame(instance, frame, resolution);
+}
+
 /// The instruction that actually produces a picture. `seek_to` and
 /// `set_playhead_position` would move the playhead and render nothing --
 /// the classic "the editor opened but the canvas is black" bug.
 pub fn request_frame(instance: &EditorInstance, frame_number: u32, resolution: XY<u32>) {
+    crate::editor_latency::mark(crate::editor_latency::Stage::Demand, frame_number, 0);
     instance
         .preview_tx
         .send_modify(|value| *value = Some((frame_number, EDITOR_PREVIEW_FPS, resolution)));
@@ -11787,6 +14578,15 @@ pub fn make_frame_callback(
 ) -> cap_editor::EditorFrameCallback {
     Box::new(move |output, layout| {
         stats.rendered.fetch_add(1, Ordering::Relaxed);
+        if crate::editor_latency::enabled() {
+            let frame_number = match &output {
+                EditorFrameOutput::Rgba(frame) => frame.frame_number,
+                EditorFrameOutput::Nv12(frame) => frame.frame_number,
+                #[cfg(target_os = "macos")]
+                EditorFrameOutput::Surface(frame) => frame.frame_number,
+            };
+            crate::editor_latency::mark(crate::editor_latency::Stage::Rendered, frame_number, 0);
+        }
         #[cfg(target_os = "windows")]
         let sent = tx
             .send_timeout((output, layout), Duration::from_millis(100))
@@ -11828,6 +14628,1476 @@ fn hex_to_color(rgba: [u8; 4]) -> cap_project::Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Two 10 s recordings: the second at 0..10, then the first held to 14 s
+    // (4..14) at output 10..20. A caption tied to the first shows at 18..19.
+    // Its handles stop at its piece's edges (10 and 20) and its body slides
+    // only within them; an untied caption's drag keeps its bounds.
+    #[test]
+    fn a_tied_caption_drag_stops_at_its_clip_piece() {
+        let durations = [10.0, 10.0];
+        let caption = |recording_clip| cap_project::CaptionSegment {
+            id: "caption-tied".into(),
+            start: 12.0,
+            end: 13.0,
+            text: "typed".into(),
+            words: Vec::new(),
+            recording_clip,
+        };
+        let project = |recording_clip| {
+            let mut project = ProjectConfiguration {
+                timeline: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "segments": [
+                            { "recordingSegment": 1, "timescale": 1.0, "start": 0.0, "end": 10.0 },
+                            { "recordingSegment": 0, "timescale": 1.0, "start": 4.0, "end": 14.0 }
+                        ],
+                        "zoomSegments": []
+                    }))
+                    .unwrap(),
+                ),
+                captions: Some(cap_project::CaptionsData {
+                    segments: vec![caption(recording_clip)],
+                    source_timed: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            cap_project::synchronize_captions(&mut project, &durations);
+            project
+        };
+
+        let tied = project(Some(0));
+        let item = &tied.timeline.as_ref().unwrap().caption_segments[0];
+        assert_eq!((item.start, item.end), (18.0, 19.0));
+        let window = crate::transcription::tied_caption_window(&tied, 0, &durations);
+        assert_eq!(window, Some((10.0, 20.0)));
+        let window = window.unwrap();
+
+        let free = edits::DragBounds { min: 0., max: 20. };
+        let DragKind::TrimStart { bounds, .. } = keep_drag_in_window(
+            DragKind::TrimStart {
+                start: 18.,
+                bounds: edits::DragBounds { min: 0., max: 18.5 },
+            },
+            window,
+        ) else {
+            unreachable!()
+        };
+        assert_eq!((bounds.clamp(4.), bounds.clamp(12.)), (10., 12.));
+        let DragKind::TrimEnd { bounds, .. } = keep_drag_in_window(
+            DragKind::TrimEnd {
+                end: 19.,
+                bounds: edits::DragBounds {
+                    min: 18.5,
+                    max: 30.,
+                },
+            },
+            window,
+        ) else {
+            unreachable!()
+        };
+        assert_eq!((bounds.clamp(25.), bounds.clamp(19.5)), (20., 19.5));
+        let DragKind::Move { bounds, .. } = keep_drag_in_window(
+            DragKind::Move {
+                start: 18.,
+                end: 19.,
+                bounds: edits::DragBounds {
+                    min: -18.,
+                    max: 11.,
+                },
+            },
+            window,
+        ) else {
+            unreachable!()
+        };
+        assert_eq!((bounds.clamp(-12.), bounds.clamp(5.)), (-8., 1.));
+        let DragKind::TrimEnd { bounds, .. } = keep_drag_in_window(
+            DragKind::TrimEnd {
+                end: 19.,
+                bounds: free,
+            },
+            window,
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(bounds.max, 20.);
+
+        let untied = project(None);
+        assert_eq!(
+            crate::transcription::tied_caption_window(&untied, 0, &durations),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod side_panel {
+        use super::*;
+        use crate::editor_side_panel::PanelTab;
+
+        struct PanelView {
+            editor: Entity<EditorWindow>,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for PanelView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.editor.update(cx, |editor, cx| {
+                    div()
+                        .size_full()
+                        .track_focus(&editor.focus)
+                        .on_key_down(cx.listener(EditorWindow::on_ready_key))
+                })
+            }
+        }
+
+        pub(super) fn fixture(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+            cx.update(|cx| {
+                crate::session::RecordingSession::init(cx);
+            });
+            let project = tempfile::tempdir().unwrap();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| window.focus(&editor.focus, cx));
+                PanelView {
+                    editor,
+                    _project: project,
+                }
+            });
+            (view.read_with(cx, |view, _| view.editor.clone()), cx)
+        }
+
+        fn flags(
+            editor: &Entity<EditorWindow>,
+            cx: &mut gpui::VisualTestContext,
+        ) -> (PanelTab, bool, bool) {
+            editor.read_with(cx, |editor, _| {
+                (
+                    editor.panel_tab(),
+                    editor.transcript.open,
+                    editor.clips.open,
+                )
+            })
+        }
+
+        fn switch(editor: &Entity<EditorWindow>, tab: PanelTab, cx: &mut gpui::VisualTestContext) {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.switch_panel_tab(tab, window, cx);
+                // The test view tracks the root's focus; the real transcript
+                // panel is a child of it, so keys reach the root either way.
+                window.focus(&editor.focus, cx);
+            });
+        }
+
+        #[gpui::test]
+        fn switching_tabs_keeps_the_mode_flags_on_the_active_tab(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+            switch(&editor, PanelTab::Transcript, cx);
+            assert_eq!(flags(&editor, cx), (PanelTab::Transcript, true, false));
+            switch(&editor, PanelTab::Clips, cx);
+            assert_eq!(flags(&editor, cx), (PanelTab::Clips, false, true));
+            switch(&editor, PanelTab::Transcript, cx);
+            assert_eq!(flags(&editor, cx), (PanelTab::Transcript, true, false));
+            switch(&editor, PanelTab::Style, cx);
+            assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+        }
+
+        #[gpui::test]
+        fn an_unready_project_only_opens_on_style(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            for tab in [PanelTab::Transcript, PanelTab::Clips] {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.set_panel_tab(tab, window, cx)
+                });
+                assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+            }
+        }
+
+        #[gpui::test]
+        fn escape_returns_to_style(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            for tab in [PanelTab::Transcript, PanelTab::Clips] {
+                switch(&editor, tab, cx);
+                assert_eq!(flags(&editor, cx).0, tab);
+                cx.simulate_keystrokes("escape");
+                assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+                cx.simulate_keystrokes("escape");
+                assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+            }
+        }
+
+        #[gpui::test]
+        fn escape_clears_a_timeline_selection_before_leaving_the_tab(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = fixture(cx);
+            switch(&editor, PanelTab::Transcript, cx);
+            editor.update(cx, |editor, _| {
+                editor.selection = Some(Selection::single(TrackKind::Zoom, 0));
+            });
+            cx.simulate_keystrokes("escape");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.selection.is_none());
+                assert_eq!(editor.panel_tab(), PanelTab::Transcript);
+            });
+            cx.simulate_keystrokes("escape");
+            assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+        }
+
+        #[gpui::test]
+        fn selecting_a_segment_brings_style_forward(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            let shape = Selection::single(TrackKind::Shape, 0);
+            for tab in [PanelTab::Transcript, PanelTab::Clips] {
+                switch(&editor, tab, cx);
+                editor.update(cx, |editor, cx| {
+                    editor.set_selection(Some(shape.clone()), cx);
+                });
+                cx.run_until_parked();
+                assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.selection.as_ref(), Some(&shape));
+                });
+                editor.update(cx, |editor, cx| editor.set_selection(None, cx));
+            }
+        }
+
+        #[gpui::test]
+        fn reselecting_the_selected_segment_brings_style_forward(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            let shape = Selection::single(TrackKind::Shape, 0);
+            editor.update(cx, |editor, cx| {
+                editor.set_selection(Some(shape.clone()), cx);
+            });
+            switch(&editor, PanelTab::Transcript, cx);
+            assert_eq!(flags(&editor, cx).0, PanelTab::Transcript);
+            editor.update(cx, |editor, cx| {
+                editor.set_selection(Some(shape.clone()), cx);
+            });
+            cx.run_until_parked();
+            assert_eq!(flags(&editor, cx), (PanelTab::Style, false, false));
+        }
+
+        #[gpui::test]
+        fn selecting_a_clip_keeps_the_tab(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            for tab in [PanelTab::Transcript, PanelTab::Clips] {
+                switch(&editor, tab, cx);
+                editor.update(cx, |editor, cx| {
+                    editor.set_selection(Some(Selection::single(TrackKind::Clip, 0)), cx);
+                });
+                cx.run_until_parked();
+                assert_eq!(flags(&editor, cx).0, tab);
+                editor.update(cx, |editor, cx| editor.set_selection(None, cx));
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod paused_handoff {
+        use super::*;
+
+        fn hand_off(editor: &mut EditorWindow, target: u32) {
+            editor.preview_quality = crate::store::EditorPreviewQuality::Half;
+            editor.playing = false;
+            editor.preparing_presentation = Some(Default::default());
+            editor.ordinary_handoff_frame = Some(target);
+        }
+
+        #[gpui::test]
+        fn finishing_a_paused_handoff_asks_for_the_sharp_redraw(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = super::side_panel::fixture(cx);
+            editor.update_in(cx, |editor, window, cx| {
+                hand_off(editor, 12);
+                assert_eq!(
+                    editor.schedule_sharp_preview(Duration::ZERO, cx),
+                    SharpPreview::Handoff,
+                    "the handoff frame's own request is turned away"
+                );
+                assert_eq!(
+                    editor.finish_ordinary_handoff(12, window, cx),
+                    Some(SharpPreview::NoEngine),
+                    "once the handoff lands the redraw gets past every handoff guard"
+                );
+                assert!(editor.ordinary_handoff_frame.is_none());
+                assert!(editor.preparing_presentation.is_none());
+            });
+        }
+
+        #[gpui::test]
+        fn a_stale_handoff_target_changes_nothing(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = super::side_panel::fixture(cx);
+            editor.update_in(cx, |editor, window, cx| {
+                hand_off(editor, 12);
+                assert_eq!(editor.finish_ordinary_handoff(13, window, cx), None);
+                assert_eq!(editor.ordinary_handoff_frame, Some(12));
+                assert!(editor.preparing_presentation.is_some());
+            });
+        }
+
+        #[gpui::test]
+        fn full_gets_the_sharp_redraw_and_quarter_is_drawn_as_chosen(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = super::side_panel::fixture(cx);
+            editor.update(cx, |editor, cx| {
+                editor.playing = false;
+                editor.preview_quality = crate::store::EditorPreviewQuality::Full;
+                assert_eq!(
+                    editor.schedule_sharp_preview(Duration::ZERO, cx),
+                    SharpPreview::NoEngine
+                );
+                editor.preview_quality = crate::store::EditorPreviewQuality::Quarter;
+                assert_eq!(
+                    editor.schedule_sharp_preview(Duration::ZERO, cx),
+                    SharpPreview::ChosenQuality
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn a_committed_adoption_asks_for_the_sharp_redraw_when_paused(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = super::side_panel::fixture(cx);
+            editor.update(cx, |editor, cx| {
+                editor.preview_quality = crate::store::EditorPreviewQuality::Half;
+                editor.playing = false;
+                assert_eq!(editor.paused_handoff_done(cx), Some(SharpPreview::NoEngine));
+                editor.playing = true;
+                assert_eq!(editor.paused_handoff_done(cx), None);
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod canvas_history {
+        use super::*;
+        use crate::editor_canvas::{
+            CanvasDrag, CanvasResize, CanvasSelection, GuideAxis, NormRect, SnapGuide,
+            SnapLineKind, SnapTargets,
+        };
+
+        struct HistoryView {
+            editor: Entity<EditorWindow>,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for HistoryView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.editor.update(cx, |editor, cx| {
+                    div()
+                        .size_full()
+                        .track_focus(&editor.focus)
+                        .on_key_down(cx.listener(EditorWindow::on_ready_key))
+                })
+            }
+        }
+
+        fn fixture(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+            let project = tempfile::tempdir().unwrap();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| window.focus(&editor.focus, cx));
+                HistoryView {
+                    editor,
+                    _project: project,
+                }
+            });
+            (view.read_with(cx, |view, _| view.editor.clone()), cx)
+        }
+
+        // Start from the active gesture's state without loading a recording or decoder.
+        fn active_drag(editor: &mut EditorWindow, moved: bool, resize: bool) {
+            let rect = NormRect {
+                x: 0.2,
+                y: 0.1,
+                w: 0.8,
+                h: 0.8,
+            };
+            editor.history.pause();
+            editor.canvas_selection = Some(CanvasSelection::Display);
+            editor.canvas_drag = Some(CanvasDrag {
+                element: CanvasSelection::Display,
+                start: rect,
+                targets: SnapTargets::default(),
+                down: point(px(100.), px(100.)),
+                moved,
+                resize: resize.then(|| CanvasResize {
+                    dir_x: 1,
+                    dir_y: 1,
+                    output_width: 1000.,
+                    output_height: 1000.,
+                    camera_manual: None,
+                    camera_x: editor.project.camera.position.x.clone(),
+                    camera_y: editor.project.camera.position.y.clone(),
+                    max_width: 1000.,
+                    padding_scale: 1.,
+                    even: None,
+                }),
+            });
+            editor.canvas_drag_rect = Some(rect);
+            editor.canvas_drag_camera_rect = Some(rect);
+            editor.canvas_overlay_rect = Some(rect);
+            editor.snap_guides = vec![SnapGuide {
+                axis: GuideAxis::V,
+                pos: 0.5,
+                start: 0.,
+                end: 1.,
+                kind: SnapLineKind::FrameCenter,
+            }];
+        }
+
+        fn assert_cleared(editor: &EditorWindow) {
+            assert!(editor.canvas_drag.is_none());
+            assert!(editor.canvas_drag_rect.is_none());
+            assert!(editor.canvas_drag_camera_rect.is_none());
+            assert!(editor.canvas_overlay_rect.is_none());
+            assert!(editor.snap_guides.is_empty());
+        }
+
+        #[gpui::test]
+        fn undo_the_first_active_canvas_edit(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, _| {
+                assert!(!editor.history.can_undo());
+                active_drag(editor, true, false);
+                editor.project.background.display_position = Some(XY::new(0.6, 0.5));
+                editor.history.record(&editor.project);
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.project.background.display_position.is_none());
+                assert!(editor.history.can_redo());
+                assert_cleared(editor);
+            });
+        }
+
+        #[gpui::test]
+        fn undo_active_canvas_gesture_preserves_the_previous_edit(cx: &mut gpui::TestAppContext) {
+            for resize in [false, true] {
+                let (editor, cx) = fixture(cx);
+                editor.update(cx, |editor, _| {
+                    editor.project.background.padding = 12.;
+                    editor.history.record(&editor.project);
+                    active_drag(editor, true, resize);
+                    editor.project.background.display_position = Some(XY::new(0.6, 0.5));
+                    editor.history.record(&editor.project);
+                });
+                cx.simulate_keystrokes("ctrl-z");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.project.background.padding, 12.);
+                    assert!(editor.project.background.display_position.is_none());
+                    assert!(editor.history.can_redo());
+                    assert_cleared(editor);
+                });
+                editor.update_in(cx, |editor, window, cx| editor.canvas_mouse_up(window, cx));
+                cx.simulate_keystrokes("ctrl-shift-z");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(
+                        editor.project.background.display_position,
+                        Some(XY::new(0.6, 0.5))
+                    );
+                    assert_cleared(editor);
+                });
+                editor.update(cx, |editor, _| {
+                    editor.project.background.padding = 24.;
+                    editor.history.record(&editor.project);
+                });
+                cx.simulate_keystrokes("ctrl-z");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.project.background.padding, 12.);
+                    assert_eq!(
+                        editor.project.background.display_position,
+                        Some(XY::new(0.6, 0.5))
+                    );
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn redo_after_a_noop_canvas_gesture_preserves_history(cx: &mut gpui::TestAppContext) {
+            for moved in [false, true] {
+                let (editor, cx) = fixture(cx);
+                editor.update(cx, |editor, _| {
+                    editor.project.background.padding = 12.;
+                    editor.history.record(&editor.project);
+                });
+                cx.simulate_keystrokes("cmd-z");
+                editor.update(cx, |editor, _| {
+                    active_drag(editor, moved, false);
+                    if moved {
+                        editor.history.record(&editor.project);
+                    }
+                });
+                cx.simulate_keystrokes("cmd-shift-z");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.project.background.padding, 12.);
+                    assert_cleared(editor);
+                });
+                editor.update_in(cx, |editor, window, cx| editor.canvas_mouse_up(window, cx));
+                editor.update(cx, |editor, _| {
+                    editor.project.background.padding = 24.;
+                    editor.history.record(&editor.project);
+                });
+                cx.simulate_keystrokes("cmd-z");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.project.background.padding, 12.)
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn redo_during_a_changed_canvas_gesture_keeps_the_new_edit(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            let initial = editor.read_with(cx, |editor, _| editor.project.background.padding);
+            editor.update(cx, |editor, _| {
+                editor.project.background.padding = 12.;
+                editor.history.record(&editor.project);
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.update(cx, |editor, _| {
+                active_drag(editor, true, false);
+                editor.project.background.display_position = Some(XY::new(0.6, 0.5));
+                editor.history.record(&editor.project);
+            });
+            cx.simulate_keystrokes("ctrl-y");
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.project.background.padding, initial);
+                assert_eq!(
+                    editor.project.background.display_position,
+                    Some(XY::new(0.6, 0.5))
+                );
+                assert!(editor.canvas_drag.is_none());
+                assert!(!editor.history.can_redo());
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.project.background.padding, initial);
+                assert!(editor.project.background.display_position.is_none());
+                assert_cleared(editor);
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    mod timeline_history {
+        use super::*;
+
+        struct HistoryView {
+            editor: Entity<EditorWindow>,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for HistoryView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                self.editor.update(cx, |editor, cx| {
+                    div()
+                        .size_full()
+                        .track_focus(&editor.focus)
+                        .on_key_down(cx.listener(EditorWindow::on_ready_key))
+                })
+            }
+        }
+
+        fn fixture(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+            let project = tempfile::tempdir().unwrap();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| window.focus(&editor.focus, cx));
+                HistoryView {
+                    editor,
+                    _project: project,
+                }
+            });
+            (view.read_with(cx, |view, _| view.editor.clone()), cx)
+        }
+
+        fn zoom_segments(editor: &EditorWindow) -> Vec<(f64, f64)> {
+            editor
+                .project
+                .timeline
+                .as_ref()
+                .map(|timeline| {
+                    timeline
+                        .zoom_segments
+                        .iter()
+                        .map(|segment| (segment.start, segment.end))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+
+        /// One recorded edit that leaves two zoom segments, the second at 6..7.
+        fn two_zooms(editor: &mut EditorWindow) {
+            editor.project.timeline = Some(
+                serde_json::from_value(serde_json::json!({
+                    "segments": [{"recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 10.0}],
+                    "zoomSegments": [
+                        {"start": 1.0, "end": 2.0, "amount": 1.5, "mode": "auto"},
+                        {"start": 6.0, "end": 7.0, "amount": 1.5, "mode": "auto"}
+                    ]
+                }))
+                .unwrap(),
+            );
+            editor.history.record(&editor.project);
+            editor.rebuild_timeline();
+        }
+
+        /// The state `begin_segment_drag` leaves for a body drag on zoom `index`.
+        fn press_zoom(editor: &mut EditorWindow, index: usize, moved: bool) {
+            let (start, end) = zoom_segments(editor)[index];
+            editor.history.pause();
+            editor.drag = Some(Drag {
+                track: TrackKind::Zoom,
+                index,
+                kind: DragKind::Move {
+                    start,
+                    end,
+                    bounds: DragBounds {
+                        min: -10.,
+                        max: 10.,
+                    },
+                },
+                down_x: 100.,
+                origin_x: moved.then_some(100.),
+                moved,
+                threshold: 2.,
+                selects_on_click: true,
+                shift: false,
+                multi: false,
+                press_time: start,
+                paused: true,
+            });
+        }
+
+        #[gpui::test]
+        fn undo_during_a_segment_drag_reverts_that_drag(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, cx| {
+                two_zooms(editor);
+                press_zoom(editor, 1, true);
+                editor.edit_live(
+                    |timeline| edits::move_segment(timeline, TrackKind::Zoom, 1, 4.0, 5.0),
+                    cx,
+                );
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.drag.is_none());
+                assert_eq!(zoom_segments(editor), [(1.0, 2.0), (6.0, 7.0)]);
+                assert!(editor.history.can_redo());
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.drag_mouse_move(400., true, window, cx);
+                editor.drag_mouse_up(window, cx);
+            });
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(zoom_segments(editor), [(1.0, 2.0), (6.0, 7.0)]);
+                assert!(editor.history.can_redo());
+            });
+            cx.simulate_keystrokes("ctrl-shift-z");
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(zoom_segments(editor), [(1.0, 2.0), (4.0, 5.0)]);
+            });
+            cx.simulate_keystrokes("ctrl-z ctrl-z");
+            editor.read_with(cx, |editor, _| assert!(zoom_segments(editor).is_empty()));
+        }
+
+        #[gpui::test]
+        fn undo_during_a_press_drops_it_and_undoes_the_last_edit(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, _| {
+                two_zooms(editor);
+                press_zoom(editor, 1, false);
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.drag.is_none());
+                assert!(zoom_segments(editor).is_empty());
+                assert!(editor.history.can_redo());
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.drag_mouse_move(400., true, window, cx);
+                editor.drag_mouse_up(window, cx);
+            });
+            editor.read_with(cx, |editor, _| {
+                assert!(zoom_segments(editor).is_empty());
+                assert!(editor.history.can_redo());
+                assert!(editor.selection.is_none());
+            });
+        }
+
+        fn shows_row(editor: &EditorWindow, kind: TrackKind) -> bool {
+            editor.timeline.rows.iter().any(|row| row.kind == kind)
+        }
+
+        #[gpui::test]
+        fn undo_and_redo_bring_caption_and_keyboard_rows_back_with_their_overlay(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, _| {
+                editor.project.timeline = Some(
+                    serde_json::from_value(serde_json::json!({
+                        "segments": [{"recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 10.0}],
+                        "zoomSegments": [],
+                        "captionSegments": [{"id": "c", "start": 1.0, "end": 2.0, "text": "hi"}],
+                        "keyboardSegments": [{"id": "k", "start": 3.0, "end": 4.0, "displayText": "A"}]
+                    }))
+                    .unwrap(),
+                );
+                let mut captions = cap_project::CaptionsData::default();
+                captions.settings.enabled = true;
+                editor.project.captions = Some(captions);
+                let mut keyboard = cap_project::KeyboardData::default();
+                keyboard.settings.enabled = true;
+                editor.project.keyboard = Some(keyboard);
+                editor.tracks = TrackLanes::from_project(&editor.project, editor.has_camera);
+                editor.history.record(&editor.project);
+                editor.rebuild_timeline();
+                assert!(shows_row(editor, TrackKind::Caption));
+                assert!(shows_row(editor, TrackKind::Keyboard));
+            });
+            for kind in [TrackKind::Caption, TrackKind::Keyboard] {
+                editor.update_in(cx, |editor, window, cx| {
+                    editor.delete_single_track(kind, window, cx);
+                    // `project_changed` records nothing until a recording loads.
+                    editor.history.record(&editor.project);
+                    editor.rebuild_timeline();
+                });
+            }
+            editor.read_with(cx, |editor, _| {
+                assert!(!shows_row(editor, TrackKind::Caption));
+                assert!(!shows_row(editor, TrackKind::Keyboard));
+            });
+
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.project.keyboard.as_ref().unwrap().settings.enabled);
+                assert!(shows_row(editor, TrackKind::Keyboard));
+                assert!(!shows_row(editor, TrackKind::Caption));
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.project.captions.as_ref().unwrap().settings.enabled);
+                assert!(shows_row(editor, TrackKind::Caption));
+                assert!(shows_row(editor, TrackKind::Keyboard));
+            });
+            cx.simulate_keystrokes("ctrl-shift-z ctrl-shift-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(!editor.project.keyboard.as_ref().unwrap().settings.enabled);
+                assert!(!shows_row(editor, TrackKind::Caption));
+                assert!(!shows_row(editor, TrackKind::Keyboard));
+            });
+        }
+
+        #[gpui::test]
+        fn undo_during_a_lane_reorder_cancels_it(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, _| {
+                two_zooms(editor);
+                editor.history.pause();
+                editor.lane_reorder = Some(LaneReorder {
+                    source: TrackRow {
+                        kind: TrackKind::Text,
+                        lane: 1,
+                    },
+                    target_index: 0,
+                    down_x: 0.,
+                    down_y: 0.,
+                    pointer_x: 0.,
+                    pointer_y: 0.,
+                    dragging: true,
+                    paused: true,
+                    autoscroll_pending: false,
+                });
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.lane_reorder.is_none());
+                assert!(zoom_segments(editor).is_empty());
+            });
+            editor.update(cx, |editor, _| {
+                editor.project.background.padding = 12.;
+                editor.history.record(&editor.project);
+                assert!(!editor.history.can_redo(), "history is no longer paused");
+            });
+        }
+    }
+
+    /// A 0.6.1 log: the user deleted the clip under the playhead, the
+    /// timeline shrank to before it, and every preview request past the new
+    /// end found no segment. The playhead goes back to the end instead.
+    #[test]
+    fn a_shortened_timeline_brings_the_playhead_back_to_its_end() {
+        assert_eq!(playhead_past_end(10.0, 4.0), Some(4.0));
+        assert_eq!(playhead_past_end(2.0, 4.0), None);
+        assert_eq!(playhead_past_end(4.0, 4.0), None);
+        assert_eq!(playhead_past_end(3.0, 0.0), None);
+    }
+
+    /// An editor window holds its project against deletion from the library
+    /// for as long as it has it open. Giving up the engine, which closing,
+    /// reloading and the editor's own Delete all do first, lets go.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn an_open_editor_holds_its_project_until_it_gives_up_its_engine(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let library = tempfile::tempdir().unwrap();
+        let dirs = [library.path().to_path_buf()];
+        let project_path = library.path().join("open.cap");
+        std::fs::create_dir(&project_path).unwrap();
+        let meta = project_path.join("recording-meta.json");
+        std::fs::write(&meta, b"{}").unwrap();
+        let opened = project_path.canonicalize().unwrap();
+        let held = crate::library::ProjectOpenInEditor::begin(&opened).unwrap();
+        let (editor, cx) = cx.add_window_view(move |window, cx| {
+            let mut editor = EditorWindow::new(opened.clone(), window, cx);
+            editor.hold_project(held);
+            editor
+        });
+
+        assert_eq!(
+            crate::library::delete_recording_directory_in(&dirs, &project_path),
+            Err(tr::dialog::delete_recording::open_in_editor().to_string())
+        );
+        assert!(meta.is_file());
+
+        editor.update_in(cx, |editor, _, _| assert!(editor.take_instance().is_none()));
+        assert_eq!(
+            crate::library::delete_recording_directory_in(&dirs, &project_path),
+            Ok(())
+        );
+        assert!(!project_path.exists());
+    }
+
+    /// An automation's Apply preset waits for an editor still loading its
+    /// project instead of reporting success for a preset it never applied.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn an_automation_preset_waits_for_the_editor_to_load(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        let config = serde_json::to_value(ProjectConfiguration::default()).unwrap();
+        let result = editor.update_in(cx, |editor, window, cx| {
+            editor.apply_preset_config(&config, window, cx)
+        });
+        assert_eq!(result, Err(crate::automation::EDITOR_LOADING.to_string()));
+        assert!(!project.path().join("project-config.json").exists());
+    }
+
+    /// An arrow held in the crop dialog keeps nudging every frame until its
+    /// key-up. A window that loses focus mid-hold (Cmd-Tab) never gets that
+    /// key-up, so deactivation has to release the keys itself.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn deactivating_the_window_releases_a_held_crop_nudge(cx: &mut gpui::TestAppContext) {
+        use crate::editor_crop::{CropBounds, CropState};
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            window.activate_window();
+            editor.crop = Some(CropState::new(
+                (1920, 1080),
+                (401., 226.),
+                CropBounds::new(100., 50., 100., 50.),
+            ));
+            editor.crop.as_mut().unwrap().keys.keys.insert("right");
+            editor.start_crop_ticker(window, cx);
+        });
+        let start = editor.read_with(cx, |editor, _| editor.crop.as_ref().unwrap().raw.x);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let held = editor.read_with(cx, |editor, _| editor.crop.as_ref().unwrap().raw.x);
+        assert!(held > start, "the held arrow nudges while focused");
+
+        cx.deactivate_window();
+        let released = editor.read_with(cx, |editor, _| editor.crop.as_ref().unwrap().raw.x);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            let crop = editor.crop.as_ref().unwrap();
+            assert!(crop.keys.keys.is_empty());
+            assert_eq!(
+                crop.raw.x, released,
+                "no nudges after the window lost focus"
+            );
+        });
+        drop(project);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod boundary_navigation {
+        use super::*;
+
+        struct KeyboardView {
+            editor: Entity<EditorWindow>,
+            check_readiness: bool,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for KeyboardView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = Theme::for_window(window, cx, false);
+                let check_readiness = self.check_readiness;
+                self.editor.update(cx, |editor, cx| {
+                    div()
+                        .size_full()
+                        .track_focus(&editor.focus)
+                        .on_key_down(cx.listener(move |editor, event, window, cx| {
+                            if check_readiness {
+                                editor.on_key(event, window, cx);
+                            } else {
+                                editor.on_ready_key(event, window, cx);
+                            }
+                        }))
+                        .on_key_up(cx.listener(|editor, event: &gpui::KeyUpEvent, _, cx| {
+                            editor.crop_key_up(event, cx);
+                        }))
+                        .child(ui::TextInput::plain(&theme, "name", &editor.name_input))
+                })
+            }
+        }
+
+        // The ready-handler fixture bypasses media loading; the gated fixture separately
+        // checks that a loading project cannot issue transport commands.
+        fn fixture(
+            cx: &mut gpui::TestAppContext,
+            check_readiness: bool,
+        ) -> (
+            Entity<EditorWindow>,
+            TransportDriver,
+            &mut gpui::VisualTestContext,
+        ) {
+            let project = tempfile::tempdir().unwrap();
+            let (handle, driver, _) = transport();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                ui::bind_text_input_keys(cx);
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| {
+                    editor.transport = Some(handle);
+                    editor.total = 30.;
+                    editor.name_input.update(cx, |input, cx| {
+                        input.set_disabled(false, cx);
+                        input.set_text("Recording", cx);
+                    });
+                    window.focus(&editor.focus, cx);
+                });
+                KeyboardView {
+                    editor,
+                    check_readiness,
+                    _project: project,
+                }
+            });
+            let editor = view.read_with(cx, |view, _| view.editor.clone());
+            (editor, driver, cx)
+        }
+
+        fn desired(driver: &TransportDriver) -> Desired {
+            *driver.desired.lock().unwrap()
+        }
+
+        #[gpui::test]
+        fn boundary_keys_pause_and_seek_the_existing_transport(cx: &mut gpui::TestAppContext) {
+            let (editor, driver, cx) = fixture(cx, false);
+            for (key, seconds) in [("up", 0.), ("down", 30.), ("home", 0.), ("end", 30.)] {
+                editor.update(cx, |editor, _| {
+                    editor.playing = true;
+                    editor.view.playing = true;
+                    editor.playhead = 12.;
+                    editor.view.preview_time = Some(12.);
+                    editor.scene_preview_time = Some(12.);
+                    editor.transport.as_ref().unwrap().play_from(720);
+                });
+                let generation = desired(&driver).seek_gen;
+                cx.simulate_keystrokes(key);
+                let requested = desired(&driver);
+                assert_eq!(requested.seek, Some((seconds * 60.) as u32), "{key}");
+                assert_eq!(requested.seek_gen, generation + 1, "{key}");
+                assert!(!requested.playing, "{key}");
+                editor.read_with(cx, |editor, _| {
+                    assert_eq!(editor.playhead, seconds, "{key}");
+                    assert_eq!(editor.view.playhead, seconds, "{key}");
+                    assert_eq!(editor.preview_or_playhead(), seconds, "{key}");
+                    assert!(editor.view.preview_time.is_none(), "{key}");
+                    assert!(editor.scene_preview_time.is_none(), "{key}");
+                    assert!(!editor.playing && !editor.view.playing, "{key}");
+                });
+            }
+        }
+
+        #[gpui::test]
+        fn boundary_keys_preserve_input_menu_and_canvas_ownership(cx: &mut gpui::TestAppContext) {
+            let (editor, driver, cx) = fixture(cx, false);
+            let initial = desired(&driver);
+            let (input, focus) = editor.read_with(cx, |editor, cx| {
+                (
+                    editor.name_input.read(cx).focus_handle(),
+                    editor.focus.clone(),
+                )
+            });
+            cx.update(|window, cx| window.focus(&input, cx));
+            cx.simulate_keystrokes("up down home end");
+            assert_eq!(desired(&driver), initial);
+
+            cx.update(|window, cx| window.focus(&focus, cx));
+            editor.update(cx, |editor, _| {
+                editor.sidebar.menu = open_sidebar_menu_for_test(
+                    crate::editor_tabs::SidebarMenu::BackgroundCornerStyle,
+                );
+            });
+            cx.simulate_keystrokes("up down home end");
+            assert_eq!(desired(&driver), initial);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(
+                    editor.sidebar.menu.as_ref().unwrap().state.highlighted,
+                    Some(1)
+                );
+            });
+
+            editor.update(cx, |editor, _| {
+                editor.sidebar.menu = None;
+                editor.canvas_selection = Some(crate::editor_canvas::CanvasSelection::Text(99));
+            });
+            cx.simulate_keystrokes("up down home end");
+            assert_eq!(desired(&driver), initial);
+
+            editor.update(cx, |editor, _| {
+                editor.canvas_selection = None;
+                editor.crop = Some(crate::editor_crop::CropState::new(
+                    (640, 480),
+                    (802., 602.),
+                    crate::editor_crop::CROP_ZERO,
+                ));
+            });
+            cx.simulate_keystrokes("home end");
+            assert_eq!(desired(&driver), initial);
+
+            editor.update(cx, |editor, _| {
+                editor.crop = None;
+                editor.camera3d_picker = true;
+            });
+            cx.simulate_keystrokes("up down home end");
+            assert_eq!(desired(&driver), initial);
+        }
+
+        #[gpui::test]
+        fn boundary_keys_ignore_modifiers_and_repeats(cx: &mut gpui::TestAppContext) {
+            let (_, driver, cx) = fixture(cx, false);
+            let initial = desired(&driver);
+            cx.simulate_keystrokes("shift-up ctrl-down alt-home cmd-end");
+            for key in ["up", "down", "home", "end"] {
+                let keystroke = gpui::Keystroke::parse(key).unwrap();
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: true,
+                    prefer_character_input: false,
+                });
+                let mut modified = keystroke;
+                modified.modifiers.function = true;
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: modified,
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+            }
+            assert_eq!(desired(&driver), initial);
+        }
+
+        #[gpui::test]
+        fn boundary_keys_wait_for_a_ready_editor(cx: &mut gpui::TestAppContext) {
+            let (_, driver, cx) = fixture(cx, true);
+            let initial = desired(&driver);
+            cx.simulate_keystrokes("up down home end");
+            assert_eq!(desired(&driver), initial);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn field_text(
+        editor: &Entity<EditorWindow>,
+        key: crate::editor_panels::FieldKey,
+        cx: &mut gpui::VisualTestContext,
+    ) -> String {
+        editor.read_with(cx, |editor, cx| {
+            editor.field(key).unwrap().read(cx).text().to_string()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_caption_timeline(editor: &mut EditorWindow, captions: &[(&str, f64, f64)]) {
+        editor.project.timeline = Some(TimelineConfiguration {
+            style_segments: Vec::new(),
+            image_segments: Vec::new(),
+            shape_segments: Vec::new(),
+            segments: Vec::new(),
+            transitions: Vec::new(),
+            zoom_segments: Vec::new(),
+            scene_segments: Vec::new(),
+            mask_segments: Vec::new(),
+            text_segments: Vec::new(),
+            caption_segments: captions
+                .iter()
+                .map(|(id, start, end)| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": id,
+                        "start": start,
+                        "end": end,
+                        "text": format!("caption {id}"),
+                    }))
+                    .unwrap()
+                })
+                .collect(),
+            keyboard_segments: Vec::new(),
+            audio_segments: Vec::new(),
+            camera3d_segments: Vec::new(),
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    #[ignore = "manual preset menu repaint benchmark"]
+    fn benchmark_presets_menu_repaint(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("benchmark".into(), window, cx);
+            editor.presets_menu = None;
+        });
+        let config = crate::presets::preset_config(&ProjectConfiguration::default());
+        for count in [5, 50] {
+            let store = crate::presets::PresetsStore {
+                presets: (0..count)
+                    .map(|index| crate::presets::PresetEntry {
+                        name: format!("Preset {index}"),
+                        config: config.clone(),
+                    })
+                    .collect(),
+                default: Some(count - 1),
+            };
+            editor.update_in(cx, |editor, _, _| {
+                editor.presets_menu = Some(PresetsMenu {
+                    origin: point(px(0.), px(0.)),
+                    store: store.clone(),
+                    submenu: None,
+                    scroll: gpui::ScrollHandle::new(),
+                });
+            });
+            let mut samples = Vec::new();
+            for _ in 0..32 {
+                cx.draw(
+                    point(px(0.), px(0.)),
+                    gpui::size(px(800.), px(600.)),
+                    |_, cx| {
+                        editor.update(cx, |editor, cx| {
+                            let started = std::time::Instant::now();
+                            for _ in 0..10 {
+                                drop(std::hint::black_box(editor.render_presets_menu(cx)));
+                            }
+                            samples.push(started.elapsed().as_secs_f64() * 1_000_000. / 10.);
+                        });
+                        div()
+                    },
+                );
+            }
+            samples.remove(0);
+            samples.sort_by(f64::total_cmp);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.presets_menu.as_ref().unwrap().store, store);
+            });
+            println!(
+                "presets={count} config_bytes={} samples=31 repaints_per_sample=10 median_us={:.3}",
+                serde_json::to_vec(&config).unwrap().len(),
+                samples[samples.len() / 2]
+            );
+        }
+    }
+
+    /// The style-edit scope swaps the overridden configuration into
+    /// `self.project`; controls built inside it must borrow that project
+    /// instead of cloning it once per slider. Pin both halves: the override is
+    /// visible while the scope is active, and the base project comes back
+    /// (with a clone) once it ends.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn style_controls_borrow_the_scoped_project(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, _window, _cx| {
+            let mut config = editor.project.clone();
+            config.timeline = Some(cap_project::TimelineConfiguration {
+                segments: Vec::new(),
+                transitions: Vec::new(),
+                zoom_segments: Vec::new(),
+                scene_segments: Vec::new(),
+                mask_segments: Vec::new(),
+                text_segments: Vec::new(),
+                caption_segments: Vec::new(),
+                keyboard_segments: Vec::new(),
+                audio_segments: Vec::new(),
+                style_segments: vec![cap_project::StyleSegment {
+                    overrides: cap_project::StyleOverrides {
+                        background: Some(cap_project::BackgroundConfiguration {
+                            padding: 77.5,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                image_segments: Vec::new(),
+                shape_segments: Vec::new(),
+                camera3d_segments: Vec::new(),
+            });
+            editor.project = config;
+            editor.sidebar.style_target = Some((0, crate::editor_sidebar::StyleGroup::Background));
+            let base_padding = editor.project.background.padding;
+
+            editor.with_style_controls(|editor| {
+                assert_eq!(editor.project.background.padding, 77.5);
+                let scoped = editor.style_control_project();
+                assert!(matches!(&scoped, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(scoped.background.padding, 77.5);
+            });
+
+            assert_eq!(editor.project.background.padding, base_padding);
+            // Outside the scope the method still owns the override for the
+            // control builders; only the base project itself is restored.
+            let restored = editor.style_control_project();
+            assert!(matches!(&restored, std::borrow::Cow::Owned(_)));
+            assert_eq!(restored.background.padding, 77.5);
+        });
+    }
+
+    /// Manual A/B benchmark for the style-edit scope. Run with:
+    /// `cargo test -p cap-desktop-gpui --bin cap-gpui -- --ignored benchmark_style_control_repaint --nocapture`
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    #[ignore = "manual style-control repaint benchmark"]
+    fn benchmark_style_control_repaint(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, _window, _cx| {
+            let mut config = editor.project.clone();
+            config.timeline = Some(cap_project::TimelineConfiguration {
+                segments: vec![cap_project::TimelineSegment::default(); 2_000],
+                transitions: Vec::new(),
+                zoom_segments: Vec::new(),
+                scene_segments: Vec::new(),
+                mask_segments: Vec::new(),
+                text_segments: Vec::new(),
+                caption_segments: Vec::new(),
+                keyboard_segments: Vec::new(),
+                audio_segments: Vec::new(),
+                style_segments: vec![cap_project::StyleSegment {
+                    overrides: cap_project::StyleOverrides {
+                        background: Some(cap_project::BackgroundConfiguration {
+                            padding: 77.5,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }],
+                image_segments: Vec::new(),
+                shape_segments: Vec::new(),
+                camera3d_segments: Vec::new(),
+            });
+            editor.project = config;
+            editor.sidebar.style_target = Some((0, crate::editor_sidebar::StyleGroup::Background));
+            editor.sidebar.tab = crate::editor_sidebar::SidebarTab::Background;
+        });
+
+        let mut samples = Vec::new();
+        for _ in 0..32 {
+            cx.draw(
+                point(px(0.), px(0.)),
+                gpui::size(px(800.), px(600.)),
+                |_, cx| {
+                    editor.update(cx, |editor, cx| {
+                        let started = std::time::Instant::now();
+                        for _ in 0..10 {
+                            drop(std::hint::black_box(editor.with_style_controls(|editor| {
+                                editor.render_sidebar(cx).into_any_element()
+                            })));
+                        }
+                        samples.push(started.elapsed().as_secs_f64() * 1_000_000. / 10.);
+                    });
+                    div()
+                },
+            );
+        }
+        samples.remove(0);
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "style_controls timeline_segments=2000 samples=31 repaints_per_sample=10 median_us={:.3}",
+            samples[samples.len() / 2]
+        );
+    }
+
+    #[test]
+    fn auto_zoom_loads_clicks_without_losing_take_indices() {
+        let root =
+            std::env::temp_dir().join(format!("cap-auto-zoom-clicks-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let click = cap_project::CursorClickEvent {
+            active_modifiers: vec!["Shift".into()],
+            cursor_num: 1,
+            cursor_id: "pointer".into(),
+            time_ms: 4000.0,
+            down: true,
+        };
+        let events = cap_project::CursorEvents {
+            clicks: vec![click.clone()],
+            moves: vec![cap_project::CursorMoveEvent {
+                active_modifiers: Vec::new(),
+                cursor_id: "arrow".into(),
+                time_ms: 4000.0,
+                x: 0.5,
+                y: 0.5,
+            }],
+        };
+        std::fs::write(
+            root.join("cursor.json"),
+            serde_json::to_vec(&events).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(root.join("broken.json"), b"{\"clicks\":[").unwrap();
+        let display = serde_json::json!({ "path": "display.mp4", "fps": 30 });
+        let meta_path = root.join("recording-meta.json");
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "pretty_name": "Auto zoom test", "platform": "MacOS",
+                "segments": [
+                    { "display": display },
+                    { "display": display, "cursor": "missing.json" },
+                    { "display": display, "cursor": "broken.json" },
+                    { "display": display, "cursor": "cursor.json" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_recording_clicks(&root),
+            vec![vec![], vec![], vec![], vec![click.clone()]]
+        );
+        std::fs::write(
+            &meta_path,
+            serde_json::to_vec(&serde_json::json!({
+                "pretty_name": "Auto zoom test", "platform": "MacOS",
+                "display": display, "cursor": "cursor.json"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_recording_clicks(&root), vec![vec![click]]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_zooms_start_at_the_zoom_amount_settings_shows() {
+        let settings = tempfile::tempdir().unwrap();
+        let store = settings.path().join("store");
+        for (contents, expected) in [
+            (r#"{ "general_settings": {} }"#, 2.0),
+            (
+                r#"{ "general_settings": { "defaultZoomAmount": null } }"#,
+                2.0,
+            ),
+            (
+                r#"{ "general_settings": { "defaultZoomAmount": 2.5 } }"#,
+                2.5,
+            ),
+        ] {
+            std::fs::write(&store, contents).unwrap();
+            crate::store::set_test_tauri_store_path(Some(store.clone()));
+            let shown = crate::store::GeneralSettings::load().new_zoom_amount();
+            let amount = new_zoom_amount(cap_project::auto_zoom::AUTO_ZOOM_VERSION);
+            crate::store::set_test_tauri_store_path(None);
+            assert_eq!(f64::from(shown), expected, "{contents}");
+            assert_eq!(amount, expected, "{contents}");
+        }
+    }
+
+    #[test]
+    #[ignore = "set CAP_AUTO_ZOOM_BENCH_PROJECT to a disposable recording bundle"]
+    fn auto_zoom_click_loading_benchmark() {
+        let path = PathBuf::from(std::env::var_os("CAP_AUTO_ZOOM_BENCH_PROJECT").unwrap());
+        let meta = RecordingMeta::load_for_project(&path).unwrap();
+        let RecordingMetaInner::Studio(studio) = &meta.inner else {
+            panic!("benchmark requires a Studio recording");
+        };
+        let full_events = || match &**studio {
+            StudioRecordingMeta::SingleSegment { segment } => {
+                let mut events = segment
+                    .cursor
+                    .as_ref()
+                    .map_or_else(cap_project::CursorEvents::default, |cursor| {
+                        cap_project::CursorEvents::load_from_file(&meta.path(cursor)).unwrap()
+                    });
+                studio.stabilize_cursor_shapes(None, &mut events);
+                vec![events.clicks]
+            }
+            StudioRecordingMeta::MultipleSegments { inner } => inner
+                .segments
+                .iter()
+                .map(|segment| segment.cursor_events(&meta).clicks)
+                .collect(),
+        };
+        let times = |clips: Vec<Vec<cap_project::CursorClickEvent>>| {
+            clips
+                .into_iter()
+                .map(|clicks| {
+                    clicks
+                        .into_iter()
+                        .map(|click| click.time_ms)
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(full_events()), times(load_recording_clicks(&path)));
+        for round in 0..7 {
+            for full in if round % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            } {
+                let start = std::time::Instant::now();
+                let clicks = if full {
+                    full_events()
+                } else {
+                    load_recording_clicks(&path)
+                };
+                std::hint::black_box(&clicks);
+                println!(
+                    "round={round} full_events={full} elapsed_ms={:.3}",
+                    start.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+    }
 
     #[test]
     fn importing_short_audio_keeps_source_and_probes_copied_duration() {
@@ -11972,6 +16242,7 @@ mod tests {
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 }],
                 transitions: Vec::new(),
@@ -11985,6 +16256,7 @@ mod tests {
                 camera3d_segments: Vec::new(),
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
             }),
             captions: Some(cap_project::CaptionsData {
                 segments: vec![cap_project::CaptionSegment {
@@ -11993,6 +16265,7 @@ mod tests {
                     end: 4.0,
                     text: "hello world".into(),
                     words,
+                    recording_clip: None,
                 }],
                 source_timed: true,
                 ..Default::default()
@@ -12014,6 +16287,92 @@ mod tests {
         assert_eq!(project.timeline.as_ref().unwrap().caption_segments.len(), 1);
     }
 
+    // A migrated 10 s recording cut into 4..12 and 12..14 (a held tail from
+    // 10 s) with a 1 s crossfade, so both pieces of the same recording
+    // overlap at 7..8. A caption tied to it at 12.2..13.8 shows at 7.2..8.8
+    // through the second piece, and splitting it at 7.9, inside the overlap,
+    // cuts it at 12.9 rather than at the first piece's 11.9.
+    #[test]
+    fn a_tied_caption_inside_a_crossfade_of_its_own_clip_splits() {
+        let mut project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [
+                    { "recordingSegment": 0, "start": 4.0, "end": 12.0, "timescale": 1.0 },
+                    { "recordingSegment": 0, "start": 12.0, "end": 14.0, "timescale": 1.0 }
+                ],
+                "transitions": [{ "segmentIndex": 1, "type": "cross-fade", "duration": 1.0 }],
+                "zoomSegments": []
+            },
+            "captions": {
+                "segments": [{
+                    "id": "caption-tail", "start": 12.2, "end": 13.8,
+                    "text": "Held tail", "recordingSegment": 0
+                }],
+                "settings": { "enabled": true },
+                "sourceTimed": true
+            }
+        }))
+        .unwrap();
+        cap_project::synchronize_captions(&mut project, &[10.0]);
+        let track = project.timeline.as_ref().unwrap().caption_segments[0].clone();
+        assert!((track.start - 7.2).abs() < 1e-4 && (track.end - 8.8).abs() < 1e-4);
+
+        assert!(split_caption_segment(
+            &mut project,
+            0,
+            7.9 - track.start,
+            &[10.0]
+        ));
+        let halves: Vec<_> = project
+            .captions
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .map(|segment| {
+                let near = |time: f32| (f64::from(time) * 1000.0).round() / 1000.0;
+                (
+                    near(segment.start),
+                    near(segment.end),
+                    segment.recording_clip,
+                )
+            })
+            .collect();
+        assert_eq!(halves, [(12.2, 12.9, Some(0)), (12.9, 13.8, Some(0))]);
+    }
+
+    #[test]
+    fn both_halves_of_a_split_hand_added_caption_survive_a_new_transcript() {
+        let mut project: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+            "timeline": {
+                "segments": [{ "start": 0.0, "end": 10.0, "timescale": 1.0 }],
+                "zoomSegments": []
+            },
+            "captions": {
+                "segments": [{ "id": "caption-1-a", "start": 4.0, "end": 6.0, "text": "Chapter two" }],
+                "settings": { "enabled": true },
+                "sourceTimed": true
+            }
+        }))
+        .unwrap();
+        cap_project::synchronize_captions(&mut project, &[10.0]);
+
+        assert!(split_caption_segment(&mut project, 0, 1.0, &[10.0]));
+        let ids: Vec<String> = project
+            .captions
+            .as_ref()
+            .unwrap()
+            .segments
+            .iter()
+            .map(|segment| segment.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|id| id.starts_with("caption-")), "{ids:?}");
+
+        crate::transcription::apply_caption_result(&mut project, Vec::new(), "en", &[10.0], 10.0);
+        assert_eq!(project.captions.as_ref().unwrap().segments.len(), 2);
+    }
+
     #[test]
     fn caption_split_delete_survives_a_repeated_trimmed_edl() {
         let mut project = ProjectConfiguration {
@@ -12027,6 +16386,7 @@ mod tests {
                         name: None,
                         speed_audio_mode: None,
                         hide_cursor: None,
+                        voice_eq: None,
                         volume: None,
                     },
                     cap_project::TimelineSegment {
@@ -12037,6 +16397,7 @@ mod tests {
                         name: None,
                         speed_audio_mode: None,
                         hide_cursor: None,
+                        voice_eq: None,
                         volume: None,
                     },
                 ],
@@ -12051,6 +16412,7 @@ mod tests {
                 camera3d_segments: Vec::new(),
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
             }),
             captions: Some(cap_project::CaptionsData {
                 segments: vec![cap_project::CaptionSegment {
@@ -12070,6 +16432,7 @@ mod tests {
                             end: 4.0,
                         },
                     ],
+                    recording_clip: None,
                 }],
                 source_timed: true,
                 ..Default::default()
@@ -12123,7 +16486,7 @@ mod tests {
         let layout = EditorVerticalLayout::new(652., DEFAULT_TIMELINE_HEIGHT);
         assert_eq!(layout.player_min_height, MIN_PLAYER_HEIGHT);
         assert_eq!(layout.timeline_height, DEFAULT_TIMELINE_HEIGHT);
-        assert_eq!(editor_player_width(992.), 550.);
+        assert_eq!(editor_player_width(992., SIDEBAR_WIDTH), 550.);
     }
 
     #[test]
@@ -12206,7 +16569,7 @@ mod tests {
         assert!(!compact_header_controls(992., false, true));
         assert!(compact_header_controls(800., true, false));
         assert!(compact_header_controls(800., false, true));
-        assert_eq!(editor_player_width(800.), 358.);
+        assert_eq!(editor_player_width(800., SIDEBAR_WIDTH), 358.);
     }
 
     fn open_sidebar_menu_for_test(
@@ -12245,6 +16608,7 @@ mod tests {
 
         for kind in [
             SidebarMenu::BackgroundCornerStyle,
+            SidebarMenu::BackgroundPaddingMode,
             SidebarMenu::CameraBlur,
             SidebarMenu::CameraShape,
             SidebarMenu::CameraCornerStyle,
@@ -12280,6 +16644,7 @@ mod tests {
             timeline: Some(TimelineConfiguration {
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
                 segments: Vec::new(),
                 transitions: Vec::new(),
                 zoom_segments: Vec::new(),
@@ -12335,39 +16700,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_predelete_save_keeps_the_pending_edit_for_retry() {
-        let root = std::env::temp_dir().join(format!(
-            "cap-editor-save-delete-{}",
-            crate::store::new_uuid_v4()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let source = root.join("source.mp4");
-        std::fs::write(&source, b"original recording").unwrap();
-        let config = ProjectConfiguration {
-            aspect_ratio: Some(cap_project::AspectRatio::Square),
-            ..Default::default()
-        };
-        let mut pending = PendingProjectSave {
-            path: Some(source.clone()),
-            config: Some(config),
-        };
-        assert!(pending.try_flush().is_err());
-        assert!(pending.config.is_some());
-        assert_eq!(std::fs::read(&source).unwrap(), b"original recording");
-        pending.path = Some(root.clone());
-        pending.try_flush().unwrap();
-        assert!(pending.config.is_none());
-        let saved: ProjectConfiguration =
-            serde_json::from_slice(&std::fs::read(root.join("project-config.json")).unwrap())
-                .unwrap();
-        assert!(matches!(
-            saved.aspect_ratio,
-            Some(cap_project::AspectRatio::Square)
-        ));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn playback_shortcut_is_reserved_for_bare_space_outside_text_fields_and_menus() {
         let space = gpui::Keystroke::parse("space").unwrap();
         assert!(is_playback_shortcut(&space, false, false));
@@ -12386,6 +16718,1064 @@ mod tests {
         }
     }
 
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    mod empty_zoom_lane {
+        use super::*;
+
+        struct LaneView {
+            editor: Entity<EditorWindow>,
+            _driver: TransportDriver,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for LaneView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let viewport_width = f32::from(window.viewport_size().width);
+                self.editor.update(cx, |editor, cx| {
+                    // A column, as in the editor: the body is `flex_1` over an
+                    // absolute scroller, so anything else lays it out zero tall.
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(editor.render_timeline_body(viewport_width, cx))
+                })
+            }
+        }
+
+        // A loaded studio project with recorded cursor data and no zooms yet,
+        // which is when the lane shows its Generate prompt.
+        fn fixture(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+            let project = tempfile::tempdir().unwrap();
+            let (handle, driver, _) = transport();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| {
+                    let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+                        "timeline": {
+                            "segments": [{ "recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 30.0 }],
+                            "zoomSegments": []
+                        }
+                    }))
+                    .unwrap();
+                    editor.set_summary(
+                        ProjectSummary {
+                            recordings: Arc::new(ProjectRecordingsMeta {
+                                segments: Vec::new(),
+                            }),
+                            pretty_name: "Recording".into(),
+                            timeline: TimelineModel::build(&config, false, false),
+                            duration: 30.,
+                            has_camera: false,
+                            has_cursor_data: true,
+                            has_keyboard_data: false,
+                            recorded_cursor_family: None,
+                            clip_display_durations: vec![30.],
+                            recording_duration: 30.,
+                            multiple_clips: false,
+                            has_microphone: false,
+                            has_system_audio: false,
+                            mic_channels: None,
+                            recording_clips: 1,
+                            recorded_fps: Vec::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                    editor.set_project(config, window, cx);
+                    editor.transport = Some(handle);
+                });
+                LaneView {
+                    editor,
+                    _driver: driver,
+                    _project: project,
+                }
+            });
+            (view.read_with(cx, |view, _| view.editor.clone()), cx)
+        }
+
+        fn press(cx: &mut gpui::VisualTestContext, position: Point<Pixels>) {
+            cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(position, MouseButton::Left, gpui::Modifiers::default());
+        }
+
+        #[gpui::test]
+        fn a_press_beside_the_generate_prompt_starts_a_new_zoom(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = fixture(cx);
+            let lane = cx.debug_bounds("zoom-generate-prompt").unwrap();
+            let prompt = cx.debug_bounds("zoom-generate-hit").unwrap();
+            let beside = point(lane.left() + px(24.), lane.center().y);
+            assert!(!prompt.contains(&beside));
+            press(cx, beside);
+            editor.read_with(cx, |editor, _| {
+                assert!(matches!(
+                    editor.drag.as_ref().map(|drag| &drag.kind),
+                    Some(DragKind::CreateZoom { .. })
+                ));
+            });
+        }
+
+        #[gpui::test]
+        fn a_new_zoom_starts_at_the_default_zoom_amount_setting(cx: &mut gpui::TestAppContext) {
+            let settings = tempfile::tempdir().unwrap();
+            let store = settings.path().join("store");
+            std::fs::write(
+                &store,
+                r#"{ "general_settings": { "defaultZoomAmount": 2.5 } }"#,
+            )
+            .unwrap();
+            crate::store::set_test_tauri_store_path(Some(store));
+            let (editor, cx) = fixture(cx);
+            let index = editor.update_in(cx, |editor, window, cx| {
+                editor.create_gap_segment(TrackKind::Zoom, 4., 6., window, cx)
+            });
+            let amount = editor.read_with(cx, |editor, _| {
+                editor.project.timeline.as_ref().unwrap().zoom_segments[index].amount
+            });
+            crate::store::set_test_tauri_store_path(None);
+            assert_eq!(amount, 2.5);
+        }
+
+        #[gpui::test]
+        fn a_press_on_the_generate_prompt_copy_does_not_start_a_zoom(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = fixture(cx);
+            let prompt = cx.debug_bounds("zoom-generate-hit").unwrap();
+            press(cx, point(prompt.left() + px(4.), prompt.center().y));
+            editor.read_with(cx, |editor, _| assert!(editor.drag.is_none()));
+        }
+
+        #[gpui::test]
+        fn a_press_beside_the_prompt_while_generating_does_not_start_a_zoom(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = fixture(cx);
+            editor.update(cx, |editor, cx| {
+                editor.generating_auto_zoom = true;
+                cx.notify();
+            });
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            let lane = cx.debug_bounds("zoom-generate-prompt").unwrap();
+            press(cx, point(lane.left() + px(24.), lane.center().y));
+            editor.read_with(cx, |editor, _| assert!(editor.drag.is_none()));
+        }
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    mod clip_transitions {
+        use super::*;
+
+        struct ClipRowView {
+            editor: Entity<EditorWindow>,
+            _driver: TransportDriver,
+            _project: tempfile::TempDir,
+        }
+
+        impl Render for ClipRowView {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let viewport_width = f32::from(window.viewport_size().width);
+                self.editor.update(cx, |editor, cx| {
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .child(editor.render_timeline_body(viewport_width, cx))
+                })
+            }
+        }
+
+        /// One 10s recording split at 4s: the two halves the bug report was
+        /// about.
+        fn split_clip(
+            cx: &mut gpui::TestAppContext,
+        ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+            let project = tempfile::tempdir().unwrap();
+            let (handle, driver, _) = transport();
+            let (view, cx) = cx.add_window_view(move |window, cx| {
+                let editor = cx.new(|cx| EditorWindow::new(project.path().into(), window, cx));
+                editor.update(cx, |editor, cx| {
+                    let config: ProjectConfiguration = serde_json::from_value(serde_json::json!({
+                        "timeline": {
+                            "segments": [
+                                { "recordingSegment": 0, "timescale": 1.0, "start": 0.0, "end": 4.0 },
+                                { "recordingSegment": 0, "timescale": 1.0, "start": 4.0, "end": 10.0 }
+                            ],
+                            "zoomSegments": []
+                        }
+                    }))
+                    .unwrap();
+                    editor.set_summary(
+                        ProjectSummary {
+                            recordings: Arc::new(ProjectRecordingsMeta {
+                                segments: Vec::new(),
+                            }),
+                            pretty_name: "Recording".into(),
+                            timeline: TimelineModel::build(&config, false, false),
+                            duration: 10.,
+                            has_camera: false,
+                            has_cursor_data: false,
+                            has_keyboard_data: false,
+                            recorded_cursor_family: None,
+                            clip_display_durations: vec![10.],
+                            recording_duration: 10.,
+                            multiple_clips: false,
+                            has_microphone: false,
+                            has_system_audio: false,
+                            mic_channels: None,
+                            recording_clips: 1,
+                            recorded_fps: Vec::new(),
+                        },
+                        window,
+                        cx,
+                    );
+                    editor.set_project(config, window, cx);
+                    editor.transport = Some(handle);
+                });
+                ClipRowView {
+                    editor,
+                    _driver: driver,
+                    _project: project,
+                }
+            });
+            (view.read_with(cx, |view, _| view.editor.clone()), cx)
+        }
+
+        /// Where output time `time` sits on screen, and the seconds one pixel
+        /// covers.
+        fn x_of(
+            editor: &Entity<EditorWindow>,
+            cx: &mut gpui::VisualTestContext,
+            time: f64,
+        ) -> (f32, f64) {
+            let viewport_width = cx.update(|window, _| f32::from(window.viewport_size().width));
+            editor.read_with(cx, |editor, _| {
+                let secs_per_pixel = editor.secs_per_pixel(viewport_width);
+                (
+                    timeline::content_left()
+                        + ((time - editor.view.transform.position) / secs_per_pixel) as f32,
+                    secs_per_pixel,
+                )
+            })
+        }
+
+        fn clip_row_y(cx: &mut gpui::VisualTestContext) -> Pixels {
+            cx.debug_bounds("timeline-row-Clip-0").unwrap().center().y
+        }
+
+        fn drag_to(editor: &Entity<EditorWindow>, cx: &mut gpui::VisualTestContext, x: f32) {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.drag_mouse_move(x - 1., false, window, cx);
+                editor.drag_mouse_move(x, false, window, cx);
+                editor.drag_mouse_up(window, cx);
+            });
+            cx.run_until_parked();
+        }
+
+        fn transition(
+            editor: &Entity<EditorWindow>,
+            cx: &mut gpui::VisualTestContext,
+        ) -> Option<cap_project::ClipTransition> {
+            editor.read_with(cx, |editor, _| {
+                editor
+                    .project
+                    .timeline
+                    .as_ref()
+                    .and_then(|timeline| timeline.effective_transition(1))
+            })
+        }
+
+        #[gpui::test]
+        fn dragging_one_half_of_a_split_clip_onto_the_other_makes_a_transition(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = split_clip(cx);
+            let (x, secs_per_pixel) = x_of(&editor, cx, 7.0);
+            let y = clip_row_y(cx);
+            cx.simulate_mouse_move(point(px(x), y), None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(
+                point(px(x), y),
+                MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            let pull = (0.6 / secs_per_pixel) as f32;
+            drag_to(&editor, cx, x - pull);
+
+            let made = transition(&editor, cx).expect("the drag made a transition");
+            assert_eq!(made.kind, cap_project::ClipTransitionType::CrossFade);
+            assert!(
+                (made.duration - 0.6).abs() < secs_per_pixel * 2.,
+                "{made:?}"
+            );
+            editor.read_with(cx, |editor, _| {
+                assert!((editor.timeline.total_duration - (10. - made.duration)).abs() < 1e-9);
+                assert!(editor.transition_drag_base.is_none());
+            });
+
+            editor.update_in(cx, |editor, window, cx| editor.undo(window, cx));
+            assert!(
+                transition(&editor, cx).is_none(),
+                "one undo takes the whole drag back"
+            );
+            editor.update_in(cx, |editor, window, cx| editor.redo(window, cx));
+            assert_eq!(
+                transition(&editor, cx).map(|t| t.duration),
+                Some(made.duration)
+            );
+        }
+
+        /// A caption is stored in recording time and projected onto the
+        /// timeline; a transition drag moves its clip, so the words have to
+        /// be projected again with the box, not only the box rippled.
+        #[gpui::test]
+        fn a_transition_drag_moves_caption_words_with_their_clip(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            editor.update(cx, |editor, cx| {
+                editor.project.captions = Some(cap_project::CaptionsData {
+                    segments: vec![cap_project::CaptionSegment {
+                        id: "said".into(),
+                        start: 6.0,
+                        end: 7.0,
+                        text: "hello there".into(),
+                        words: vec![
+                            cap_project::CaptionWord {
+                                text: "hello".into(),
+                                start: 6.0,
+                                end: 6.5,
+                            },
+                            cap_project::CaptionWord {
+                                text: "there".into(),
+                                start: 6.5,
+                                end: 7.0,
+                            },
+                        ],
+                        recording_clip: None,
+                    }],
+                    settings: Default::default(),
+                    source_timed: true,
+                });
+                editor.synchronize_caption_track(true);
+                editor.rebuild_timeline();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let caption = |editor: &Entity<EditorWindow>, cx: &mut gpui::VisualTestContext| {
+                editor.read_with(cx, |editor, _| {
+                    let segment =
+                        editor.project.timeline.as_ref().unwrap().caption_segments[0].clone();
+                    (segment.start, segment.words[0].start)
+                })
+            };
+            let (start, word) = caption(&editor, cx);
+            assert!((start - 6.0).abs() < 1e-6 && (f64::from(word) - 6.0).abs() < 1e-4);
+
+            let (x, secs_per_pixel) = x_of(&editor, cx, 7.0);
+            let y = clip_row_y(cx);
+            cx.simulate_mouse_move(point(px(x), y), None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(
+                point(px(x), y),
+                MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            drag_to(&editor, cx, x - (0.6 / secs_per_pixel) as f32);
+            let made = transition(&editor, cx).expect("the drag made a transition");
+
+            let (start, word) = caption(&editor, cx);
+            let expected = 6.0 - made.duration;
+            assert!(
+                (start - expected).abs() < 1e-3,
+                "box at {start}, expected {expected}"
+            );
+            assert!(
+                (f64::from(word) - expected).abs() < 1e-3,
+                "first word at {word}, box at {start}"
+            );
+        }
+
+        #[gpui::test]
+        fn a_transition_drag_moves_transcript_words_with_their_clip(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            let word_output = |editor: &Entity<EditorWindow>, cx: &mut gpui::VisualTestContext| {
+                editor.update(cx, |editor, _| {
+                    editor.transcript_refresh();
+                    editor
+                        .transcript
+                        .edl
+                        .as_ref()
+                        .unwrap()
+                        .source_to_output(6.0)
+                })
+            };
+            editor.update(cx, |editor, _| {
+                editor.project.captions = Some(cap_project::CaptionsData {
+                    segments: vec![cap_project::CaptionSegment {
+                        id: "said".into(),
+                        start: 6.0,
+                        end: 7.0,
+                        text: "hello".into(),
+                        words: vec![cap_project::CaptionWord {
+                            text: "hello".into(),
+                            start: 6.0,
+                            end: 7.0,
+                        }],
+                        recording_clip: None,
+                    }],
+                    settings: Default::default(),
+                    source_timed: true,
+                });
+                editor.transcript.open = true;
+                editor.transcript.dirty = true;
+            });
+            assert_eq!(word_output(&editor, cx), Some(6.0));
+
+            let (x, secs_per_pixel) = x_of(&editor, cx, 7.0);
+            let y = clip_row_y(cx);
+            cx.simulate_mouse_move(point(px(x), y), None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(
+                point(px(x), y),
+                MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            drag_to(&editor, cx, x - (0.6 / secs_per_pixel) as f32);
+            let made = transition(&editor, cx).expect("the drag made a transition");
+
+            let output = word_output(&editor, cx).unwrap();
+            let expected = 6.0 - made.duration;
+            assert!(
+                (output - expected).abs() < 1e-9,
+                "the word plays at {expected}, the transcript seeks to {output}"
+            );
+        }
+
+        #[gpui::test]
+        fn renumbering_the_clips_closes_the_transition_popover(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            editor.update(cx, |editor, cx| {
+                let timeline = editor.project.timeline.as_mut().unwrap();
+                assert!(edits::split_clip_segment(timeline, 7.0, None));
+                for index in [1, 2] {
+                    assert!(crate::editor_clips::set_clip_transition(
+                        timeline,
+                        index,
+                        cap_project::ClipTransitionType::CrossFade,
+                        0.5,
+                    ));
+                }
+                editor.rebuild_timeline();
+                cx.notify();
+            });
+            editor.update_in(cx, |editor, window, cx| {
+                editor.open_transition_popover(2, point(px(400.), px(500.)), window, cx);
+            });
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.transition_popover_index(), Some(2));
+            });
+
+            // Splitting the first clip moves the cut the popover was on to
+            // index 3, and puts a different transition at index 2.
+            editor.update(cx, |editor, cx| {
+                let timeline = editor.project.timeline.as_mut().unwrap();
+                assert!(edits::split_clip_segment(timeline, 1.0, Some(0)));
+                assert!(timeline.effective_transition(2).is_some());
+                editor.rebuild_timeline();
+                cx.notify();
+            });
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.transition_popover_index(), None);
+            });
+        }
+
+        #[gpui::test]
+        fn a_press_that_moves_right_first_only_selects_the_clip(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            let (x, _) = x_of(&editor, cx, 7.0);
+            let y = clip_row_y(cx);
+            cx.simulate_mouse_move(point(px(x), y), None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(
+                point(px(x), y),
+                MouseButton::Left,
+                gpui::Modifiers::default(),
+            );
+            drag_to(&editor, cx, x + 40.);
+            assert!(transition(&editor, cx).is_none());
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(
+                    editor.selection,
+                    Some(Selection::single(TrackKind::Clip, 1))
+                );
+            });
+        }
+
+        #[gpui::test]
+        fn the_plus_at_a_cut_adds_a_transition_and_opens_its_popover(
+            cx: &mut gpui::TestAppContext,
+        ) {
+            let (editor, cx) = split_clip(cx);
+            let (x, _) = x_of(&editor, cx, 6.0);
+            let y = clip_row_y(cx);
+            cx.simulate_mouse_move(point(px(x), y), None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            let chip = cx
+                .debug_bounds("clip-transition-add-1")
+                .expect("hovering the clip shows the + at its cut");
+            cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::default());
+            cx.simulate_click(chip.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+
+            let made = transition(&editor, cx).expect("the + made a transition");
+            assert_eq!(made.kind, cap_project::ClipTransitionType::CrossFade);
+            assert_eq!(made.duration, DEFAULT_CLIP_TRANSITION_DURATION);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.transition_popover_index(), Some(1));
+            });
+
+            editor.update_in(cx, |editor, window, cx| {
+                editor.set_clip_transition(
+                    1,
+                    Some((cap_project::ClipTransitionType::PushUp, made.duration)),
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                transition(&editor, cx).map(|t| t.kind),
+                Some(cap_project::ClipTransitionType::PushUp)
+            );
+            editor.update_in(cx, |editor, window, cx| editor.delete_selection(window, cx));
+            assert!(transition(&editor, cx).is_none());
+            editor.read_with(cx, |editor, _| {
+                assert!(editor.transition_popover.is_none());
+                assert_eq!(editor.project.timeline.as_ref().unwrap().segments.len(), 2);
+            });
+        }
+
+        #[gpui::test]
+        fn split_mode_presses_go_through_a_transition(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            editor.update(cx, |editor, cx| {
+                assert!(crate::editor_clips::set_clip_transition(
+                    editor.project.timeline.as_mut().unwrap(),
+                    1,
+                    cap_project::ClipTransitionType::Zoom,
+                    1.0,
+                ));
+                editor.rebuild_timeline();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("clip-transition-1").is_some());
+            editor.update(cx, |editor, cx| editor.toggle_split_mode(cx));
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("clip-transition-1").is_none(),
+                "the band steps aside so the press reaches the split"
+            );
+        }
+
+        #[gpui::test]
+        fn dragging_a_transitions_edges_changes_its_length(cx: &mut gpui::TestAppContext) {
+            let (editor, cx) = split_clip(cx);
+            editor.update(cx, |editor, cx| {
+                assert!(crate::editor_clips::set_clip_transition(
+                    editor.project.timeline.as_mut().unwrap(),
+                    1,
+                    cap_project::ClipTransitionType::WipeLeft,
+                    1.0,
+                ));
+                editor.rebuild_timeline();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let (_, secs_per_pixel) = x_of(&editor, cx, 0.0);
+            let band = cx
+                .debug_bounds("clip-transition-1")
+                .expect("the transition is drawn");
+            let left_edge = point(band.left() + px(2.), band.center().y);
+            cx.simulate_mouse_move(left_edge, None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(left_edge, MouseButton::Left, gpui::Modifiers::default());
+            let grow = (0.5 / secs_per_pixel) as f32;
+            drag_to(&editor, cx, f32::from(left_edge.x) - grow);
+            let longer = transition(&editor, cx).unwrap();
+            assert_eq!(longer.kind, cap_project::ClipTransitionType::WipeLeft);
+            assert!(
+                (longer.duration - 1.5).abs() < secs_per_pixel * 2.,
+                "{longer:?}"
+            );
+
+            cx.run_until_parked();
+            let band = cx.debug_bounds("clip-transition-1").unwrap();
+            let right_edge = point(band.right() - px(2.), band.center().y);
+            cx.simulate_mouse_move(right_edge, None, gpui::Modifiers::default());
+            cx.simulate_mouse_down(right_edge, MouseButton::Left, gpui::Modifiers::default());
+            drag_to(
+                &editor,
+                cx,
+                f32::from(right_edge.x) - (1.0 / secs_per_pixel) as f32,
+            );
+            let shorter = transition(&editor, cx).unwrap();
+            assert!(
+                (shorter.duration - 0.5).abs() < secs_per_pixel * 2.,
+                "{shorter:?}"
+            );
+        }
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn preview_click_returns_focus_to_the_editor(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("unreadable".into(), window, cx);
+        });
+        let (input_focus, editor_focus) = editor.read_with(cx, |editor, cx| {
+            (
+                editor.name_input.read(cx).focus_handle(),
+                editor.focus.clone(),
+            )
+        });
+
+        cx.update(|window, cx| window.focus(&input_focus, cx));
+        cx.update(|window, _| assert!(input_focus.is_focused(window)));
+
+        let preview = cx.debug_bounds("editor-preview-canvas").unwrap();
+        cx.simulate_mouse_move(preview.center(), None, gpui::Modifiers::default());
+        cx.simulate_click(preview.center(), gpui::Modifiers::default());
+
+        cx.update(|window, _| {
+            assert!(!input_focus.is_focused(window));
+            assert!(editor_focus.is_focused(window));
+        });
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn dialog_click_over_the_preview_keeps_its_focus(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("unreadable".into(), window, cx);
+            editor.open_preset_dialog(PresetDialog::Create { default: false }, window, cx);
+        });
+        let input_focus = editor.read_with(cx, |editor, cx| {
+            editor.preset_name_input.read(cx).focus_handle()
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(input_focus.is_focused(window)));
+
+        let preview = cx.debug_bounds("editor-preview-canvas").unwrap();
+        let title = cx.debug_bounds("preset-dialog").unwrap().origin + point(px(8.), px(8.));
+        assert!(preview.contains(&title));
+        cx.simulate_mouse_move(title, None, gpui::Modifiers::default());
+        cx.simulate_click(title, gpui::Modifiers::default());
+
+        cx.update(|window, _| assert!(input_focus.is_focused(window)));
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn playback_ends_a_held_compare(cx: &mut gpui::TestAppContext) {
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update(cx, |editor, cx| {
+            editor.preview_enhance = true;
+            editor.set_preview_comparing(true, cx);
+            assert!(editor.preview_comparing);
+            assert_eq!(
+                editor.preview_screen_enhancement(),
+                cap_project::ScreenEnhancement::default()
+            );
+            editor.start_playback(0.0, cx);
+            assert!(!editor.preview_comparing);
+            assert_eq!(
+                editor.preview_screen_enhancement(),
+                cap_project::ScreenEnhancement::on()
+            );
+        });
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn caption_download_tick_rebuilds_only_the_sidebar(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("captions".into(), window, cx);
+        });
+        let sidebar = editor.read_with(cx, |editor, _| editor.sidebar_view.clone());
+        let editor_notifies = Rc::new(Cell::new(0));
+        let sidebar_notifies = Rc::new(Cell::new(0));
+        let _subscriptions = cx.update(|_, cx| {
+            let editor_count = editor_notifies.clone();
+            let sidebar_count = sidebar_notifies.clone();
+            [
+                cx.observe(&editor, move |_, _| {
+                    editor_count.set(editor_count.get() + 1)
+                }),
+                cx.observe(&sidebar, move |_, _| {
+                    sidebar_count.set(sidebar_count.get() + 1)
+                }),
+            ]
+        });
+        cx.run_until_parked();
+        editor_notifies.set(0);
+        sidebar_notifies.set(0);
+
+        editor.update(cx, |editor, cx| editor.repaint_caption_download(cx));
+
+        assert_eq!(editor_notifies.get(), 0);
+        assert_eq!(sidebar_notifies.get(), 1);
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn field_sync_rewrites_only_unfocused_fields_whose_value_moved(cx: &mut gpui::TestAppContext) {
+        use crate::{editor_panels::FieldKey, editor_tabs::OffsetKind};
+
+        fn text(
+            editor: &Entity<EditorWindow>,
+            key: FieldKey,
+            cx: &mut gpui::VisualTestContext,
+        ) -> String {
+            editor.read_with(cx, |editor, cx| {
+                editor.field(key).unwrap().read(cx).text().to_string()
+            })
+        }
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        let keys = [
+            FieldKey::CaptionText(0),
+            FieldKey::CaptionStart(0),
+            FieldKey::CaptionEnd(0),
+            FieldKey::CaptionText(1),
+            FieldKey::KeyboardText(0),
+            FieldKey::KeyboardEnd(0),
+            FieldKey::SyncOffset(0, OffsetKind::Mic),
+        ];
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("fields".into(), window, cx);
+            editor.project.timeline = Some(TimelineConfiguration {
+                style_segments: Vec::new(),
+                image_segments: Vec::new(),
+                shape_segments: Vec::new(),
+                segments: Vec::new(),
+                transitions: Vec::new(),
+                zoom_segments: Vec::new(),
+                scene_segments: Vec::new(),
+                mask_segments: Vec::new(),
+                text_segments: Vec::new(),
+                caption_segments: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id": "caption",
+                        "start": 1.25,
+                        "end": 3.5,
+                        "text": "Hello",
+                    }))
+                    .unwrap(),
+                ],
+                keyboard_segments: vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id": "keys",
+                        "start": 0.5,
+                        "end": 2.0,
+                        "displayText": "Cmd K",
+                    }))
+                    .unwrap(),
+                ],
+                audio_segments: Vec::new(),
+                camera3d_segments: Vec::new(),
+            });
+            for key in keys {
+                editor.ensure_field(key, window, cx);
+            }
+            editor.sync_fields(window, cx);
+        });
+        let texts = keys.map(|key| text(&editor, key, cx));
+        assert_eq!(texts, ["Hello", "1.25", "3.50", "", "Cmd K", "2.00", "0"]);
+
+        // An unchanged value leaves the field, and its selection, alone.
+        let caption = editor.read_with(cx, |editor, _| {
+            editor.field(FieldKey::CaptionText(0)).unwrap().clone()
+        });
+        caption.update(cx, |input, cx| input.select_all_text(cx));
+        editor.update_in(cx, |editor, window, cx| editor.sync_fields(window, cx));
+        assert_eq!(caption.read_with(cx, |input, _| input.selection()), 0..5);
+
+        // A moved value is rewritten, except into the field being typed in.
+        let start_focus = editor.read_with(cx, |editor, cx| {
+            editor
+                .field(FieldKey::CaptionStart(0))
+                .unwrap()
+                .read(cx)
+                .focus_handle()
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&start_focus, cx);
+            let segment = &mut editor.project.timeline.as_mut().unwrap().caption_segments[0];
+            segment.start = 2.;
+            segment.text = "Bye".into();
+            editor.sync_fields(window, cx);
+        });
+        assert_eq!(text(&editor, FieldKey::CaptionText(0), cx), "Bye");
+        assert_eq!(caption.read_with(cx, |input, _| input.selection()), 3..3);
+        assert_eq!(text(&editor, FieldKey::CaptionStart(0), cx), "1.25");
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn visible_field_sync_leaves_hidden_fields_until_they_are_visible(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::editor_panels::FieldKey;
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        let visible = [
+            FieldKey::CaptionText(0),
+            FieldKey::CaptionStart(0),
+            FieldKey::CaptionEnd(0),
+        ];
+        let hidden = [
+            FieldKey::CaptionText(1),
+            FieldKey::CaptionStart(1),
+            FieldKey::CaptionEnd(1),
+        ];
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("fields".into(), window, cx);
+            set_caption_timeline(editor, &[("first", 1.25, 3.5), ("second", 4., 6.)]);
+            for key in visible.into_iter().chain(hidden) {
+                editor.ensure_field(key, window, cx);
+            }
+            editor.sync_fields(window, cx);
+        });
+        assert_eq!(
+            hidden.map(|key| field_text(&editor, key, cx)),
+            ["caption second", "4.00", "6.00"]
+        );
+
+        // A hidden field is not touched by a sync that only lists the visible
+        // caption, even after its value moved.
+        editor.update_in(cx, |editor, window, cx| {
+            let segment = &mut editor.project.timeline.as_mut().unwrap().caption_segments[1];
+            segment.text = "caught up".into();
+            segment.start = 5.;
+            segment.end = 7.;
+            editor.sync_visible_fields(&visible, window, cx);
+        });
+        assert_eq!(
+            hidden.map(|key| field_text(&editor, key, cx)),
+            ["caption second", "4.00", "6.00"]
+        );
+
+        // Becoming visible lists it again, and it catches up then.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.sync_visible_fields(&hidden, window, cx);
+        });
+        assert_eq!(
+            hidden.map(|key| field_text(&editor, key, cx)),
+            ["caught up", "5.00", "7.00"]
+        );
+
+        // The all-fields path still catches every hidden field up, which is
+        // the old behaviour the benchmark compares against.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.project.timeline.as_mut().unwrap().caption_segments[1].text = "all".into();
+            editor.sync_fields(window, cx);
+        });
+        assert_eq!(field_text(&editor, FieldKey::CaptionText(1), cx), "all");
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn visible_field_sync_never_overwrites_a_focused_field(cx: &mut gpui::TestAppContext) {
+        use crate::editor_panels::FieldKey;
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        let visible = [
+            FieldKey::CaptionText(0),
+            FieldKey::CaptionStart(0),
+            FieldKey::CaptionEnd(0),
+        ];
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("fields".into(), window, cx);
+            set_caption_timeline(editor, &[("first", 1.25, 3.5)]);
+            for key in visible {
+                editor.ensure_field(key, window, cx);
+            }
+            editor.sync_fields(window, cx);
+        });
+        let start_focus = editor.read_with(cx, |editor, cx| {
+            editor
+                .field(FieldKey::CaptionStart(0))
+                .unwrap()
+                .read(cx)
+                .focus_handle()
+        });
+
+        // The visible caption moved, but its start box is being typed into.
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&start_focus, cx);
+            let segment = &mut editor.project.timeline.as_mut().unwrap().caption_segments[0];
+            segment.start = 2.;
+            segment.text = "Bye".into();
+            editor.sync_visible_fields(&visible, window, cx);
+        });
+        assert_eq!(field_text(&editor, FieldKey::CaptionText(0), cx), "Bye");
+        assert_eq!(field_text(&editor, FieldKey::CaptionStart(0), cx), "1.25");
+    }
+
+    // gpui's test windows have no platform window handle on macOS or Windows, which the editor needs.
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn prepare_sidebar_fields_syncs_only_the_selected_caption_and_the_crop(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::{
+            editor_crop::{CropBounds, CropField, CropState},
+            editor_panels::FieldKey,
+        };
+
+        let project = tempfile::tempdir().unwrap();
+        let project_path = project.path().to_path_buf();
+        let (editor, cx) = cx
+            .add_window_view(move |window, cx| EditorWindow::new(project_path.clone(), window, cx));
+        let caption0 = [
+            FieldKey::CaptionText(0),
+            FieldKey::CaptionStart(0),
+            FieldKey::CaptionEnd(0),
+        ];
+        let caption1 = [
+            FieldKey::CaptionText(1),
+            FieldKey::CaptionStart(1),
+            FieldKey::CaptionEnd(1),
+        ];
+        let crop_fields = [
+            FieldKey::Crop(CropField::Width),
+            FieldKey::Crop(CropField::Height),
+            FieldKey::Crop(CropField::X),
+            FieldKey::Crop(CropField::Y),
+        ];
+        editor.update_in(cx, |editor, window, cx| {
+            editor.set_error("fields".into(), window, cx);
+            set_caption_timeline(editor, &[("first", 1.25, 3.5), ("second", 4., 6.)]);
+            // Both captions were selected at some point, so both sets of
+            // fields exist and start in sync.
+            for key in caption0.into_iter().chain(caption1) {
+                editor.ensure_field(key, window, cx);
+            }
+            editor.sync_fields(window, cx);
+            editor.crop = Some(CropState::new(
+                (1920, 1080),
+                (510., 331.),
+                CropBounds::new(96., 54., 960., 540.),
+            ));
+            editor.selection = Some(Selection::single(TrackKind::Caption, 0));
+        });
+        assert_eq!(
+            caption1.map(|key| field_text(&editor, key, cx)),
+            ["caption second", "4.00", "6.00"]
+        );
+
+        // Move both captions, then run the production prepare path. It draws
+        // caption 0 and the crop dialog, so caption 1 stays behind.
+        editor.update_in(cx, |editor, window, cx| {
+            let timeline = editor.project.timeline.as_mut().unwrap();
+            timeline.caption_segments[0].text = "visible".into();
+            timeline.caption_segments[0].start = 1.5;
+            timeline.caption_segments[0].end = 3.0;
+            timeline.caption_segments[1].text = "hidden".into();
+            editor.prepare_sidebar_fields(window, cx);
+        });
+        assert_eq!(field_text(&editor, FieldKey::CaptionText(0), cx), "visible");
+        assert_eq!(field_text(&editor, FieldKey::CaptionStart(0), cx), "1.50");
+        assert_eq!(field_text(&editor, FieldKey::CaptionEnd(0), cx), "3.00");
+        assert_eq!(
+            field_text(&editor, FieldKey::CaptionText(1), cx),
+            "caption second"
+        );
+
+        // The crop boxes are part of the visible set.
+        let crop = editor.read_with(cx, |editor, _| editor.crop.as_ref().unwrap().real());
+        assert_eq!(
+            crop_fields.map(|key| {
+                let FieldKey::Crop(_) = key else {
+                    unreachable!()
+                };
+                field_text(&editor, key, cx)
+            }),
+            crop_fields.map(|key| {
+                let FieldKey::Crop(field) = key else {
+                    unreachable!()
+                };
+                crate::ui::format_number(field.read(crop))
+            })
+        );
+
+        // Selecting caption 1 makes it visible, and it catches up.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.selection = Some(Selection::single(TrackKind::Caption, 1));
+            editor.prepare_sidebar_fields(window, cx);
+        });
+        assert_eq!(field_text(&editor, FieldKey::CaptionText(1), cx), "hidden");
+
+        // The crop dialog is independent of the timeline: its four fields
+        // still sync through the early-return path.
+        editor.update_in(cx, |editor, window, cx| {
+            editor.project.timeline = None;
+            editor.crop = Some(CropState::new(
+                (1920, 1080),
+                (510., 331.),
+                CropBounds::new(10., 20., 320., 480.),
+            ));
+            editor.prepare_sidebar_fields(window, cx);
+        });
+        let crop = editor.read_with(cx, |editor, _| editor.crop.as_ref().unwrap().real());
+        assert_eq!(
+            crop_fields.map(|key| {
+                let FieldKey::Crop(_) = key else {
+                    unreachable!()
+                };
+                field_text(&editor, key, cx)
+            }),
+            crop_fields.map(|key| {
+                let FieldKey::Crop(field) = key else {
+                    unreachable!()
+                };
+                crate::ui::format_number(field.read(crop))
+            })
+        );
+    }
+
     /// `default_editor_preview_resolution()` is asserted to be 1248x702 in the
     /// Tauri app itself (`lib.rs:192-194`); the render size of a display
     /// recording follows from it.
@@ -12401,6 +17791,57 @@ mod tests {
             preview_resolution(crate::store::EditorPreviewQuality::Quarter),
             XY::new(480, 270)
         );
+    }
+
+    #[test]
+    fn a_half_frame_on_a_retina_canvas_is_redrawn_until_the_canvas_size_lands() {
+        let mut project = ProjectConfiguration::default();
+        let options = cap_rendering::RenderOptions {
+            camera_size: None,
+            screen_size: XY::new(3024, 1964),
+            preserve_screen_alpha: false,
+        };
+        for padding in [0.0, 10.0, 30.0] {
+            project.background.padding = padding;
+            let half = cap_rendering::ProjectUniforms::get_output_size(
+                &options,
+                &project,
+                default_preview_resolution(),
+            );
+            let half = (half.0 as f32, half.1 as f32);
+            for logical in [(640., 400.), (1018., 702.), (1436., 933.), (2560., 1440.)] {
+                let (width, height) = letterbox(logical, half);
+                let canvas = [(width * 2.).round() as u32, (height * 2.).round() as u32];
+                assert!(
+                    sharp_preview_needed(canvas, half),
+                    "{padding} {logical:?}: a 2x canvas magnifies the Half frame"
+                );
+                let sharp = cap_rendering::ProjectUniforms::get_output_size(
+                    &options,
+                    &project,
+                    XY::new(canvas[0], canvas[1]),
+                );
+                assert!(
+                    !sharp_preview_needed(canvas, (sharp.0 as f32, sharp.1 as f32)),
+                    "{padding} {logical:?}: {sharp:?} must cover {canvas:?} or the redraw repeats"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_end_counts_as_answered_by_the_last_frame() {
+        assert_eq!(last_preview_frame(0.0), None);
+        assert_eq!(last_preview_frame(1.0), Some(59));
+        assert_eq!(last_preview_frame(1.01), Some(60));
+    }
+
+    #[test]
+    fn a_frame_drawn_at_or_above_the_canvas_size_needs_no_redraw() {
+        assert!(!sharp_preview_needed([1200, 700], (1248., 702.)));
+        assert!(!sharp_preview_needed([1000, 650], (1018., 702.)));
+        assert!(!sharp_preview_needed([0, 0], (1018., 702.)));
+        assert!(sharp_preview_needed([1436, 990], (1018., 702.)));
     }
 
     #[test]
@@ -12461,6 +17902,42 @@ mod tests {
         ));
     }
 
+    /// Scrubbing across preset captions changes only the caption box, which
+    /// the canvas never draws, so it costs no editor rebuild. A manual
+    /// caption's box is a canvas hit target, so its change does while the
+    /// overlay is live, and not while the pointer is elsewhere.
+    #[test]
+    fn only_a_manual_caption_box_changes_the_canvas_layout() {
+        let base = FrameLayout {
+            display: [0., 0., 1920., 1080.],
+            camera: None,
+            output_size: [1920, 1080],
+            caption: None,
+        };
+        let preset = |bounds| FrameLayout {
+            caption: Some(cap_rendering::CaptionFrameBox::new(bounds, "bottom-center")),
+            ..base
+        };
+        let manual = |bounds| FrameLayout {
+            caption: Some(cap_rendering::CaptionFrameBox::new(bounds, "manual")),
+            ..base
+        };
+        assert_eq!(canvas_hit_layout(preset([0., 0., 10., 10.]), true), base);
+        assert_eq!(
+            canvas_hit_layout(preset([0., 0., 10., 10.]), true),
+            canvas_hit_layout(preset([5., 5., 50., 20.]), true)
+        );
+        assert_ne!(
+            canvas_hit_layout(manual([0., 0., 10., 10.]), true),
+            canvas_hit_layout(manual([5., 5., 50., 20.]), true)
+        );
+        assert_ne!(canvas_hit_layout(manual([0., 0., 10., 10.]), true), base);
+        assert_eq!(
+            canvas_hit_layout(manual([0., 0., 10., 10.]), false),
+            canvas_hit_layout(manual([5., 5., 50., 20.]), false)
+        );
+    }
+
     /// Every failure `EditorInstance::new` would return, plus the one it would
     /// panic on, has to come back as a message.
     #[test]
@@ -12505,24 +17982,133 @@ mod tests {
     #[test]
     fn playhead_never_extrapolates_before_the_epochs_first_sample() {
         // Freshly pressed play, stale anchor: hold the line still.
-        assert_eq!(playhead_extrapolation(true, false, 0.206), 0.0);
-        assert_eq!(playhead_extrapolation(true, false, 1.081), 0.0);
+        assert_eq!(playhead_extrapolation(true, false, 0.206, 1.0), 0.0);
+        assert_eq!(playhead_extrapolation(true, false, 1.081, 2.0), 0.0);
         // Paused, no matter what the anchor says.
-        assert_eq!(playhead_extrapolation(false, true, 0.5), 0.0);
-        assert_eq!(playhead_extrapolation(false, false, 0.5), 0.0);
+        assert_eq!(playhead_extrapolation(false, true, 0.5, 1.0), 0.0);
+        assert_eq!(playhead_extrapolation(false, false, 0.5, 3.0), 0.0);
     }
 
     /// Once the epoch is live the line glides by the wall clock between
     /// samples, capped so a render stall cannot run it far ahead.
     #[test]
     fn playhead_extrapolation_tracks_the_wall_clock_and_caps() {
-        assert_eq!(playhead_extrapolation(true, true, 0.016), 0.016);
+        assert_eq!(playhead_extrapolation(true, true, 0.016, 1.0), 0.016);
         assert_eq!(
-            playhead_extrapolation(true, true, 3.0),
+            playhead_extrapolation(true, true, 3.0, 1.0),
             MAX_PLAYHEAD_EXTRAPOLATION
         );
         // A clock hiccup must not pull the playhead backwards.
-        assert_eq!(playhead_extrapolation(true, true, -0.01), 0.0);
+        assert_eq!(playhead_extrapolation(true, true, -0.01, 1.0), 0.0);
+    }
+
+    #[test]
+    fn playhead_extrapolation_runs_at_the_preview_speed() {
+        assert_eq!(playhead_extrapolation(true, true, 0.016, 2.0), 0.032);
+        assert_eq!(playhead_extrapolation(true, true, 0.016, 0.5), 0.008);
+        assert_eq!(
+            playhead_extrapolation(true, true, 3.0, 3.0),
+            MAX_PLAYHEAD_EXTRAPOLATION * 3.0
+        );
+    }
+
+    #[test]
+    fn preview_speed_shortcuts_follow_the_typed_angle_brackets() {
+        let keystroke =
+            |key: &str, key_char: Option<&str>, modifiers: gpui::Modifiers| gpui::Keystroke {
+                modifiers,
+                key: key.into(),
+                key_char: key_char.map(Into::into),
+            };
+        let shift = gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let none = gpui::Modifiers::default();
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(".", Some(">"), shift)),
+            Some(true)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(",", Some("<"), shift)),
+            Some(false)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(".", None, shift)),
+            Some(true)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(",", None, shift)),
+            Some(false)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke("<", Some("<"), none)),
+            Some(false)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke("<", Some(">"), shift)),
+            Some(true)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(">", None, shift)),
+            Some(true)
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(".", Some(":"), shift)),
+            None
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(".", Some("."), none)),
+            None
+        );
+        assert_eq!(
+            preview_speed_shortcut(&keystroke(",", Some(","), none)),
+            None
+        );
+        for modifiers in [
+            gpui::Modifiers {
+                platform: true,
+                shift: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            gpui::Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                preview_speed_shortcut(&keystroke(".", Some(">"), modifiers)),
+                None
+            );
+        }
+        for key in ["space", "s", "c", "up", "down", "home", "end", "delete"] {
+            let parsed = gpui::Keystroke::parse(key).unwrap();
+            assert_eq!(preview_speed_shortcut(&parsed), None, "{key}");
+            assert!(!is_playback_shortcut(
+                &keystroke(".", Some(">"), shift),
+                false,
+                false
+            ));
+        }
+    }
+
+    /// A paused seek stores exactly the time its engine echo carries, so the
+    /// echo's `playhead_changed` returns before rebuilding the editor again.
+    #[test]
+    fn paused_seek_lands_where_its_echo_does() {
+        for frame in 0..=EDITOR_PREVIEW_FPS * 3600 {
+            let time = (frame as f64 + 0.37) / EDITOR_PREVIEW_FPS as f64;
+            let seeked = seeked_playhead(time, frame, false);
+            assert_eq!(seeked, frame_seconds(frame));
+            assert!((frame_seconds(frame) - seeked).abs() < f64::EPSILON);
+        }
+        assert_eq!(seeked_playhead(1.234, 74, true), 1.234);
     }
 
     /// The perf gate's line. `frames` is what reached the window, `dropped`
@@ -12558,6 +18144,92 @@ mod tests {
             noisy_paints.report(10.0).starts_with("playback fps=60.0 "),
             "paints must not inflate the frame rate"
         );
+    }
+
+    #[test]
+    fn a_lone_collision_replaces_the_unpainted_frame_as_before() {
+        let mut waiting = WaitingFrame::default();
+        assert_eq!(waiting.arrive(1, true, false), [None, Some(1)]);
+        assert_eq!(waiting.arrive(2, true, true), [None, Some(2)]);
+        assert!(!waiting.is_some());
+        for frame in 3..3 + COLLISION_WINDOW {
+            assert_eq!(waiting.arrive(frame, true, false), [None, Some(frame)]);
+        }
+        let later = 3 + COLLISION_WINDOW;
+        assert_eq!(waiting.arrive(later, true, true), [None, Some(later)]);
+        assert!(!waiting.is_some());
+        assert_eq!(
+            waiting.arrive(later + 1, true, false),
+            [None, Some(later + 1)]
+        );
+        assert_eq!(waiting.arrive(later + 2, true, true), [None, None]);
+        assert!(waiting.is_some());
+    }
+
+    #[test]
+    fn a_repeated_collision_waits_for_the_paint() {
+        let mut waiting = WaitingFrame::default();
+        assert_eq!(waiting.arrive(1, true, true), [None, Some(1)]);
+        assert_eq!(waiting.arrive(2, true, false), [None, Some(2)]);
+        assert_eq!(waiting.arrive(3, true, true), [None, None]);
+        assert!(waiting.is_some());
+        assert_eq!(waiting.take(), Some(3));
+        assert_eq!(waiting.arrive(4, true, true), [None, None]);
+        assert_eq!(waiting.take(), Some(4));
+        assert_eq!(waiting.take(), None);
+    }
+
+    #[test]
+    fn a_third_arrival_shows_the_waiting_frame_and_waits_in_its_place() {
+        let mut waiting = WaitingFrame::default();
+        assert_eq!(waiting.arrive(1, true, true), [None, Some(1)]);
+        assert_eq!(waiting.arrive(2, true, true), [None, None]);
+        assert_eq!(waiting.arrive(3, true, true), [Some(2), None]);
+        assert_eq!(waiting.arrive(4, true, false), [Some(3), None]);
+        assert_eq!(waiting.take(), Some(4));
+    }
+
+    #[test]
+    fn frames_that_may_not_wait_follow_the_waiting_one_and_forget_collisions() {
+        let mut waiting = WaitingFrame::default();
+        assert_eq!(waiting.arrive(1, true, true), [None, Some(1)]);
+        assert_eq!(waiting.arrive(2, true, true), [None, None]);
+        assert_eq!(waiting.arrive(3, false, true), [Some(2), Some(3)]);
+        assert!(!waiting.is_some());
+        assert_eq!(waiting.arrive(4, true, true), [None, Some(4)]);
+        assert!(!waiting.is_some());
+    }
+
+    /// Frames arrive in order and every frame handed back is in order too,
+    /// whatever the paints do: nothing is shown twice, out of turn or left
+    /// behind.
+    #[test]
+    fn waiting_never_reorders_duplicates_or_loses_frames() {
+        let mut waiting = WaitingFrame::default();
+        let mut shown = Vec::new();
+        let mut unpainted = false;
+        let mut state = 0x9e37_79b9_u32;
+        for frame in 0..10_000_u32 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if state >> 30 != 0 {
+                unpainted = false;
+                if let Some(next) = waiting.take() {
+                    shown.push(next);
+                    unpainted = true;
+                }
+            }
+            let may_wait = (state >> 20) & 7 != 0;
+            for next in waiting
+                .arrive(frame, may_wait, unpainted)
+                .into_iter()
+                .flatten()
+            {
+                shown.push(next);
+                unpainted = true;
+            }
+        }
+        shown.extend(waiting.take());
+        assert_eq!(shown, (0..10_000).collect::<Vec<_>>());
     }
 
     #[test]
@@ -12662,5 +18334,213 @@ mod tests {
         // BGRA out: the red and blue channels are swapped, no 99 anywhere.
         assert_eq!(&bytes[0..4], &[30, 20, 10, 255]);
         assert!(!bytes.contains(&99));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn padded_frame(width: u32, height: u32, padded: u32, rows: usize) -> RenderedFrame {
+        RenderedFrame {
+            data: Arc::new((0..padded as usize * rows).map(|i| i as u8).collect()),
+            width,
+            height,
+            padded_bytes_per_row: padded,
+            frame_number: 7,
+            target_time_ns: 0,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_streamed_frame_keeps_its_padded_rows_and_moves_an_unshared_buffer() {
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Rgba8);
+        let frame = padded_frame(1080, 2, 4352, 2);
+        let expected = frame.data.as_ref().clone();
+        let buffer = frame.data.as_ptr();
+        assert!(frame_can_stream(&frame));
+        assert!(stream_frame(&stream, frame));
+
+        let current = stream.current().expect("the stream holds the frame");
+        assert_eq!(current.size().width.0, 1080);
+        assert_eq!(current.size().height.0, 2);
+        assert_eq!(current.stride(), 4352);
+        assert_eq!(current.bytes(), expected.as_slice());
+        assert_eq!(current.bytes().as_ptr(), buffer);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_streamed_frame_whose_buffer_is_shared_is_copied() {
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Rgba8);
+        let frame = padded_frame(64, 2, 256, 2);
+        let held = Arc::clone(&frame.data);
+        assert!(stream_frame(&stream, frame));
+
+        let current = stream.current().expect("the stream holds the frame");
+        assert_eq!(current.bytes(), held.as_slice());
+        assert_ne!(current.bytes().as_ptr(), held.as_ptr());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_frame_without_its_rows_leaves_the_stream_as_it_was() {
+        let stream = gpui::StreamingImage::new(gpui::StreamingImageFormat::Rgba8);
+        assert!(stream_frame(&stream, padded_frame(64, 2, 256, 2)));
+        let shown = stream.current().expect("the stream holds the frame");
+
+        for refused in [
+            padded_frame(64, 2, 256, 1),
+            padded_frame(64, 2, 252, 2),
+            padded_frame(64, 2, 258, 2),
+            padded_frame(0, 2, 256, 2),
+            padded_frame(64, 0, 256, 2),
+        ] {
+            assert!(!frame_can_stream(&refused));
+            assert!(!stream_frame(&stream, refused));
+            let current = stream.current().expect("the stream still holds a frame");
+            assert_eq!(current.generation(), shown.generation());
+            assert_eq!(current.bytes(), shown.bytes());
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn only_windows_on_the_cpu_takes_the_preview_as_images() {
+        let specs = |software: bool, name: &str| {
+            Some(gpui::GpuSpecs {
+                is_software_emulated: software,
+                device_name: name.into(),
+                driver_name: String::new(),
+                driver_info: String::new(),
+            })
+        };
+        let windows = cfg!(target_os = "windows");
+        assert_eq!(
+            preview_as_image(specs(false, "Microsoft Basic Render Driver")),
+            windows
+        );
+        assert_eq!(
+            preview_as_image(specs(true, "Microsoft Basic Render Driver")),
+            windows
+        );
+        assert_eq!(
+            preview_as_image(specs(true, "llvmpipe (LLVM 20.1.2, 256 bits)")),
+            windows
+        );
+        assert!(!preview_as_image(specs(false, "NVIDIA GeForce RTX 4090")));
+        assert!(!preview_as_image(specs(false, "AMD Radeon(TM) Graphics")));
+        assert!(!preview_as_image(None));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod add_caption_ui_tests {
+    use gpui::{AppContext, Context, Entity, IntoElement, Render, Window, div};
+
+    use crate::editor_window::EditorWindow;
+
+    struct View {
+        editor: Entity<EditorWindow>,
+        _project: tempfile::TempDir,
+    }
+
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    fn fixture(
+        cx: &mut gpui::TestAppContext,
+        captions: serde_json::Value,
+    ) -> (Entity<EditorWindow>, &mut gpui::VisualTestContext) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            let editor = cx.new(|cx| EditorWindow::new(path, window, cx));
+            editor.update(cx, |editor, _| {
+                editor.project = serde_json::from_value(serde_json::json!({
+                    "timeline": {
+                        "segments": [{ "start": 0.0, "end": 10.0, "timescale": 1.0 }],
+                        "zoomSegments": []
+                    },
+                    "captions": captions
+                }))
+                .unwrap();
+                editor.clip_display_durations = vec![10.0];
+                editor.total = 10.0;
+                cap_project::synchronize_captions(&mut editor.project, &[10.0]);
+            });
+            View {
+                editor,
+                _project: directory,
+            }
+        });
+        (view.read_with(cx, |view, _| view.editor.clone()), cx)
+    }
+
+    fn texts(editor: &mut EditorWindow) -> Vec<(String, f64, f64)> {
+        cap_project::synchronize_captions(&mut editor.project, &[10.0]);
+        editor
+            .project
+            .timeline
+            .as_ref()
+            .unwrap()
+            .caption_segments
+            .iter()
+            .map(|segment| (segment.text.clone(), segment.start, segment.end))
+            .collect()
+    }
+
+    #[gpui::test]
+    fn the_playhead_caption_takes_the_next_free_gap(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = fixture(
+            cx,
+            serde_json::json!({
+                "segments": [{ "id": "segment-0", "start": 2.0, "end": 4.0, "text": "spoken",
+                    "words": [{ "text": "spoken", "start": 2.0, "end": 4.0 }] }],
+                "settings": { "enabled": false },
+                "sourceTimed": true
+            }),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            assert!(editor.add_caption_at(
+                2.5,
+                crate::editor_edits::NEW_CAPTION_LENGTH,
+                false,
+                window,
+                cx
+            ));
+            assert!(editor.tracks.caption);
+            assert!(editor.project.captions.as_ref().unwrap().settings.enabled);
+            assert_eq!(
+                texts(editor),
+                [
+                    ("spoken".to_string(), 2.0, 4.0),
+                    ("New caption".to_string(), 4.0, 6.0)
+                ]
+            );
+            assert!(editor.add_caption_at(9.5, 1.0, true, window, cx));
+            assert_eq!(texts(editor)[2], ("New caption".to_string(), 9.0, 10.0));
+            let doc =
+                crate::transcript::model::flatten_words(editor.project.captions.as_ref().unwrap());
+            assert_eq!(doc.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn a_full_caption_track_refuses_with_a_notice(cx: &mut gpui::TestAppContext) {
+        let (editor, cx) = fixture(
+            cx,
+            serde_json::json!({
+                "segments": [{ "id": "caption-full", "start": 0.0, "end": 10.0, "text": "all" }],
+                "settings": { "enabled": true },
+                "sourceTimed": true
+            }),
+        );
+        editor.update_in(cx, |editor, window, cx| {
+            let before = serde_json::to_value(&editor.project).unwrap();
+            assert!(!editor.add_caption_at(5.0, 2.0, false, window, cx));
+            assert_eq!(serde_json::to_value(&editor.project).unwrap(), before);
+            assert!(editor.notice.is_some());
+        });
     }
 }

@@ -190,11 +190,7 @@ export const remoteTeamCollaborationContent: SeoPageContent = {
 		],
 	},
 
-	video: {
-		url: "/videos/remote-team-collaboration-demo.mp4",
-		thumbnail: "/videos/remote-team-collaboration-thumbnail.png",
-		alt: "Cap screen recorder demonstration for remote team collaboration",
-	},
+	video: {},
 
 	cta: {
 		title: "Ready to Transform Your Remote Team Communication?",

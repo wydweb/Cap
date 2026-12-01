@@ -89,6 +89,8 @@ struct BenchmarkSummary {
     submitted_frames: u64,
     rendered_frames: u64,
     callback_frames: u64,
+    last_callback: Option<Instant>,
+    callback_gaps: DurationStats,
     dropped_by_renderer: u64,
     send_failures: u64,
     skipped_frames: u64,
@@ -124,6 +126,8 @@ struct BenchmarkSummary {
     render_immediate_flush: DurationStats,
     callback: DurationStats,
     render_samples: Vec<RenderSample>,
+    first_frame_number: Option<u32>,
+    last_frame_number: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -162,7 +166,7 @@ impl BenchmarkSummary {
                 self.warmup_target_frames = target_frames;
             }
             PlaybackTelemetryEvent::FrameSubmitted {
-                frame_number: _,
+                frame_number,
                 source,
                 schedule_overshoot,
                 frame_acquire_duration,
@@ -172,6 +176,8 @@ impl BenchmarkSummary {
                 total_frames_skipped: _,
             } => {
                 self.submitted_frames += 1;
+                self.first_frame_number.get_or_insert(frame_number);
+                self.last_frame_number = Some(frame_number);
                 if self.first_submit_ms.is_none() {
                     self.first_submit_ms = press_elapsed_ms;
                 }
@@ -273,7 +279,12 @@ impl BenchmarkSummary {
         }
     }
 
-    fn record_callback_frame(&mut self, bytes: usize) {
+    fn record_callback_frame(&mut self, bytes: usize, received_at: Instant) {
+        if let Some(previous) = self.last_callback {
+            self.callback_gaps
+                .push(received_at.saturating_duration_since(previous));
+        }
+        self.last_callback = Some(received_at);
         self.callback_frames += 1;
         self.bytes_from_callback = self.bytes_from_callback.saturating_add(bytes as u64);
     }
@@ -354,6 +365,7 @@ async fn load_recording(
                     name: None,
                     speed_audio_mode: None,
                     hide_cursor: None,
+                    voice_eq: None,
                     volume: None,
                 }]
             }
@@ -375,6 +387,7 @@ async fn load_recording(
                         name: None,
                         speed_audio_mode: None,
                         hide_cursor: None,
+                        voice_eq: None,
                         volume: None,
                     })
                 })
@@ -389,6 +402,7 @@ async fn load_recording(
                 scene_segments: Vec::new(),
                 style_segments: Vec::new(),
                 image_segments: Vec::new(),
+                shape_segments: Vec::new(),
                 mask_segments: Vec::new(),
                 text_segments: Vec::new(),
                 caption_segments: Vec::new(),
@@ -405,6 +419,22 @@ async fn load_recording(
     );
 
     Ok((recording_meta, meta, project, recordings))
+}
+
+#[cfg(unix)]
+fn process_cpu_secs() -> Option<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let secs = |time: libc::timeval| time.tv_sec as f64 + time.tv_usec as f64 / 1_000_000.0;
+    Some(secs(usage.ru_utime) + secs(usage.ru_stime))
+}
+
+#[cfg(not(unix))]
+fn process_cpu_secs() -> Option<f64> {
+    None
 }
 
 fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -435,6 +465,12 @@ fn parse_resolution(args: &[String]) -> XY<u32> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LiveEdit {
+    Background,
+    CursorSpring,
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -447,6 +483,19 @@ async fn main() {
     ffmpeg::init().expect("Failed to initialize FFmpeg");
 
     let args: Vec<String> = std::env::args().collect();
+    let live_edit = arg_value(&args, "--live-edit").map(|kind| match kind {
+        "background" => LiveEdit::Background,
+        "cursor-spring" => LiveEdit::CursorSpring,
+        _ => panic!("--live-edit must be background or cursor-spring"),
+    });
+    let edit_interval_ms = arg_value(&args, "--edit-interval-ms")
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .expect("--edit-interval-ms must be an integer")
+        })
+        .unwrap_or(50);
+    assert!(edit_interval_ms > 0, "--edit-interval-ms must be positive");
 
     let recording_path = arg_value(&args, "--recording-path")
         .map(PathBuf::from)
@@ -459,6 +508,46 @@ async fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(300u64);
     let resolution_base = parse_resolution(&args);
+    let preview_speed = cap_editor::PreviewSpeedHandle::new(
+        arg_value(&args, "--preview-speed")
+            .map(|value| {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .and_then(cap_editor::PreviewSpeed::from_f64)
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--preview-speed must be one of 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 3"
+                        );
+                        std::process::exit(2);
+                    })
+            })
+            .unwrap_or_default(),
+    );
+    let speed_changes: Vec<(Duration, cap_editor::PreviewSpeed)> =
+        arg_value(&args, "--preview-speed-changes")
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(|change| {
+                        change
+                    .split_once('@')
+                    .and_then(|(speed, at)| {
+                        Some((
+                            Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
+                            cap_editor::PreviewSpeed::from_f64(speed.trim().parse().ok()?)?,
+                        ))
+                    })
+                    .unwrap_or_else(|| {
+                        eprintln!(
+                            "--preview-speed-changes expects speed@seconds pairs, got {change:?}"
+                        );
+                        std::process::exit(2);
+                    })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
     let start_frame_number = arg_value(&args, "--start-frame")
         .and_then(|s| s.parse().ok())
         .or_else(|| {
@@ -467,6 +556,18 @@ async fn main() {
                 .map(|seconds| (seconds * fps as f64).round() as u32)
         })
         .unwrap_or(0);
+    // `--press-gap <secs>` idles between presses, e.g. to exercise the audio
+    // output's idle pause before the next play.
+    let press_gap = arg_value(&args, "--press-gap").map(|value| {
+        value
+            .parse::<f64>()
+            .ok()
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .unwrap_or_else(|| {
+                eprintln!("--press-gap expects a non-negative number of seconds, got {value:?}");
+                std::process::exit(2);
+            })
+    });
 
     println!("{}", "=".repeat(64));
     println!("  CAP EDITOR LIVE PLAYBACK BENCHMARK");
@@ -479,6 +580,7 @@ async fn main() {
         resolution_base.x, resolution_base.y
     );
     println!("Start frame: {start_frame_number}");
+    println!("Preview speed: {}", preview_speed.get().label());
 
     let (recording_meta, meta, project, recordings) = match load_recording(&recording_path).await {
         Ok(recording) => recording,
@@ -521,7 +623,7 @@ async fn main() {
     let layers_rx = finish_renderer_layers_creation(layers_rx).await;
 
     let (telemetry, mut telemetry_rx) = PlaybackTelemetry::channel();
-    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<usize>();
+    let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(usize, Instant)>();
     let frame_cb = Box::new(move |output: EditorFrameOutput, _: FrameLayout| {
         let bytes = match output {
             EditorFrameOutput::Nv12(frame) => {
@@ -536,7 +638,7 @@ async fn main() {
             #[cfg(target_os = "macos")]
             EditorFrameOutput::Surface(_) => return,
         };
-        let _ = frame_tx.send(bytes);
+        let _ = frame_tx.send((bytes, Instant::now()));
     });
 
     let renderer = match Renderer::spawn_with_telemetry(
@@ -574,16 +676,29 @@ async fn main() {
             .collect()
     };
 
-    let (_project_tx, project_rx) = watch::channel(project);
+    let base_padding = project.background.padding;
+    let base_tension = project.cursor.tension;
+    let (project_tx, project_rx) = watch::channel(project);
 
     // One persistent output stream shared across presses, like the real app.
-    let audio_output = Arc::new(cap_editor::AudioOutput::new());
+    let audio_output = Arc::new(if args.iter().any(|arg| arg == "--headless") {
+        cap_editor::AudioOutput::new_headless(Box::new(|_, _| {}))
+    } else {
+        cap_editor::AudioOutput::new()
+    });
     audio_output.prewarm();
 
     let mut summary = BenchmarkSummary::default();
     let mut measured_elapsed = 0.0f64;
+    let mut measured_cpu: Option<f64> = None;
+    let mut live_edit_high = false;
 
     for (press_idx, (press_start_frame, press_frames)) in presses.iter().copied().enumerate() {
+        if press_idx > 0
+            && let Some(gap) = press_gap
+        {
+            tokio::time::sleep(gap).await;
+        }
         let playback = Playback {
             renderer: renderer.clone(),
             render_constants: render_constants.clone(),
@@ -593,9 +708,22 @@ async fn main() {
             music: cap_editor::MusicTracks::new(),
             audio_output: audio_output.clone(),
             telemetry: Some(telemetry.clone()),
+            preview_speed: preview_speed.clone(),
         };
 
         let press_instant = Instant::now();
+        for (at, speed) in speed_changes.iter().copied() {
+            let handle = preview_speed.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(at).await;
+                handle.set(speed);
+                println!(
+                    "Preview speed -> {} at {:.1}s",
+                    speed.label(),
+                    at.as_secs_f64()
+                );
+            });
+        }
         let playback_handle = match playback.start(fps, resolution_base).await {
             Ok(handle) => handle,
             Err(e) => {
@@ -606,11 +734,21 @@ async fn main() {
         let start_await_ms = press_instant.elapsed().as_secs_f64() * 1000.0;
 
         let start = Instant::now();
+        let cpu_start = process_cpu_secs();
         let timeout = Duration::from_secs_f64(press_frames as f64 / fps as f64 + 15.0);
         let deadline = tokio::time::sleep(timeout);
         tokio::pin!(deadline);
 
         let mut press_summary = BenchmarkSummary::default();
+        let mut live_edit_count = 0_u64;
+        let mut edit_timer = live_edit.map(|_| {
+            let mut timer = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_millis(500),
+                Duration::from_millis(edit_interval_ms),
+            );
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            timer
+        });
 
         loop {
             if press_summary.submitted_frames >= press_frames {
@@ -626,10 +764,19 @@ async fn main() {
                         break;
                     }
                 }
-                bytes = frame_rx.recv() => {
-                    if let Some(bytes) = bytes {
-                        press_summary.record_callback_frame(bytes);
+                frame = frame_rx.recv() => {
+                    if let Some((bytes, received_at)) = frame {
+                        press_summary.record_callback_frame(bytes, received_at);
                     }
+                }
+                _ = async { edit_timer.as_mut().unwrap().tick().await }, if edit_timer.is_some() => {
+                    live_edit_high = !live_edit_high;
+                    let offset = if live_edit_high { 1.0 } else { 0.0 };
+                    project_tx.send_modify(|project| match live_edit.unwrap() {
+                        LiveEdit::Background => project.background.padding = base_padding + offset,
+                        LiveEdit::CursorSpring => project.cursor.tension = base_tension + offset as f32,
+                    });
+                    live_edit_count += 1;
                 }
                 _ = &mut deadline => {
                     break;
@@ -638,6 +785,9 @@ async fn main() {
         }
 
         let press_elapsed = start.elapsed().as_secs_f64();
+        measured_cpu = process_cpu_secs()
+            .zip(cpu_start)
+            .map(|(end, start)| end - start);
 
         playback_handle.stop();
         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -645,8 +795,13 @@ async fn main() {
         while let Ok(event) = telemetry_rx.try_recv() {
             press_summary.record_event(event);
         }
-        while let Ok(bytes) = frame_rx.try_recv() {
-            press_summary.record_callback_frame(bytes);
+        while let Ok((bytes, received_at)) = frame_rx.try_recv() {
+            press_summary.record_callback_frame(bytes, received_at);
+        }
+        if let Some(kind) = live_edit {
+            println!(
+                "Live edits: kind={kind:?} interval_ms={edit_interval_ms} sent={live_edit_count}"
+            );
         }
 
         let press_time_secs = press_start_frame as f64 / fps as f64;
@@ -720,6 +875,20 @@ async fn main() {
         "Effective FPS: submitted={effective_submitted_fps:.1} rendered={effective_rendered_fps:.1}"
     );
     println!("Callback payload: {mb_sent:.1}MB total, {mb_per_sec:.1}MB/s");
+    if let (Some(first), Some(last)) = (summary.first_frame_number, summary.last_frame_number) {
+        let advanced = f64::from(last.saturating_sub(first)) / fps as f64;
+        println!(
+            "Timeline advanced: {advanced:.2}s in {measured_elapsed:.2}s wall ({:.3}x, preview speed {})",
+            advanced / measured_elapsed.max(0.001),
+            preview_speed.get().label()
+        );
+    }
+    if let Some(cpu) = measured_cpu {
+        println!(
+            "Process CPU: {cpu:.2}s over {measured_elapsed:.2}s ({:.0}% of one core)",
+            cpu / measured_elapsed.max(0.001) * 100.0
+        );
+    }
     println!("Top measured p95 stage: {top_stage} ({top_stage_p95:.2}ms)");
 
     println!("\nPlayback stages:");
@@ -744,6 +913,7 @@ async fn main() {
     summary.render_finish_submit.print("finish submit");
     summary.render_immediate_flush.print("immediate flush");
     summary.callback.print("callback packing");
+    summary.callback_gaps.print("callback gap");
     DurationStats::print_values("render steady", steady_render_values);
 
     println!("\nRenderer prepare stages:");

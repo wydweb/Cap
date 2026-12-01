@@ -11,11 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cap_utils::disk_space::{DiskSpaceStatus, RecordingStorageMonitor};
+use cap_utils::disk_space::{
+    DiskSpaceStatus, FinalizationKind, RecordingStorage, RecordingStorageMonitor,
+};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 
 use crate::app_sounds::AppSound;
+use crate::i18n::tr;
 use crate::recording::{self, ActiveRecording, StartConfig};
+
+mod input_switch;
+mod input_watch;
+pub use input_switch::{InputKind, InputRequest};
+pub use input_watch::DisconnectedInputs;
 
 /// `Idle -> Starting -> Recording -> Stopping -> Idle`; pause is a flag on
 /// `Recording`, matching the `recording`/`paused` variants of the Tauri bar.
@@ -76,6 +84,24 @@ enum CountdownAdvance {
     Tick(u32),
     PlaySound,
     Start,
+}
+
+/// Waits for the pipeline to be primed, then plays the cue. A start that is
+/// dropped before it primes plays nothing.
+async fn play_cue_when_primed<F, Fut>(
+    primed: Option<tokio::sync::watch::Receiver<bool>>,
+    gate: cap_recording::RecordingStartGate,
+    play: F,
+) where
+    F: FnOnce(cap_recording::RecordingStartGate) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    if let Some(mut primed) = primed
+        && primed.wait_for(|primed| *primed).await.is_err()
+    {
+        return;
+    }
+    play(gate).await;
 }
 
 fn countdown_advance(
@@ -394,6 +420,15 @@ async fn run_clean_control(
     CleanControlOutcome { paused, error }
 }
 
+fn log_storage(storage: RecordingStorage, event: &'static str) {
+    tracing::warn!(
+        available_bytes = storage.available_bytes,
+        recording_bytes = storage.recording_bytes,
+        finalization_bytes = storage.finalization_bytes(),
+        "{event}"
+    );
+}
+
 pub struct RecordingSession {
     pub phase: Phase,
     active: Option<ActiveRecording>,
@@ -401,6 +436,14 @@ pub struct RecordingSession {
     pub error: Option<String>,
     pub storage_warning: bool,
     pub storage_notice: Option<String>,
+    /// The last recording stopped because what it captured went away.
+    pub capture_source_lost: bool,
+    /// Stop handed the app back while the last recording was still saving.
+    pub recording_still_saving: bool,
+    /// That recording stopped making progress, so it is not expected to
+    /// finish saving in this session.
+    #[cfg(windows)]
+    pub recording_save_stalled: bool,
     stopped_for_low_storage: bool,
     stopped_elapsed: Option<Duration>,
     /// The config of the live (or last) recording, kept for restart.
@@ -416,6 +459,15 @@ pub struct RecordingSession {
     /// Taken by the phase observer to honour `postStudioRecordingBehaviour`
     /// (`openEditor` by default) the way the Tauri app does.
     pub finished_studio: Option<std::path::PathBuf>,
+    pub studio_behaviour: Option<crate::store::PostStudioBehaviour>,
+    /// An instant recording stopped cleanly and its share link was handed
+    /// out. Taken by the phase observer, which brings the main window back
+    /// only for the "Show Cap" Instant outcome.
+    pub finished_instant: bool,
+    /// The bar's Delete threw the live recording away. Taken by the phase
+    /// observer, which brings the main window back only for "Reopen recording
+    /// window" (`postDeletionBehaviour`).
+    pub deleted_recording: bool,
     preparing_studio_editor: Option<PreparingStudioEditor>,
     /// `EditorRecordingTarget` (`src-tauri/src/windows.rs:3679-3697`): the
     /// open editor project a "Record a new clip" capture must land back in.
@@ -431,6 +483,11 @@ pub struct RecordingSession {
     paused_accum: Duration,
     paused_since: Option<Instant>,
     storage_monitor: Option<Task<()>>,
+    limit_monitor: Option<Task<()>>,
+    limit_owner: LimitOwner,
+    /// The server said, for the live recording, that its limit no longer
+    /// applies (an upgrade of its owner or organization).
+    limit_lifted: bool,
     failure_monitor: Option<Task<()>>,
     recording_generation: u64,
     countdown_remaining: Option<u32>,
@@ -440,11 +497,21 @@ pub struct RecordingSession {
     /// A capture pipeline that finished warming up while the countdown or the
     /// start cue was still running; activated the moment the cue ends.
     primed: Option<ActiveRecording>,
+    /// Set once the pipeline is primed. The start cue waits for it, so the cue
+    /// never promises a recording that has not begun capturing (an Instant
+    /// start waits on the server's video before it builds the pipeline).
+    primed_ready: Option<tokio::sync::watch::Sender<bool>>,
     /// Teardown of a cancelled primed start still releasing its devices; the
     /// next start waits for it before locking the mic and camera again.
     discarding: Option<Task<Result<(), tokio::task::JoinError>>>,
     pause_control: PauseControlState,
     pause_control_error: Option<String>,
+    marker_count: usize,
+    /// When the last marker went in, for the controls bar's acknowledgement.
+    marker_added_at: Option<Instant>,
+    pub paused_for_sleep: bool,
+    input_switch: input_switch::InputSwitchState,
+    input_watch: input_watch::InputWatchState,
     #[cfg(target_os = "linux")]
     instant_attempt: Option<recording::InstantAttempt>,
     #[cfg(target_os = "linux")]
@@ -469,18 +536,28 @@ impl RecordingSession {
             error: None,
             storage_warning: false,
             storage_notice: None,
+            capture_source_lost: false,
+            recording_still_saving: false,
+            #[cfg(windows)]
+            recording_save_stalled: false,
             stopped_for_low_storage: false,
             stopped_elapsed: None,
             last_config: None,
             controls_open: false,
             mic_muted: false,
             finished_studio: None,
+            studio_behaviour: None,
+            finished_instant: false,
+            deleted_recording: false,
             preparing_studio_editor: None,
             editor_recording_target: None,
             started_at: None,
             paused_accum: Duration::ZERO,
             paused_since: None,
             storage_monitor: None,
+            limit_monitor: None,
+            limit_owner: LimitOwner::default(),
+            limit_lifted: false,
             failure_monitor: None,
             recording_generation: 0,
             countdown_remaining: None,
@@ -488,9 +565,15 @@ impl RecordingSession {
             start_gate: None,
             start_cue: None,
             primed: None,
+            primed_ready: None,
             discarding: None,
             pause_control: PauseControlState::default(),
             pause_control_error: None,
+            marker_count: 0,
+            marker_added_at: None,
+            paused_for_sleep: false,
+            input_switch: input_switch::InputSwitchState::default(),
+            input_watch: input_watch::InputWatchState::default(),
             #[cfg(target_os = "linux")]
             instant_attempt: None,
             #[cfg(target_os = "linux")]
@@ -509,6 +592,11 @@ impl RecordingSession {
 
     pub fn global(cx: &App) -> Entity<Self> {
         cx.global::<SessionGlobal>().0.clone()
+    }
+
+    pub fn try_global(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<SessionGlobal>()
+            .map(|session| session.0.clone())
     }
 
     /// True while a recording is in flight. Tolerates the global not being
@@ -557,7 +645,10 @@ impl RecordingSession {
     }
 
     pub fn pause_unavailable(&self) -> bool {
-        self.pause_pending() || self.pause_uncertain() || self.pipeline_failed
+        self.pause_pending()
+            || self.pause_uncertain()
+            || self.pipeline_failed
+            || self.input_switch_pending().is_some()
     }
 
     /// The live (or last) recording's mode -- the bar exposes mic mute for
@@ -567,11 +658,85 @@ impl RecordingSession {
         self.last_config.as_ref().map(|config| config.mode)
     }
 
+    pub fn capture_target(
+        &self,
+    ) -> Option<&cap_recording::sources::screen_capture::ScreenCaptureTarget> {
+        self.last_config.as_ref().map(|config| &config.target)
+    }
+
+    /// Studio recordings take markers while they capture or sit paused.
+    /// Instant ones have no editor timeline to put a marker on.
+    pub fn markers_available(&self) -> bool {
+        matches!(self.phase, Phase::Recording { .. })
+            && self.mode() == Some(recording::RecordingMode::Studio)
+            && self.active.is_some()
+            && !self.pipeline_failed
+    }
+
+    pub fn marker_count(&self) -> usize {
+        self.marker_count
+    }
+
+    pub fn marker_added_at(&self) -> Option<Instant> {
+        self.marker_added_at
+    }
+
+    /// Marks the recording at `at`, the moment the shortcut or button was
+    /// pressed. A press while paused lands on the pause point.
+    pub fn add_marker(&mut self, at: Instant, cx: &mut Context<Self>) {
+        if !self.markers_available() {
+            return;
+        }
+        let Some(count) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.add_marker(at))
+        else {
+            return;
+        };
+        self.marker_count = count;
+        self.marker_added_at = Some(Instant::now());
+        tracing::info!(
+            count,
+            paused = self.is_paused(),
+            latency_ms = at.elapsed().as_secs_f64() * 1000.0,
+            "recording marker added"
+        );
+        if crate::store::recording_marker_sound_enabled() {
+            AppSound::RecordingMarker.play();
+        }
+        cx.notify();
+    }
+
+    pub fn active_project_dir(&self) -> Option<&std::path::Path> {
+        self.active
+            .as_ref()
+            .map(|active| active.project_dir.as_path())
+    }
+
+    /// The recording being captured right now, if the session is installed.
+    pub fn active_project_dir_in(cx: &App) -> Option<std::path::PathBuf> {
+        cx.try_global::<SessionGlobal>().and_then(|session| {
+            session
+                .0
+                .read(cx)
+                .active_project_dir()
+                .map(std::path::Path::to_path_buf)
+        })
+    }
+
     /// Whether the live recording actually has a microphone attached.
     pub fn has_microphone(&self) -> bool {
         self.active
             .as_ref()
             .is_some_and(|active| active.mic_mute.is_some())
+    }
+
+    /// Whether the live recording started with a camera.
+    pub fn started_with_camera(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(ActiveRecording::started_with_camera)
     }
 
     /// Flip the recording-scoped mic mute. No-op without a live mic.
@@ -650,6 +815,7 @@ impl RecordingSession {
             return;
         }
         self.storage_monitor = None;
+        self.limit_monitor = None;
         self.failure_monitor = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.preparing_studio_editor = None;
@@ -665,10 +831,14 @@ impl RecordingSession {
         self.start_gate = Some(start_gate);
         self.start_cue = Some(crate::app_sounds::prime_recording_start_sound());
         self.discard_primed(cx);
+        self.primed_ready = Some(tokio::sync::watch::channel(false).0);
         self.pause_control.invalidate();
         self.pause_control.uncertain = false;
         self.pause_control_error = None;
+        self.paused_for_sleep = false;
         self.pipeline_failed = false;
+        self.marker_count = 0;
+        self.marker_added_at = None;
         #[cfg(target_os = "linux")]
         {
             self.instant_attempt = None;
@@ -679,6 +849,12 @@ impl RecordingSession {
         self.error = None;
         self.storage_warning = false;
         self.storage_notice = None;
+        self.capture_source_lost = false;
+        self.recording_still_saving = false;
+        #[cfg(windows)]
+        {
+            self.recording_save_stalled = false;
+        }
         self.stopped_for_low_storage = false;
         self.stopped_elapsed = None;
         self.last_config = Some(config.clone());
@@ -687,7 +863,8 @@ impl RecordingSession {
         cx.notify();
 
         // The pipeline warms up during the final countdown second so capture is
-        // live when the cue ends; without a countdown it warms up under the cue.
+        // live when the cue ends; without a countdown it warms up before the cue.
+        // Either way the cue waits until the pipeline is primed.
         if countdown <= 1 {
             self.prime_engine(config.clone(), generation, cx);
         }
@@ -742,27 +919,29 @@ impl RecordingSession {
         .detach();
     }
 
-    /// Plays the start cue; the returned future completes once the recording's
-    /// start gate is armed, whether the cue played, failed or was aborted.
+    /// Plays the start cue once the pipeline is primed; the returned future
+    /// completes once the recording's start gate is armed, whether the cue
+    /// played, failed or was aborted.
     fn play_start_cue(
         &mut self,
         cx: &mut Context<Self>,
     ) -> std::pin::Pin<Box<dyn Future<Output = ()>>> {
         let gate = self.start_gate.clone().unwrap_or_default();
         let cue = self.start_cue.take();
+        let primed = self.primed_ready.as_ref().map(|ready| ready.subscribe());
         let (abort, registration) = futures_util::future::AbortHandle::new_pair();
         self.countdown_cue_abort = Some(abort);
         let task = gpui_tokio::Tokio::spawn(
             cx,
             futures_util::future::Abortable::new(
-                async move {
+                play_cue_when_primed(primed, gate, move |gate| async move {
                     match cue {
                         Some(cue) => crate::app_sounds::play_recording_start_sound(cue, gate).await,
                         None => {
                             gate.arm();
                         }
                     }
-                },
+                }),
                 registration,
             ),
         );
@@ -842,6 +1021,9 @@ impl RecordingSession {
                     Ok(Ok(active)) => {
                         if this.countdown_remaining.is_some() {
                             this.primed = Some(active);
+                            if let Some(ready) = &this.primed_ready {
+                                ready.send_replace(true);
+                            }
                         } else {
                             this.activate(active, cx);
                         }
@@ -913,18 +1095,45 @@ impl RecordingSession {
 
     fn activate(&mut self, active: ActiveRecording, cx: &mut Context<Self>) {
         tracing::info!(dir = %active.project_dir.display(), "recording started");
+        if let Some(video_id) = active.instant_video_id().map(str::to_owned) {
+            cx.background_spawn(async move {
+                crate::upload::instant_cleanup::started(&video_id);
+            })
+            .detach();
+        }
         let project_dir = active.project_dir.clone();
         let done = active.done_fut();
         self.active = Some(active);
+        self.input_switch = input_switch::InputSwitchState::default();
         self.phase = Phase::Recording { paused: false };
+        crate::automation::recording_started(&project_dir);
         // A fresh mic lock always starts unmuted.
         self.mic_muted = false;
         self.started_at = Some(Instant::now());
         self.paused_accum = Duration::ZERO;
         self.paused_since = None;
         self.start_cue = None;
+        if self.mode() == Some(recording::RecordingMode::Studio) {
+            crate::app_windows::prewarm_shared_wgpu_device(cx);
+        }
+        if self
+            .active
+            .as_ref()
+            .and_then(ActiveRecording::recording_limit)
+            .is_some()
+        {
+            let auth = crate::store::auth_snapshot();
+            self.limit_lifted = false;
+            self.limit_owner = LimitOwner {
+                started_at: chrono::Utc::now().timestamp(),
+                server_url: auth.server_url,
+                user_id: auth.user_id,
+            };
+            self.monitor_recording_limit(project_dir.clone(), Duration::ZERO, cx);
+        }
         self.monitor_storage(project_dir, cx);
         self.monitor_recording_failure(done, cx);
+        self.start_input_watch(cx);
         #[cfg(target_os = "linux")]
         if self.stop_requested {
             self.stop(cx);
@@ -942,16 +1151,25 @@ impl RecordingSession {
 
     fn discard_stale_start(&mut self, active: ActiveRecording, cx: &mut Context<Self>) {
         let previous = self.discarding.take();
+        let video_id = active.instant_video_id().map(str::to_owned);
         self.discarding = Some(gpui_tokio::Tokio::spawn(cx, async move {
+            use crate::upload::instant_cleanup::{self, CleanupReason};
+            if let Some(video_id) = &video_id {
+                instant_cleanup::abandon(video_id, CleanupReason::StartCancelled, None);
+            }
             if let Some(previous) = previous {
                 let _ = previous.await;
             }
-            #[cfg(target_os = "linux")]
-            let discarded = active.cancel_preserving().await;
-            #[cfg(not(target_os = "linux"))]
-            let discarded = active.cancel_and_delete().await;
-            if let Err(error) = discarded {
-                tracing::warn!(%error, "discarding a cancelled recording start failed");
+            let discarded = active.discard_cancelled_start().await;
+            match discarded {
+                Ok(()) => {
+                    if let Some(video_id) = &video_id {
+                        instant_cleanup::resolved(video_id);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "discarding a cancelled recording start failed");
+                }
             }
         }));
     }
@@ -960,7 +1178,9 @@ impl RecordingSession {
         let generation = self.recording_generation;
         let task = gpui_tokio::Tokio::spawn(cx, done);
         self.failure_monitor = Some(cx.spawn(async move |this, cx| {
-            let error = match task.await {
+            let outcome = task.await;
+            let source_lost = capture_ended_cleanly(&outcome);
+            let error = match outcome {
                 Ok(Ok(())) => "Recording ended unexpectedly.".to_string(),
                 Ok(Err(error)) => error.to_string(),
                 Err(error) => format!("Recording completion task failed: {error}"),
@@ -969,6 +1189,13 @@ impl RecordingSession {
                 if !recording_failure_is_current(this.phase, this.recording_generation, generation)
                     || this.active.is_none()
                 {
+                    return;
+                }
+                if source_lost {
+                    tracing::warn!("capture source went away; stopping and saving the recording");
+                    this.capture_source_lost = true;
+                    this.stop(cx);
+                    cx.notify();
                     return;
                 }
                 tracing::error!(%error, "recording pipeline failed");
@@ -981,11 +1208,129 @@ impl RecordingSession {
         }));
     }
 
+    pub fn recording_time_left(&self) -> Option<Duration> {
+        let limit = self.active.as_ref()?.recording_limit()?;
+        if self.limit_lifted
+            || upgrade_lifts_limit(&crate::store::auth_snapshot(), &self.limit_owner)
+        {
+            return None;
+        }
+        Some(limit.saturating_sub(self.elapsed()))
+    }
+
+    /// Starts the limit monitor again for the live recording: after a resume,
+    /// so an upgrade made while paused is fetched before the limit, and after
+    /// a stop or discard that capture did not confirm, waiting a little first
+    /// so a stop that keeps failing is not retried in a tight loop.
+    fn rearm_recording_limit(&mut self, first_check_after: Duration, cx: &mut Context<Self>) {
+        if !matches!(self.phase, Phase::Recording { .. }) {
+            return;
+        }
+        let Some(project_dir) = self
+            .active
+            .as_ref()
+            .filter(|active| active.recording_limit().is_some())
+            .map(|active| active.project_dir.clone())
+        else {
+            return;
+        };
+        self.monitor_recording_limit(project_dir, first_check_after, cx);
+    }
+
+    fn monitor_recording_limit(
+        &mut self,
+        project_dir: std::path::PathBuf,
+        first_check_after: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        self.limit_monitor = None;
+        let Some(left) = self.recording_time_left() else {
+            return;
+        };
+        let generation = self.recording_generation;
+        let task = cx.spawn(async move |this, cx| {
+            let mut plan_checked = false;
+            let mut wait = left
+                .saturating_sub(PLAN_CHECK_BEFORE_LIMIT)
+                .max(first_check_after);
+            loop {
+                cx.background_executor()
+                    .timer(wait.max(Duration::from_millis(50)))
+                    .await;
+                let Ok(next) = this.update(cx, |this, cx| {
+                    let current = this.recording_generation == generation
+                        && matches!(this.phase, Phase::Recording { .. })
+                        && this
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.project_dir == project_dir);
+                    if !current {
+                        return None;
+                    }
+                    let left = this.recording_time_left()?;
+                    if !left.is_zero() {
+                        return Some(left);
+                    }
+                    tracing::info!("stopping at the plan's recording limit");
+                    this.stop(cx);
+                    None
+                }) else {
+                    return;
+                };
+                let Some(left) = next else {
+                    return;
+                };
+                if !plan_checked && left <= PLAN_CHECK_BEFORE_LIMIT {
+                    // An upgrade made elsewhere mid-recording only reaches the
+                    // app through a plan fetch, so one runs shortly before the
+                    // limit; the stop itself never waits on the network.
+                    plan_checked = true;
+                    let video_id = this
+                        .update(cx, |this, _| {
+                            this.active
+                                .as_ref()
+                                .and_then(|active| active.instant_video_id().map(str::to_string))
+                        })
+                        .ok()
+                        .flatten();
+                    let check =
+                        gpui_tokio::Tokio::spawn(cx, crate::auth::update_plan_only(video_id));
+                    let session = this.clone();
+                    cx.spawn(async move |cx| {
+                        if let Ok(Ok(Some(false))) = check.await {
+                            session
+                                .update(cx, |this, cx| {
+                                    if this.recording_generation == generation {
+                                        tracing::info!("the server lifted this recording's limit");
+                                        this.limit_lifted = true;
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                        }
+                    })
+                    .detach();
+                }
+                wait = if plan_checked {
+                    left
+                } else {
+                    left.saturating_sub(PLAN_CHECK_BEFORE_LIMIT)
+                };
+            }
+        });
+        self.limit_monitor = Some(task);
+    }
+
     fn monitor_storage(&mut self, project_dir: std::path::PathBuf, cx: &mut Context<Self>) {
         self.storage_monitor = None;
+        let kind = if self.mode() == Some(recording::RecordingMode::Studio) {
+            FinalizationKind::Studio
+        } else {
+            FinalizationKind::Instant
+        };
         let task = cx.spawn(async move |this, cx| {
             let mut check_failed = false;
-            let mut storage_monitor = RecordingStorageMonitor::default();
+            let mut storage_monitor = RecordingStorageMonitor::new(kind);
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let is_current = |session: &Self| {
@@ -1027,16 +1372,27 @@ impl RecordingSession {
                         }
                         match storage.status() {
                             DiskSpaceStatus::Exhausted => {
+                                log_storage(
+                                    storage,
+                                    "Recording storage is low; stopping to save the recording",
+                                );
                                 this.storage_warning = true;
                                 this.stopped_for_low_storage = true;
-                                this.storage_notice =
-                                    Some("Low storage. Stopping and saving your recording…".into());
+                                this.storage_notice = Some(tr::dialog::storage::stopping().into());
                                 this.stop(cx);
                                 false
                             }
                             status => {
                                 let warning = status == DiskSpaceStatus::Low;
                                 if warning != this.storage_warning {
+                                    log_storage(
+                                        storage,
+                                        if warning {
+                                            "Recording storage is low; stopping soon to save the recording"
+                                        } else {
+                                            "Recording storage warning cleared"
+                                        },
+                                    );
                                     this.storage_warning = warning;
                                     cx.notify();
                                 }
@@ -1054,11 +1410,6 @@ impl RecordingSession {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.phase == Phase::Starting && self.countdown_remaining.is_some() {
-            self.countdown_remaining = None;
-            self.finish(cx);
-            return;
-        }
         #[cfg(target_os = "linux")]
         if matches!(self.phase, Phase::Starting | Phase::Stopping)
             && let Some(attempt) = self.instant_attempt.clone()
@@ -1069,6 +1420,10 @@ impl RecordingSession {
                 cx.notify();
                 return;
             }
+            self.countdown_remaining = None;
+            self.abort_start_cue();
+            self.discard_primed(cx);
+            self.phase = Phase::Stopping;
             self.stop_requested = true;
             let generation = self.recording_generation;
             let task =
@@ -1076,10 +1431,11 @@ impl RecordingSession {
             cx.spawn(async move |this, cx| {
                 let result = task.await;
                 this.update(cx, |this, cx| {
-                    if this.recording_generation != generation || this.phase != Phase::Starting || this.active.is_some() { return; }
+                    if this.recording_generation != generation || this.phase != Phase::Stopping || this.active.is_some() { return; }
                     if matches!(result, Ok(cap_recording::instant_recording::InstantQuiescence::Joined)) {
                         this.finish(cx);
                     } else {
+                        this.phase = Phase::Starting;
                         this.stop_requested = false;
                         this.clean_control.uncertain = true;
                         this.error = Some("Capture cleanup is unconfirmed. Local files are preserved; use Ctrl+Shift+F9 to retry Stop.".into());
@@ -1088,6 +1444,11 @@ impl RecordingSession {
                 }).ok();
             }).detach();
             cx.notify();
+            return;
+        }
+        if self.phase == Phase::Starting && self.countdown_remaining.is_some() {
+            self.countdown_remaining = None;
+            self.finish(cx);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -1102,6 +1463,7 @@ impl RecordingSession {
             return;
         }
         self.storage_monitor = None;
+        self.limit_monitor = None;
         #[cfg(not(windows))]
         {
             self.failure_monitor = None;
@@ -1109,7 +1471,21 @@ impl RecordingSession {
         let Some(active) = self.active.as_ref() else {
             return;
         };
+        #[cfg(windows)]
+        active.mark_stop_requested();
         let instant_share_url = active.instant_share_url().map(ToString::to_string);
+        let instant_video_id = active.instant_video_id().map(ToString::to_string);
+        let instant_rules_hold = instant_share_url
+            .as_ref()
+            .and_then(|_| crate::automation::hold_instant_rules(&active.project_dir));
+        let studio_behaviour = (self.mode() == Some(recording::RecordingMode::Studio)).then(|| {
+            crate::automation::studio_editor_behaviour(
+                &active.project_dir,
+                self.elapsed(),
+                crate::store::GeneralSettings::load().post_studio_recording_behaviour,
+            )
+        });
+        self.studio_behaviour = studio_behaviour;
         #[cfg(target_os = "linux")]
         let stop_owner = RecordingOwner {
             generation: self.recording_generation,
@@ -1148,17 +1524,17 @@ impl RecordingSession {
         }
         let studio_project_path = active.project_dir.clone();
         let camera_snapshot = self.last_config.as_ref().and_then(|config| {
-            (config.mode == recording::RecordingMode::Studio && config.camera.is_some())
-                .then(|| crate::app_windows::studio_camera_snapshot(&config.target, cx))
-                .flatten()
+            (config.mode == recording::RecordingMode::Studio
+                && (config.camera.is_some() || config.camera_picture.is_some()))
+            .then(|| crate::app_windows::studio_camera_snapshot(&config.target, cx))
+            .flatten()
         });
         let (studio_progress, studio_finalization) = if prepares_studio_editor(
             self.mode(),
             low_storage,
             recording_failed,
             self.editor_recording_target.is_some(),
-            crate::store::GeneralSettings::load().post_studio_recording_behaviour
-                == crate::store::PostStudioBehaviour::OpenEditor,
+            self.studio_behaviour == Some(crate::store::PostStudioBehaviour::OpenEditor),
         ) {
             let (publisher, finalization) = recording::StudioFinalization::channel(
                 studio_project_path.clone(),
@@ -1204,6 +1580,7 @@ impl RecordingSession {
             self.stop_requested = false;
         }
         self.stopped_elapsed = Some(self.elapsed());
+        self.paused_for_sleep = false;
         self.pause_control.cancel_for_stop();
         self.phase = Phase::Stopping;
         self.preparing_studio_editor =
@@ -1276,6 +1653,7 @@ impl RecordingSession {
                     {
                         this.monitor_storage(active.project_dir.clone(), cx);
                     }
+                    this.rearm_recording_limit(LIMIT_CHECK_AFTER_FAILED_STOP, cx);
                     #[cfg(windows)]
                     let message = if this.mode() == Some(recording::RecordingMode::Studio) {
                         format!("{error}. Studio shutdown remains unconfirmed; recording and files retained.")
@@ -1313,10 +1691,11 @@ impl RecordingSession {
                         tracing::info!(dir = %project_dir.display(), "recording finished");
                         stop_sound.call_once(|| AppSound::StopRecording.play());
                         if low_storage {
-                            this.storage_notice = Some("Recording stopped because storage is low. Your recording was saved.".into());
+                            this.storage_notice = Some(tr::dialog::storage::stopped_saved().into());
                         }
                         if this.mode() == Some(crate::recording::RecordingMode::Studio) && !low_storage {
-                            this.finished_studio = Some(project_dir);
+                            this.finished_studio = Some(project_dir.clone());
+                            crate::automation::studio_recording_finished(project_dir);
                         } else if let Some(link) = instant_share_url {
                             if defer_share_until_success
                                 && !low_storage
@@ -1325,17 +1704,50 @@ impl RecordingSession {
                                 let separator = if link.contains('?') { '&' } else { '?' };
                                 cx.open_url(&format!("{link}{separator}recordingStopped=1"));
                             }
+                            this.finished_instant = !low_storage;
+                            if !low_storage {
+                                crate::automation::instant_recording_finished(
+                                    project_dir,
+                                    Some(link.clone()),
+                                    instant_video_id,
+                                    instant_rules_hold,
+                                );
+                            }
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
                         }
                     }
+                    #[cfg(windows)]
+                    Ok(Err(error))
+                        if error
+                            .chain()
+                            .any(|cause| cause.is::<crate::recording::StudioStillSaving>()) =>
+                    {
+                        tracing::warn!("Studio recording is still saving; the app is free for a new recording");
+                        this.capture_source_lost = false;
+                        this.recording_still_saving = true;
+                        this.recording_save_stalled = false;
+                    }
+                    #[cfg(windows)]
+                    Ok(Err(error))
+                        if error
+                            .chain()
+                            .any(|cause| cause.is::<crate::recording::StudioSaveStalled>()) =>
+                    {
+                        tracing::warn!("Studio recording stopped making progress while saving; the app is free for a new recording");
+                        this.capture_source_lost = false;
+                        this.recording_still_saving = true;
+                        this.recording_save_stalled = true;
+                    }
                     Ok(Err(error)) => {
                         tracing::error!("recording failed to stop cleanly: {error:#}");
-                        this.storage_notice = low_storage.then(|| "Recording stopped because storage is low. Your recording files were kept. Free up space, then recover the recording below.".into());
+                        this.capture_source_lost = false;
+                        this.storage_notice = low_storage.then(|| tr::dialog::storage::stopped_kept().into());
                         this.error = Some(format!("{error:#}"));
                     }
                     Err(join_error) => {
                         tracing::error!("recording stop task died: {join_error}");
-                        this.storage_notice = low_storage.then(|| "Recording stopped because storage is low. Your recording files were kept. Free up space, then recover the recording below.".into());
+                        this.capture_source_lost = false;
+                        this.storage_notice = low_storage.then(|| tr::dialog::storage::stopped_kept().into());
                         this.error = Some("Stop task failed.".into());
                     }
                 }
@@ -1358,7 +1770,7 @@ impl RecordingSession {
         let Some(active) = self.active.as_ref() else {
             return;
         };
-        if self.pipeline_failed {
+        if self.pipeline_failed || self.input_switch_pending().is_some() {
             return;
         }
         let Some((ticket, registration)) =
@@ -1401,10 +1813,14 @@ impl RecordingSession {
                 if let Some(paused) = outcome.paused {
                     let was_paused = this.is_paused();
                     this.phase = Phase::Recording { paused };
+                    if !paused {
+                        this.paused_for_sleep = false;
+                    }
                     if was_paused && !paused {
                         if let Some(since) = this.paused_since.take() {
                             this.paused_accum += since.elapsed();
                         }
+                        this.rearm_recording_limit(Duration::ZERO, cx);
                     } else if !was_paused && paused {
                         this.paused_since = Some(Instant::now());
                     }
@@ -1424,6 +1840,50 @@ impl RecordingSession {
             .ok();
         })
         .detach();
+    }
+
+    /// Gets a running recording out of capture before the Mac sleeps: Studio
+    /// pauses, which closes its segment, and Instant stops and saves, because
+    /// an Instant pause keeps ScreenCaptureKit running. Returns whether
+    /// anything was dispatched; the sleep is held while it settles.
+    pub fn prepare_for_sleep(&mut self, cx: &mut Context<Self>) -> bool {
+        match sleep_action(
+            self.phase,
+            self.mode(),
+            self.pause_unavailable(),
+            self.pipeline_failed,
+        ) {
+            SleepAction::None => false,
+            SleepAction::StopInstant => {
+                tracing::info!("stopping the Instant recording before sleep");
+                self.stop(cx);
+                self.phase == Phase::Stopping
+            }
+            SleepAction::PauseStudio => {
+                self.toggle_pause(cx);
+                let pausing = self.pause_control.pending.is_some();
+                if pausing {
+                    self.paused_for_sleep = true;
+                    cx.notify();
+                }
+                pausing
+            }
+        }
+    }
+
+    /// Whether a control already started is still settling: a stop, or a
+    /// Studio pause or resume in flight. An Instant recording is stopped
+    /// straight away instead, because its pause keeps capture running.
+    pub fn sleep_should_wait(&self) -> bool {
+        self.phase == Phase::Stopping
+            || ((self.pause_pending() || self.input_switch_pending().is_some())
+                && self.mode() != Some(recording::RecordingMode::Instant))
+    }
+
+    pub fn woke_from_sleep(&mut self, cx: &mut Context<Self>) {
+        if self.paused_for_sleep {
+            cx.notify();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1580,6 +2040,7 @@ impl RecordingSession {
                         if let Some(since) = this.paused_since.take() {
                             this.paused_accum += since.elapsed();
                         }
+                        this.rearm_recording_limit(Duration::ZERO, cx);
                     } else if !was_paused && paused {
                         this.paused_since = Some(Instant::now());
                     }
@@ -1629,6 +2090,7 @@ impl RecordingSession {
             return;
         }
         self.storage_monitor = None;
+        self.limit_monitor = None;
         let Some(active) = self.active.take() else {
             return;
         };
@@ -1637,10 +2099,19 @@ impl RecordingSession {
 
         let task = gpui_tokio::Tokio::spawn(cx, active.cancel_and_delete());
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(error)) = task.await {
-                tracing::error!("delete recording: {error:#}");
-            }
-            this.update(cx, |this, cx| this.finish(cx)).ok();
+            let deleted = match task.await {
+                Ok(Ok(())) => true,
+                Ok(Err(error)) => {
+                    tracing::error!("delete recording: {error:#}");
+                    false
+                }
+                Err(_) => false,
+            };
+            this.update(cx, |this, cx| {
+                this.deleted_recording = deleted;
+                this.finish(cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -1690,6 +2161,7 @@ impl RecordingSession {
         #[cfg(target_os = "linux")]
         let restart_generation = self.recording_generation;
         self.storage_monitor = None;
+        self.limit_monitor = None;
         let Some(active) = self.active.take() else {
             return;
         };
@@ -1779,6 +2251,7 @@ impl RecordingSession {
         let generation = self.recording_generation;
         let phase = self.phase;
         self.storage_monitor = None;
+        self.limit_monitor = None;
         self.phase = Phase::Stopping;
         cx.notify();
         let task = gpui_tokio::Tokio::spawn(cx, future);
@@ -1797,6 +2270,7 @@ impl RecordingSession {
                 match result {
                     Ok((true, Ok(_))) => {
                         this.active = None;
+                        this.deleted_recording = restart.is_none();
                         this.finish(cx);
                         if let Some(config) = restart {
                             this.start(config, cx);
@@ -1815,6 +2289,7 @@ impl RecordingSession {
                         if matches!(this.phase, Phase::Recording { .. }) {
                             this.monitor_storage(directory.clone(), cx);
                         }
+                        this.rearm_recording_limit(LIMIT_CHECK_AFTER_FAILED_STOP, cx);
                         this.error = Some(match result {
                             Ok((_, Err(error))) => format!(
                                 "{error:#}; discard/restart stopped, local recording retained"
@@ -1852,6 +2327,7 @@ impl RecordingSession {
             operation,
         };
         self.storage_monitor = None;
+        self.limit_monitor = None;
         self.failure_monitor = None;
         self.clean_control.invalidate();
         self.phase = Phase::Stopping;
@@ -1877,6 +2353,7 @@ impl RecordingSession {
                     result => {
                         this.phase = Phase::Recording { paused: false };
                         this.clean_control.uncertain = true;
+                        this.rearm_recording_limit(LIMIT_CHECK_AFTER_FAILED_STOP, cx);
                         this.error = Some(match result {
                             Ok((_, Err(error))) => format!("{error:#}. Cleanup is unconfirmed; retry Stop."),
                             Err(error) => format!("Cancel task failed: {error}. Cleanup is unconfirmed; retry Stop."),
@@ -1919,6 +2396,7 @@ impl RecordingSession {
     fn finish(&mut self, cx: &mut Context<Self>) {
         self.abort_start_cue();
         self.discard_primed(cx);
+        self.primed_ready = None;
         self.start_gate = None;
         #[cfg(target_os = "linux")]
         if !self.instant_cleanup_safe() {
@@ -1943,8 +2421,10 @@ impl RecordingSession {
         self.pause_control.invalidate();
         self.pause_control.uncertain = false;
         self.pause_control_error = None;
+        self.paused_for_sleep = false;
         self.pipeline_failed = false;
         self.storage_monitor = None;
+        self.limit_monitor = None;
         self.countdown_remaining = None;
         self.phase = Phase::Idle;
         self.mic_muted = false;
@@ -1957,6 +2437,42 @@ impl RecordingSession {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SleepAction {
+    None,
+    PauseStudio,
+    StopInstant,
+}
+
+fn sleep_action(
+    phase: Phase,
+    mode: Option<recording::RecordingMode>,
+    pause_unavailable: bool,
+    pipeline_failed: bool,
+) -> SleepAction {
+    match (phase, mode) {
+        (Phase::Recording { .. }, Some(recording::RecordingMode::Instant)) if !pipeline_failed => {
+            SleepAction::StopInstant
+        }
+        (Phase::Recording { paused: false }, Some(recording::RecordingMode::Studio))
+            if !pause_unavailable =>
+        {
+            SleepAction::PauseStudio
+        }
+        _ => SleepAction::None,
+    }
+}
+
+/// A pipeline that finishes with Ok before Stop lost its capture source:
+/// macOS ScreenCaptureKit (display asleep, window closed, sharing stopped) or
+/// a Linux Audio Only output monitor. Everything captured so far is intact,
+/// so the recording is stopped and saved instead of failed.
+fn capture_ended_cleanly<E>(
+    outcome: &Result<Result<(), cap_recording::PipelineDoneError>, E>,
+) -> bool {
+    cfg!(any(target_os = "macos", target_os = "linux")) && matches!(outcome, Ok(Ok(())))
+}
+
 fn recording_failure_is_current(phase: Phase, current: u64, completed: u64) -> bool {
     current == completed && matches!(phase, Phase::Recording { .. })
 }
@@ -1964,6 +2480,96 @@ fn recording_failure_is_current(phase: Phase, current: u64, completed: u64) -> b
 #[cfg(test)]
 mod countdown_tests {
     use super::*;
+
+    /// The start cue promises that recording has begun, so it must not play
+    /// before the pipeline is built (an Instant start first waits for the
+    /// server to create the video).
+    #[tokio::test]
+    async fn start_cue_waits_for_the_primed_pipeline() {
+        let (ready, primed) = tokio::sync::watch::channel(false);
+        let played = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = cap_recording::RecordingStartGate::new();
+        let cue = tokio::spawn({
+            let played = played.clone();
+            let gate = gate.clone();
+            play_cue_when_primed(Some(primed), gate, move |gate| async move {
+                played.store(true, std::sync::atomic::Ordering::SeqCst);
+                gate.arm();
+            })
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!played.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!gate.is_armed());
+        ready.send_replace(true);
+        cue.await.unwrap();
+        assert!(played.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(gate.is_armed());
+    }
+
+    #[tokio::test]
+    async fn start_cue_stays_silent_when_the_start_is_dropped_before_it_primes() {
+        let (ready, primed) = tokio::sync::watch::channel(false);
+        let gate = cap_recording::RecordingStartGate::new();
+        let cue = tokio::spawn(play_cue_when_primed(
+            Some(primed),
+            gate.clone(),
+            |_| async {
+                panic!("the cue played for a start that never primed");
+            },
+        ));
+        drop(ready);
+        cue.await.unwrap();
+        assert!(!gate.is_armed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn countdown_stop_cancels_an_unpolled_instant_start() {
+        for countdown in [1, 0] {
+            let runtime = tokio::runtime::Handle::current();
+            gpui_platform::headless().run(move |cx| {
+                gpui_tokio::init_from_handle(cx, runtime);
+                let session = RecordingSession::init(cx);
+                let attempt = recording::InstantAttempt::new();
+                let gate = cap_recording::RecordingStartGate::new();
+                let (cue_abort, _) = futures_util::future::AbortHandle::new_pair();
+                session.update(cx, |session, cx| {
+                    session.phase = Phase::Starting;
+                    session.countdown_remaining = Some(countdown);
+                    session.countdown_cue_abort = Some(cue_abort.clone());
+                    session.start_gate = Some(gate.clone());
+                    session.instant_attempt = Some(attempt.clone());
+                    session.stop(cx);
+                    assert_eq!(session.countdown_remaining, None);
+                });
+                assert!(cue_abort.is_aborted());
+                assert!(!gate.is_armed());
+                assert_eq!(
+                    attempt.quiescence(),
+                    cap_recording::instant_recording::InstantQuiescence::Joined
+                );
+                session.update(cx, |session, cx| session.stop(cx));
+                cx.spawn(async move |cx| {
+                    for _ in 0..500 {
+                        if session.read_with(cx, |session, _| session.phase) == Phase::Idle {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(10))
+                            .await;
+                    }
+                    cx.update(|cx| {
+                        cx.quit();
+                        let session = session.read(cx);
+                        assert_eq!(session.phase, Phase::Idle);
+                        assert!(session.error.is_none());
+                        assert!(session.start_gate.is_none());
+                    });
+                })
+                .detach();
+            });
+        }
+    }
 
     #[test]
     fn countdown_ticks_until_the_final_step_before_start() {
@@ -2465,6 +3071,19 @@ mod instant_terminal_tests {
 mod recording_failure_tests {
     use super::*;
 
+    /// A capture that lost its source ends cleanly before Stop; it is stopped
+    /// and saved rather than treated as a failure (#3578).
+    #[test]
+    fn a_capture_that_ends_cleanly_before_stop_is_saved_not_failed() {
+        let ended: Result<Result<(), cap_recording::PipelineDoneError>, ()> = Ok(Ok(()));
+        assert_eq!(
+            capture_ended_cleanly(&ended),
+            cfg!(any(target_os = "macos", target_os = "linux"))
+        );
+        let task_died: Result<Result<(), cap_recording::PipelineDoneError>, ()> = Err(());
+        assert!(!capture_ended_cleanly(&task_died));
+    }
+
     #[test]
     fn only_current_recording_failure_can_request_stop() {
         for paused in [false, true] {
@@ -2492,6 +3111,54 @@ mod recording_failure_tests {
 #[cfg(test)]
 mod pause_control_tests {
     use super::*;
+
+    #[test]
+    fn sleep_pauses_running_studio_and_stops_every_live_instant_recording() {
+        use recording::RecordingMode::{Instant, Studio};
+        let running = Phase::Recording { paused: false };
+        let paused = Phase::Recording { paused: true };
+
+        assert_eq!(
+            sleep_action(running, Some(Studio), false, false),
+            SleepAction::PauseStudio
+        );
+        assert_eq!(
+            sleep_action(running, Some(Studio), true, false),
+            SleepAction::None
+        );
+        assert_eq!(
+            sleep_action(paused, Some(Studio), false, false),
+            SleepAction::None
+        );
+
+        for (phase, pause_unavailable) in [
+            (running, false),
+            (paused, false),
+            (running, true),
+            (paused, true),
+        ] {
+            assert_eq!(
+                sleep_action(phase, Some(Instant), pause_unavailable, false),
+                SleepAction::StopInstant,
+                "{phase:?} pause_unavailable={pause_unavailable}"
+            );
+        }
+        assert_eq!(
+            sleep_action(paused, Some(Instant), false, true),
+            SleepAction::None,
+            "a failed pipeline is already being stopped"
+        );
+
+        for phase in [Phase::Idle, Phase::Starting, Phase::Stopping] {
+            for mode in [Some(Studio), Some(Instant), None] {
+                assert_eq!(
+                    sleep_action(phase, mode, false, false),
+                    SleepAction::None,
+                    "{phase:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn rapid_toggle_does_not_dispatch_a_second_control() {
@@ -2649,5 +3316,94 @@ mod studio_editor_presentation_tests {
         assert_eq!(state, StudioEditorPresentation::Opened(2));
         state.closed(2);
         assert_eq!(state, StudioEditorPresentation::Dismissed);
+    }
+}
+
+const PLAN_CHECK_BEFORE_LIMIT: Duration = Duration::from_secs(15);
+const LIMIT_CHECK_AFTER_FAILED_STOP: Duration = Duration::from_secs(10);
+
+/// The account a limited recording started under, and when (Unix seconds).
+#[derive(Default)]
+struct LimitOwner {
+    started_at: i64,
+    server_url: String,
+    user_id: Option<String>,
+}
+
+/// The server only sets a recording limit for a free account, so a Pro plan
+/// saved before the recording started is out of date. Only a plan fetched
+/// after it started, for the account it started under, can lift the limit.
+fn upgrade_lifts_limit(auth: &crate::store::AuthSnapshot, owner: &LimitOwner) -> bool {
+    auth.plan_upgraded
+        && auth.signed_in()
+        && auth.user_id.is_some()
+        && auth.user_id == owner.user_id
+        && auth.server_url == owner.server_url
+        && auth
+            .plan_checked_at
+            .is_some_and(|checked_at| checked_at > owner.started_at)
+}
+
+#[cfg(test)]
+mod recording_limit_tests {
+    use super::{LimitOwner, upgrade_lifts_limit};
+    use crate::store::AuthSnapshot;
+
+    fn owner() -> LimitOwner {
+        LimitOwner {
+            started_at: 1_000,
+            server_url: "https://cap.so".into(),
+            user_id: Some("free-account".into()),
+        }
+    }
+
+    fn plan(upgraded: bool, checked_at: Option<i64>) -> AuthSnapshot {
+        AuthSnapshot {
+            server_url: "https://cap.so".into(),
+            user_id: Some("free-account".into()),
+            token: Some("credential".into()),
+            plan_upgraded: upgraded,
+            plan_checked_at: checked_at,
+            ..AuthSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn only_a_pro_plan_fetched_after_the_start_lifts_the_limit() {
+        let owner = owner();
+        assert!(!upgrade_lifts_limit(&plan(true, Some(900)), &owner));
+        assert!(!upgrade_lifts_limit(&plan(true, None), &owner));
+        assert!(!upgrade_lifts_limit(&plan(false, Some(1_010)), &owner));
+        assert!(upgrade_lifts_limit(&plan(true, Some(1_010)), &owner));
+        let manual = AuthSnapshot {
+            plan_manual: true,
+            ..plan(false, None)
+        };
+        assert!(!upgrade_lifts_limit(&manual, &owner));
+    }
+
+    #[test]
+    fn only_the_account_the_recording_started_under_lifts_the_limit() {
+        let owner = owner();
+        let other_account = AuthSnapshot {
+            user_id: Some("pro-account".into()),
+            ..plan(true, Some(1_010))
+        };
+        assert!(!upgrade_lifts_limit(&other_account, &owner));
+        let signed_in_again = AuthSnapshot {
+            token: Some("new-credential".into()),
+            ..plan(true, Some(1_010))
+        };
+        assert!(upgrade_lifts_limit(&signed_in_again, &owner));
+        let signed_out = AuthSnapshot {
+            token: None,
+            ..plan(true, Some(1_010))
+        };
+        assert!(!upgrade_lifts_limit(&signed_out, &owner));
+        let other_server = AuthSnapshot {
+            server_url: "https://cap.example.com".into(),
+            ..plan(true, Some(1_010))
+        };
+        assert!(!upgrade_lifts_limit(&other_server, &owner));
     }
 }

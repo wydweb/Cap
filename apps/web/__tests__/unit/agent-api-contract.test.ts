@@ -16,6 +16,48 @@ const status = {
 };
 
 describe("agent API contract", () => {
+	it("accepts installed clients' null space for personal and organization moves", () => {
+		const decode = Schema.decodeUnknownSync(Agent.AgentMoveCapInput);
+		for (const container of ["personal", "organization", "space"]) {
+			const input = {
+				container,
+				organizationId: "org_synthetic_1",
+				folderId: null,
+			};
+			expect(decode(input)).toEqual(input);
+			expect(decode({ ...input, spaceId: null })).toEqual({
+				...input,
+				spaceId: null,
+			});
+			expect(decode({ ...input, spaceId: "space_synthetic_1" })).toEqual({
+				...input,
+				spaceId: "space_synthetic_1",
+			});
+			expect(() => decode({ ...input, spaceId: 42 })).toThrow();
+			expect(() => decode({ ...input, organizationId: null })).toThrow();
+		}
+	});
+
+	it("accepts omitted and null Loom import options from installed clients", () => {
+		const loomUrl = "https://www.loom.com/share/synthetic";
+		const decode = Schema.decodeUnknownSync(Agent.AgentLoomImportInput);
+
+		expect(decode({ loomUrl })).toEqual({ loomUrl });
+		expect(decode({ loomUrl, ownerEmail: null, spaceName: null })).toEqual({
+			loomUrl,
+			ownerEmail: null,
+			spaceName: null,
+		});
+		expect(
+			decode({
+				loomUrl,
+				ownerEmail: "owner@example.com",
+				spaceName: "Team",
+			}),
+		).toEqual({ loomUrl, ownerEmail: "owner@example.com", spaceName: "Team" });
+		expect(() => decode({ loomUrl, ownerEmail: 42 })).toThrow();
+	});
+
 	it("verifies credentials online and rate limits authorization boundaries", () => {
 		const contract = readFileSync(
 			join(process.cwd(), "../../packages/web-domain/src/Agent.ts"),
@@ -369,6 +411,20 @@ describe("agent API contract", () => {
 		);
 
 		expect(listSource).toContain(".limit(limit + 1)");
+		expect(listSource).toContain(".select(developerVideoColumns)");
+		const columns = source.slice(
+			source.indexOf("const developerVideoColumns = {"),
+			source.indexOf("const normalizedRole"),
+		);
+		expect(columns).toContain("status:");
+		expect(columns).toContain("playbackId:");
+		expect(columns).not.toContain("s3Key");
+		expect(columns).not.toContain("metadata");
+		expect(columns).not.toContain("storedBytes");
+		expect(listSource).toContain(
+			"eq(Db.developerVideos.externalUserId, externalUserId)",
+		);
+		expect(listSource).toContain("externalUserId} AS BINARY) = CAST(");
 		expect(listSource).not.toContain("s3Key:");
 		expect(listSource).not.toContain("metadata:");
 
@@ -381,16 +437,26 @@ describe("agent API contract", () => {
 					appId: "app_synthetic",
 					externalUserId: "customer_synthetic",
 					name: "Synthetic SDK video",
+					status: "ready",
+					errorReason: null,
+					playbackId: "playback_synthetic",
 					durationSeconds: 30,
 					width: 1920,
 					height: 1080,
 					fps: 30,
+					maxResolutionTier: "1080p",
+					renditions: [],
 					transcriptionStatus: "COMPLETE",
+					hlsUrl: null,
+					mp4Url: null,
+					posterUrl: null,
+					shareUrl: "https://cap.test/dev/playback_synthetic",
+					embedUrl: "https://cap.test/dev/playback_synthetic/embed",
 					createdAt: "2026-07-18T12:00:00.000Z",
 					updatedAt: "2026-07-18T12:01:00.000Z",
-					capabilities: {},
 				},
 			],
+			capabilities: {},
 			nextCursor: null,
 			requestId: "request_synthetic",
 		});

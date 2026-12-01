@@ -187,6 +187,7 @@ pub(crate) mod tests {
                                 start_time: Some(0.125),
                                 device_id: Some("mic".into()),
                                 gap_summary: None,
+                                digital_silence_ms: None,
                             }),
                             system_audio: Some(AudioMeta {
                                 path: format!("content/segments/segment-{index}/system_audio.ogg")
@@ -194,14 +195,18 @@ pub(crate) mod tests {
                                 start_time: Some(-0.25),
                                 device_id: None,
                                 gap_summary: None,
+                                digital_silence_ms: None,
                             }),
                             cursor: None,
                             keyboard: None,
                             display_notch: None,
+                            cursor_shape_version: None,
                         })
                         .collect(),
                     cursors: Default::default(),
                     status: Some(StudioRecordingStatus::Complete),
+                    cursor_shape_version: 0,
+                    audio_only: false,
                 },
             })),
         }

@@ -190,11 +190,7 @@ export const dailyStandupSoftwareContent: SeoPageContent = {
 		],
 	},
 
-	video: {
-		url: "/videos/daily-standup-demo.mp4",
-		thumbnail: "/videos/daily-standup-thumbnail.png",
-		alt: "Cap screen recorder demonstration for daily standup meetings",
-	},
+	video: {},
 
 	cta: {
 		title: "Ready to Transform Your Daily Standups?",

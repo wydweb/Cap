@@ -1,3 +1,4 @@
+use crate::cpu_yuv::YuvMatrix;
 use ::ffmpeg::Rational;
 use std::{
     fmt,
@@ -11,7 +12,10 @@ use tracing::info;
 #[cfg(target_os = "macos")]
 use cidre::{arc::R, cv};
 #[cfg(target_os = "macos")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(target_os = "macos")]
 mod avassetreader;
@@ -19,6 +23,8 @@ mod ffmpeg;
 mod frame_converter;
 #[cfg(target_os = "windows")]
 mod media_foundation;
+#[cfg(test)]
+mod model;
 #[cfg(target_os = "macos")]
 pub mod multi_position;
 
@@ -109,20 +115,6 @@ impl SendableD3D11Texture {
         }
     }
 
-    pub fn new_with_yuv_handles(
-        texture: ID3D11Texture2D,
-        shared_handle: Option<HANDLE>,
-        y_handle: Option<HANDLE>,
-        uv_handle: Option<HANDLE>,
-    ) -> Self {
-        Self {
-            texture,
-            shared_handle,
-            y_handle,
-            uv_handle,
-        }
-    }
-
     pub fn inner(&self) -> &ID3D11Texture2D {
         &self.texture
     }
@@ -153,12 +145,20 @@ pub struct DecodedFrame {
     width: u32,
     height: u32,
     format: PixelFormat,
+    matrix: YuvMatrix,
     y_stride: u32,
     uv_stride: u32,
+    // Borrowed decoded planes: the cache owns the AVFrame instead of copying
+    // its planes into `data`. Layers use the backing as the per-frame storage
+    // identity so re-requesting the same decoded frame skips the upload.
+    ffmpeg_backing: Option<Arc<::ffmpeg::frame::Video>>,
     #[cfg(target_os = "macos")]
     image_buf_backing: Option<Arc<SendableImageBuf>>,
     #[cfg(target_os = "windows")]
     d3d11_texture_backing: Option<Arc<SendableD3D11Texture>>,
+    #[cfg(target_os = "linux")]
+    cuda_nv12: Option<Arc<crate::linux_gpu::CudaNv12Frame>>,
+    presentation_secs: Option<f64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -237,7 +237,8 @@ impl SendableImageBuf {
 
 #[derive(Clone)]
 pub(crate) struct DecodedFrameStorageIdentity {
-    data: Weak<Vec<u8>>,
+    data: Option<Weak<Vec<u8>>>,
+    ffmpeg_backing: Option<Weak<::ffmpeg::frame::Video>>,
     width: u32,
     height: u32,
     format: PixelFormat,
@@ -247,7 +248,18 @@ pub(crate) struct DecodedFrameStorageIdentity {
 
 impl DecodedFrameStorageIdentity {
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        self.data.ptr_eq(&other.data)
+        let same_storage = match (&self.data, &other.data) {
+            (Some(data), Some(other_data)) => data.ptr_eq(other_data),
+            (None, None) => true,
+            _ => false,
+        };
+        let same_ffmpeg_backing = match (&self.ffmpeg_backing, &other.ffmpeg_backing) {
+            (Some(backing), Some(other_backing)) => backing.ptr_eq(other_backing),
+            (None, None) => true,
+            _ => false,
+        };
+        same_storage
+            && same_ffmpeg_backing
             && self.width == other.width
             && self.height == other.height
             && self.format == other.format
@@ -259,7 +271,7 @@ impl DecodedFrameStorageIdentity {
 impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedFrame")
-            .field("data_len", &self.data.len())
+            .field("data_len", &self.byte_len())
             .field("width", &self.width)
             .field("height", &self.height)
             .field("format", &self.format)
@@ -276,12 +288,17 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Rgba,
+            matrix: YuvMatrix::Bt601,
             y_stride: width * 4,
             uv_stride: 0,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
     }
 
@@ -291,13 +308,45 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Rgba,
+            matrix: YuvMatrix::Bt601,
             y_stride: width * 4,
             uv_stride: 0,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
+    }
+
+    /// NV12 frame that never left GPU memory (NVDEC on Linux render hosts).
+    /// `storage` is the decoder's per-frame allocation: layers compare it to
+    /// skip re-uploading a frame they already hold (VFR holds, fps upsampling).
+    #[cfg(target_os = "linux")]
+    pub fn new_nv12_cuda(
+        frame: Arc<crate::linux_gpu::CudaNv12Frame>,
+        storage: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            data: storage,
+            width: frame.width,
+            height: frame.height,
+            format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
+            y_stride: frame.y_pitch as u32,
+            uv_stride: frame.uv_pitch as u32,
+            ffmpeg_backing: None,
+            cuda_nv12: Some(frame),
+            presentation_secs: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn cuda_nv12(&self) -> Option<&Arc<crate::linux_gpu::CudaNv12Frame>> {
+        self.cuda_nv12.as_ref()
     }
 
     pub fn new_nv12(data: Vec<u8>, width: u32, height: u32, y_stride: u32, uv_stride: u32) -> Self {
@@ -306,12 +355,17 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
             y_stride,
             uv_stride,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
     }
 
@@ -327,13 +381,72 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
             y_stride,
             uv_stride,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
+    }
+
+    fn with_ffmpeg_backing(
+        frame: Arc<::ffmpeg::frame::Video>,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        y_stride: u32,
+        uv_stride: u32,
+    ) -> Self {
+        Self {
+            data: Arc::new(Vec::new()),
+            width,
+            height,
+            format,
+            matrix: YuvMatrix::Bt601,
+            y_stride,
+            uv_stride,
+            ffmpeg_backing: Some(frame),
+            #[cfg(target_os = "macos")]
+            image_buf_backing: None,
+            #[cfg(target_os = "windows")]
+            d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
+        }
+    }
+
+    pub(crate) fn new_nv12_with_ffmpeg_frame(
+        frame: Arc<::ffmpeg::frame::Video>,
+        width: u32,
+        height: u32,
+        y_stride: u32,
+        uv_stride: u32,
+    ) -> Self {
+        Self::with_ffmpeg_backing(frame, width, height, PixelFormat::Nv12, y_stride, uv_stride)
+    }
+
+    pub(crate) fn new_yuv420p_with_ffmpeg_frame(
+        frame: Arc<::ffmpeg::frame::Video>,
+        width: u32,
+        height: u32,
+        y_stride: u32,
+        uv_stride: u32,
+    ) -> Self {
+        Self::with_ffmpeg_backing(
+            frame,
+            width,
+            height,
+            PixelFormat::Yuv420p,
+            y_stride,
+            uv_stride,
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -349,9 +462,12 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
             y_stride,
             uv_stride,
+            ffmpeg_backing: None,
             image_buf_backing: Some(Arc::new(SendableImageBuf::new(image_buf))),
+            presentation_secs: None,
         }
     }
 
@@ -367,12 +483,17 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Yuv420p,
+            matrix: YuvMatrix::Bt601,
             y_stride,
             uv_stride,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
     }
 
@@ -388,12 +509,17 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Yuv420p,
+            matrix: YuvMatrix::Bt601,
             y_stride,
             uv_stride,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             #[cfg(target_os = "windows")]
             d3d11_texture_backing: None,
+            #[cfg(target_os = "linux")]
+            cuda_nv12: None,
+            presentation_secs: None,
         }
     }
 
@@ -404,11 +530,14 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
             y_stride: width,
             uv_stride: width,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             d3d11_texture_backing: Some(Arc::new(SendableD3D11Texture::new(texture))),
+            presentation_secs: None,
         }
     }
 
@@ -424,41 +553,17 @@ impl DecodedFrame {
             width,
             height,
             format: PixelFormat::Nv12,
+            matrix: YuvMatrix::Bt601,
             y_stride: width,
             uv_stride: width,
+            ffmpeg_backing: None,
             #[cfg(target_os = "macos")]
             image_buf_backing: None,
             d3d11_texture_backing: Some(Arc::new(SendableD3D11Texture::new_with_handle(
                 texture,
                 shared_handle,
             ))),
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    pub fn new_nv12_with_d3d11_texture_and_yuv_handles(
-        width: u32,
-        height: u32,
-        texture: ID3D11Texture2D,
-        shared_handle: Option<HANDLE>,
-        y_handle: Option<HANDLE>,
-        uv_handle: Option<HANDLE>,
-    ) -> Self {
-        Self {
-            data: Arc::new(Vec::new()),
-            width,
-            height,
-            format: PixelFormat::Nv12,
-            y_stride: width,
-            uv_stride: width,
-            #[cfg(target_os = "macos")]
-            image_buf_backing: None,
-            d3d11_texture_backing: Some(Arc::new(SendableD3D11Texture::new_with_yuv_handles(
-                texture,
-                shared_handle,
-                y_handle,
-                uv_handle,
-            ))),
+            presentation_secs: None,
         }
     }
 
@@ -489,6 +594,11 @@ impl DecodedFrame {
             .and_then(|b| b.uv_handle())
     }
 
+    /// Returns the frame's contiguous CPU bytes when it has them.
+    ///
+    /// Borrowed FFmpeg YUV frames expose their planes through [`Self::y_plane`],
+    /// [`Self::uv_plane`], [`Self::u_plane`] and [`Self::v_plane`] instead and
+    /// return an empty slice here.
     pub fn data(&self) -> &[u8] {
         #[cfg(target_os = "macos")]
         if self.data.is_empty()
@@ -519,13 +629,34 @@ impl DecodedFrame {
         self.format
     }
 
+    /// The Y'CbCr matrix to convert this frame's planes to RGB with.
+    pub fn matrix(&self) -> YuvMatrix {
+        self.matrix
+    }
+
+    pub fn with_matrix(mut self, matrix: YuvMatrix) -> Self {
+        self.matrix = matrix;
+        self
+    }
+
+    /// When the sample this frame was decoded from is presented, in seconds
+    /// on the decoder's timeline (the one [`request_frame`] times use).
+    pub fn presentation_secs(&self) -> Option<f64> {
+        self.presentation_secs
+    }
+
+    pub(crate) fn with_presentation_secs(mut self, secs: f64) -> Self {
+        self.presentation_secs = Some(secs);
+        self
+    }
+
     pub fn byte_len(&self) -> usize {
         if !self.data.is_empty() {
             return self.data.len();
         }
 
         let y_bytes = (self.y_stride as usize).saturating_mul(self.height as usize);
-        let uv_bytes = (self.uv_stride as usize).saturating_mul((self.height / 2) as usize);
+        let uv_bytes = (self.uv_stride as usize).saturating_mul(self.height.div_ceil(2) as usize);
 
         match self.format {
             PixelFormat::Rgba => (self.width as usize)
@@ -538,7 +669,13 @@ impl DecodedFrame {
 
     pub(crate) fn storage_identity(&self) -> DecodedFrameStorageIdentity {
         DecodedFrameStorageIdentity {
-            data: Arc::downgrade(&self.data),
+            // Borrowed planes have no `data` allocation of their own: reuse of
+            // the same AVFrame must match through `ffmpeg_backing` instead.
+            data: self
+                .ffmpeg_backing
+                .is_none()
+                .then(|| Arc::downgrade(&self.data)),
+            ffmpeg_backing: self.ffmpeg_backing.as_ref().map(Arc::downgrade),
             width: self.width,
             height: self.height,
             format: self.format,
@@ -547,7 +684,17 @@ impl DecodedFrame {
         }
     }
 
+    fn ffmpeg_plane(&self, index: usize, stride: u32, height: u32) -> Option<&[u8]> {
+        let frame = self.ffmpeg_backing.as_ref()?;
+        let size = (stride as usize).checked_mul(height as usize)?;
+        frame.data(index).get(..size)
+    }
+
     pub fn y_plane(&self) -> Option<&[u8]> {
+        if self.ffmpeg_backing.is_some() {
+            return self.ffmpeg_plane(0, self.y_stride, self.height);
+        }
+
         match self.format {
             PixelFormat::Nv12 | PixelFormat::Yuv420p => {
                 let y_size = self
@@ -561,6 +708,13 @@ impl DecodedFrame {
     }
 
     pub fn uv_plane(&self) -> Option<&[u8]> {
+        if self.ffmpeg_backing.is_some() {
+            return match self.format {
+                PixelFormat::Nv12 => self.ffmpeg_plane(1, self.uv_stride, self.height.div_ceil(2)),
+                _ => None,
+            };
+        }
+
         match self.format {
             PixelFormat::Nv12 => {
                 let y_size = self
@@ -574,6 +728,15 @@ impl DecodedFrame {
     }
 
     pub fn u_plane(&self) -> Option<&[u8]> {
+        if self.ffmpeg_backing.is_some() {
+            return match self.format {
+                PixelFormat::Yuv420p => {
+                    self.ffmpeg_plane(1, self.uv_stride, self.height.div_ceil(2))
+                }
+                _ => None,
+            };
+        }
+
         match self.format {
             PixelFormat::Yuv420p => {
                 let y_size = self
@@ -582,7 +745,7 @@ impl DecodedFrame {
                     .and_then(|v| usize::try_from(v).ok())?;
                 let u_size = self
                     .uv_stride
-                    .checked_mul(self.height / 2)
+                    .checked_mul(self.height.div_ceil(2))
                     .and_then(|v| usize::try_from(v).ok())?;
                 let u_end = y_size.checked_add(u_size)?;
                 self.data().get(y_size..u_end)
@@ -592,6 +755,15 @@ impl DecodedFrame {
     }
 
     pub fn v_plane(&self) -> Option<&[u8]> {
+        if self.ffmpeg_backing.is_some() {
+            return match self.format {
+                PixelFormat::Yuv420p => {
+                    self.ffmpeg_plane(2, self.uv_stride, self.height.div_ceil(2))
+                }
+                _ => None,
+            };
+        }
+
         match self.format {
             PixelFormat::Yuv420p => {
                 let y_size = self
@@ -600,7 +772,7 @@ impl DecodedFrame {
                     .and_then(|v| usize::try_from(v).ok())?;
                 let u_size = self
                     .uv_stride
-                    .checked_mul(self.height / 2)
+                    .checked_mul(self.height.div_ceil(2))
                     .and_then(|v| usize::try_from(v).ok())?;
                 let v_start = y_size.checked_add(u_size)?;
                 self.data().get(v_start..)
@@ -622,33 +794,212 @@ pub enum VideoDecoderMessage {
     GetFrame(f32, u32, tokio::sync::oneshot::Sender<DecodedFrame>),
 }
 
+/// The source's Y'CbCr matrix from its colour tag, for decoders that do not
+/// see FFmpeg frames (Media Foundation), and whether its chroma is 4:2:0.
+/// BT.601 and unknown chroma when the file cannot be read.
+#[cfg(target_os = "windows")]
+pub(crate) fn probe_yuv_layout(path: &std::path::Path) -> (YuvMatrix, Option<bool>) {
+    ::ffmpeg::format::input(path)
+        .ok()
+        .and_then(|input| {
+            let stream = input.streams().best(::ffmpeg::media::Type::Video)?;
+            let context = ::ffmpeg::codec::Context::from_parameters(stream.parameters()).ok()?;
+            let video = context.decoder().video().ok()?;
+            Some((
+                YuvMatrix::from_color_space(video.color_space()),
+                cap_video_decode::ffmpeg::chroma_is_420(video.format(), unsafe {
+                    &*stream.parameters().as_ptr()
+                }),
+            ))
+        })
+        .unwrap_or_default()
+}
+
+/// f32 steps of slack in [`request_frame`]. The time of frame `n` is the
+/// f32 nearest `n / fps`, up to half a step below it (126 / 30 s is
+/// 4.1999998 s), plus a step or two from the offsets added on the way; a
+/// plain floor then asks for the frame before.
+const REQUEST_SLACK_STEPS: f32 = 4.0;
+/// Most slack, in frames. Past two hours at 240 fps four f32 steps near a
+/// whole frame while half a step is still under a tenth of one, so the cap
+/// keeps an aligned request off the next frame.
+const REQUEST_SLACK_MAX_FRAMES: f64 = 0.25;
+
+/// The decoder grid index a request for `time` asks for: the frame on screen
+/// at `time`, `floor(time * fps)` once `time` is lifted by
+/// [`REQUEST_SLACK_STEPS`] f32 steps, at most [`REQUEST_SLACK_MAX_FRAMES`].
+pub fn request_frame(time: f32, fps: u32) -> u32 {
+    (f64::from(time) * f64::from(fps) + request_slack_frames(time, fps)).floor() as u32
+}
+
+fn request_slack_frames(time: f32, fps: u32) -> f64 {
+    let magnitude = time.abs();
+    let step = f32::from_bits(magnitude.to_bits() + 1) - magnitude;
+    (f64::from(step * REQUEST_SLACK_STEPS) * f64::from(fps)).min(REQUEST_SLACK_MAX_FRAMES)
+}
+
+/// The grid index past [`request_frame`] whose sample may already be on
+/// screen at `time`. Samples are filed under the nearest grid index
+/// ([`pts_to_frame`]), so one captured in the second half of the cell
+/// before index `n + 1` is filed under `n + 1` even though it is on screen
+/// at a request time between its capture and `n + 1`. That only happens
+/// when the request itself lands past the middle of its cell, which grid
+/// aligned requests never do: their answers depend on [`request_frame`]
+/// alone.
+pub fn request_next_frame(time: f32, fps: u32) -> Option<u32> {
+    let frame = request_frame(time, fps);
+    let into_cell = f64::from(time) * f64::from(fps) - f64::from(frame);
+    // A time past the grid's range saturates `frame`, which leaves the cell
+    // (or is not a number) and has no next index.
+    if !(into_cell > 0.5 + request_slack_frames(time, fps) && into_cell < 1.0) {
+        return None;
+    }
+    frame.checked_add(1)
+}
+
+/// Whether a sample presented at `secs` is on screen at request `time`.
+pub fn presented_by(secs: f64, time: f32, fps: u32) -> bool {
+    secs <= f64::from(time) + request_slack_frames(time, fps) / f64::from(fps)
+}
+
+fn answered_frame(frame: &DecodedFrame) -> Option<&DecodedFrame> {
+    Some(frame)
+}
+
+/// How long a playback or preview request waits for the next grid index
+/// ([`request_next_frame`]) before it settles for the grid answer. Exports
+/// wait as long as for any frame, so their output does not depend on load.
+const LOOKAHEAD_TIMEOUT_MS: u64 = 250;
+
+/// Callers box this future: it holds both reads, and the export future that
+/// awaits it is already deep on debug-build stacks.
+/// Reads the newest sample on screen at `time` through `fetch`, which takes
+/// a time before the decoder's offset is added (`decoder_time` is `time`
+/// with it). A request past the middle of its grid cell also asks for the
+/// next grid index: a sample filed there can have been captured before
+/// `time` ([`request_next_frame`]), and answering with the one before it
+/// would show the screen a frame behind the cursor, which is drawn at
+/// `time` exactly. Every decoder handle reads through here, so the editor,
+/// the preparing preview and exports pick the same sample.
+///
+/// `fetch_next` reads the next index: `Ok(None)` when it has nothing to
+/// offer (missing, slow, failed), which keeps the grid answer. Only an
+/// export returns `Err` from it, for a decode that really stalled.
+async fn read_presented_frame<T, E, Fut, NextFut>(
+    decoder_time: f32,
+    fps: u32,
+    time: f32,
+    frame_of: for<'a> fn(&'a T) -> Option<&'a DecodedFrame>,
+    into_answer: fn(DecodedFrame) -> T,
+    fetch: impl FnOnce(f32) -> Fut,
+    fetch_next: impl FnOnce(f32) -> NextFut,
+) -> Result<T, E>
+where
+    Fut: std::future::Future<Output = Result<T, E>>,
+    NextFut: std::future::Future<Output = Result<Option<DecodedFrame>, E>>,
+{
+    let Some(next_frame) = (fps > 0)
+        .then(|| request_next_frame(decoder_time, fps))
+        .flatten()
+    else {
+        return fetch(time).await;
+    };
+    // A quarter into the next cell, so the f32 offset round trip cannot land
+    // the request back on this cell.
+    let next_cell_time = (f64::from(next_frame) + 0.25) / f64::from(fps);
+    let next_time = time + (next_cell_time - f64::from(decoder_time)) as f32;
+    // One after the other: sent together, the two requests reach the
+    // AVAssetReader decoder in one batch or two depending on timing, and the
+    // two take different reader paths.
+    let frame = fetch(time).await;
+    // A hold of two cells or more (past the stream's end, or a long gap) has
+    // nothing filed under the next index, and the AVAssetReader decoder
+    // counts each empty read past the end towards recreating its reader.
+    let holding = frame
+        .as_ref()
+        .ok()
+        .and_then(frame_of)
+        .and_then(DecodedFrame::presentation_secs)
+        .is_none_or(|secs| (secs * f64::from(fps)).round() + 1.0 < f64::from(next_frame - 1));
+    if holding {
+        return frame;
+    }
+    let Some(next) = fetch_next(next_time).await? else {
+        return frame;
+    };
+    if next
+        .presentation_secs()
+        .is_some_and(|secs| presented_by(secs, decoder_time, fps))
+    {
+        return Ok(into_answer(next));
+    }
+    frame
+}
+
+pub(crate) fn pts_secs(pts: i64, time_base: Rational) -> f64 {
+    pts as f64 * f64::from(time_base.numerator()) / f64::from(time_base.denominator())
+}
+
 pub fn pts_to_frame(pts: i64, time_base: Rational, fps: u32) -> u32 {
     (fps as f64 * ((pts as f64 * time_base.numerator() as f64) / (time_base.denominator() as f64)))
         .round() as u32
 }
 
+/// The largest frame, in pixels, that takes the full-chroma conversion and
+/// that an import keeps unconverted: the media server's decode limit, which
+/// fits 8K in either orientation. Larger frames convert as they always have.
+pub const FULL_CHROMA_MAX_PIXELS: usize = 40_000_000;
+
 pub const FRAME_CACHE_SIZE: usize = 90;
 const DEFAULT_MAX_FALLBACK_DISTANCE: u32 = 90;
 
+/// Bounds the pts-hole map. Holes are facts about the file, and a pooled
+/// reader parked past a hole never re-vends it, so the map keeps every hole a
+/// realistic recording has and only evicts on pathological inputs.
+const MAX_TRACKED_HOLES: usize = 1 << 14;
+
 /// Records a pts hole discovered from a decode-order vend jump (frames vend
-/// in pts order, so a jump means no samples exist in between). The map stays
-/// bounded by dropping the narrowest hole — wide static-screen holds matter
-/// most.
+/// in pts order, so a jump means no samples exist in between). When the map
+/// is full it drops the hole farthest from the one just recorded: requests
+/// trail the reader, so the newest holes are the ones about to be asked for.
 pub(super) fn record_pts_hole(
     holes: &mut std::collections::BTreeMap<u32, u32>,
     start: u32,
     end: u32,
 ) {
-    const MAX_TRACKED_HOLES: usize = 64;
     holes.insert(start, end);
     if holes.len() > MAX_TRACKED_HOLES
-        && let Some(narrowest) = holes
-            .iter()
-            .min_by_key(|&(&s, &e)| e.saturating_sub(s))
-            .map(|(&s, _)| s)
+        && let (Some(&first), Some(&last)) = (holes.keys().next(), holes.keys().next_back())
     {
-        holes.remove(&narrowest);
+        let farthest = if start.abs_diff(first) >= start.abs_diff(last) {
+            first
+        } else {
+            last
+        };
+        holes.remove(&farthest);
     }
+}
+
+/// How long an offline export waits for one decoded frame or one GPU readback
+/// before it stops with an error. Deadlines shorter than this only log there:
+/// export output must not depend on how loaded the machine is.
+pub(crate) const EXPORT_STALL_LIMIT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameDeadline {
+    /// Playback: a missed deadline returns no frame so the caller can move on.
+    Drop,
+    /// The first frame after a seek or for a paused preview. Nothing asks for
+    /// it again, so on macOS a missed deadline switches to software decoding
+    /// at once, which then answers it.
+    Initial,
+    /// Offline export: a missed deadline keeps waiting for the same reply.
+    Wait,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DecodeStalled {
+    pub waited: Duration,
 }
 
 #[derive(Clone)]
@@ -657,6 +1008,75 @@ pub struct AsyncVideoDecoderHandle {
     offset: f64,
     status: DecoderStatus,
     max_fallback_distance: u32,
+    /// The decoder's grid rate; 0 when unknown, which turns off the
+    /// [`request_next_frame`] check.
+    fps: u32,
+    #[cfg(target_os = "macos")]
+    fallback: Option<Arc<MacOsDecoderFallback>>,
+    #[cfg(target_os = "macos")]
+    sequential_access: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsDecoderFallback {
+    name: &'static str,
+    path: PathBuf,
+    fps: u32,
+    decoder: tokio::sync::OnceCell<Result<AsyncVideoDecoderHandle, String>>,
+    stall: Mutex<PrimaryStall>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct PrimaryStall {
+    timed_out_rounds: u32,
+    last_timeout: Option<tokio::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOsDecoderFallback {
+    /// A single playback timeout is a busy machine, not a dead reader: only a
+    /// reader that misses this many playback rounds in a row without
+    /// delivering any frame is replaced by software decoding.
+    const MAX_TIMED_OUT_ROUNDS: u32 = 3;
+
+    fn new(name: &'static str, path: PathBuf, fps: u32) -> Self {
+        Self {
+            name,
+            path,
+            fps,
+            decoder: tokio::sync::OnceCell::new(),
+            stall: Mutex::new(PrimaryStall::default()),
+        }
+    }
+
+    fn primary_answered(&self) {
+        *self
+            .stall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PrimaryStall::default();
+    }
+
+    /// Playback keeps many requests in flight, and one slow decode times them
+    /// out together; only a request sent after the previous timeout starts a
+    /// new round.
+    fn primary_stalled(&self, sent_at: tokio::time::Instant) -> bool {
+        let mut stall = self
+            .stall
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stall.last_timeout.is_none_or(|last| sent_at >= last) {
+            stall.timed_out_rounds += 1;
+            stall.last_timeout = Some(tokio::time::Instant::now());
+        }
+        stall.timed_out_rounds >= Self::MAX_TIMED_OUT_ROUNDS
+    }
+}
+
+enum FrameReply {
+    Frame(DecodedFrame),
+    NoFrame,
+    TimedOut,
 }
 
 impl AsyncVideoDecoderHandle {
@@ -675,8 +1095,15 @@ impl AsyncVideoDecoderHandle {
     }
 
     pub async fn get_frame(&self, time: f32) -> Option<DecodedFrame> {
-        self.get_frame_with_timeout(time, self.normal_timeout_ms(), self.max_fallback_distance)
-            .await
+        self.get_frame_with_timeout(
+            time,
+            self.normal_timeout_ms(),
+            self.max_fallback_distance,
+            FrameDeadline::Drop,
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     pub async fn get_frame_initial(&self, time: f32) -> Option<DecodedFrame> {
@@ -685,17 +1112,187 @@ impl AsyncVideoDecoderHandle {
             Self::INITIAL_SEEK_TIMEOUT_MS,
             self.max_fallback_distance
                 .min(Self::INITIAL_MAX_FALLBACK_DISTANCE),
+            FrameDeadline::Initial,
         )
         .await
+        .ok()
+        .flatten()
     }
 
+    /// Offline export: the decode deadline only triggers a warning. The same
+    /// request keeps waiting, so a slow machine gets the same frame later
+    /// instead of none. `Err` only after `EXPORT_STALL_LIMIT`.
+    pub(crate) async fn get_frame_for_export(
+        &self,
+        time: f32,
+        initial: bool,
+    ) -> Result<Option<DecodedFrame>, DecodeStalled> {
+        let (timeout_ms, max_fallback_distance) = if initial {
+            (
+                Self::INITIAL_SEEK_TIMEOUT_MS,
+                self.max_fallback_distance
+                    .min(Self::INITIAL_MAX_FALLBACK_DISTANCE),
+            )
+        } else {
+            (self.normal_timeout_ms(), self.max_fallback_distance)
+        };
+        self.get_frame_with_timeout(time, timeout_ms, max_fallback_distance, FrameDeadline::Wait)
+            .await
+    }
+
+    /// The newest sample on screen at `time` (see [`read_presented_frame`]).
     async fn get_frame_with_timeout(
         &self,
         time: f32,
         timeout_ms: u64,
         max_fallback_distance: u32,
-    ) -> Option<DecodedFrame> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        deadline: FrameDeadline,
+    ) -> Result<Option<DecodedFrame>, DecodeStalled> {
+        Box::pin(read_presented_frame(
+            self.get_time(time),
+            self.fps,
+            time,
+            Option::as_ref,
+            Some,
+            |time| self.fetch_frame_with_timeout(time, timeout_ms, max_fallback_distance, deadline),
+            |time| self.fetch_next_frame(time, timeout_ms, max_fallback_distance, deadline),
+        ))
+        .await
+    }
+
+    /// The next-index read of [`read_presented_frame`]. An export waits for
+    /// it like for any frame, and a stall fails the export. Playback and
+    /// previews give it [`LOOKAHEAD_TIMEOUT_MS`], and a miss neither fails
+    /// the request nor counts towards replacing the AVAssetReader decoder.
+    async fn fetch_next_frame(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+        deadline: FrameDeadline,
+    ) -> Result<Option<DecodedFrame>, DecodeStalled> {
+        if deadline == FrameDeadline::Wait {
+            return self
+                .fetch_frame_with_timeout(time, timeout_ms, max_fallback_distance, deadline)
+                .await;
+        }
+        let timeout_ms = timeout_ms.min(LOOKAHEAD_TIMEOUT_MS);
+        #[cfg(target_os = "macos")]
+        if let Some(fallback) = &self.fallback
+            && let Some(result) = fallback.decoder.get()
+        {
+            let Ok(decoder) = result else {
+                return Ok(None);
+            };
+            return Ok(decoder
+                .request_frame(time, timeout_ms, max_fallback_distance, FrameDeadline::Drop)
+                .await
+                .ok()
+                .flatten());
+        }
+        Ok(self
+            .request_frame(time, timeout_ms, max_fallback_distance, FrameDeadline::Drop)
+            .await
+            .ok()
+            .flatten())
+    }
+
+    async fn fetch_frame_with_timeout(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+        deadline: FrameDeadline,
+    ) -> Result<Option<DecodedFrame>, DecodeStalled> {
+        #[cfg(target_os = "macos")]
+        if let Some(fallback) = &self.fallback {
+            if let Some(result) = fallback.decoder.get() {
+                return match result {
+                    Ok(decoder) => {
+                        decoder
+                            .request_frame(time, timeout_ms, max_fallback_distance, deadline)
+                            .await
+                    }
+                    Err(_) => Ok(None),
+                };
+            }
+            let sent_at = tokio::time::Instant::now();
+            let (fallback_reason, primary) = match self
+                .send_frame_request(time, timeout_ms, max_fallback_distance, deadline)
+                .await
+            {
+                Ok(FrameReply::Frame(frame)) => {
+                    fallback.primary_answered();
+                    return Ok(Some(frame));
+                }
+                Ok(FrameReply::TimedOut)
+                    if deadline == FrameDeadline::Drop && !fallback.primary_stalled(sent_at) =>
+                {
+                    return Ok(None);
+                }
+                Ok(FrameReply::TimedOut) => ("AVAssetReader stopped answering", Ok(None)),
+                Ok(FrameReply::NoFrame) => ("AVAssetReader returned no frame", Ok(None)),
+                Err(stalled) => ("AVAssetReader stalled", Err(stalled)),
+            };
+            let result = fallback
+                .decoder
+                .get_or_init(|| async {
+                    tracing::warn!(
+                        name = fallback.name,
+                        "Video reader stopped returning frames; switching to software decoding"
+                    );
+                    let mut decoder = spawn_ffmpeg_decoder(
+                        fallback.name,
+                        fallback.path.clone(),
+                        fallback.fps,
+                        self.offset,
+                        Duration::from_secs(30),
+                        false,
+                    )
+                    .await?;
+                    decoder.status.fallback_reason = Some(fallback_reason.to_string());
+                    Ok(decoder)
+                })
+                .await;
+            return match result {
+                Ok(decoder) => {
+                    decoder
+                        .request_frame(time, timeout_ms, max_fallback_distance, deadline)
+                        .await
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "Software video decoder fallback failed");
+                    primary
+                }
+            };
+        }
+        self.request_frame(time, timeout_ms, max_fallback_distance, deadline)
+            .await
+    }
+
+    async fn request_frame(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+        deadline: FrameDeadline,
+    ) -> Result<Option<DecodedFrame>, DecodeStalled> {
+        self.send_frame_request(time, timeout_ms, max_fallback_distance, deadline)
+            .await
+            .map(|reply| match reply {
+                FrameReply::Frame(frame) => Some(frame),
+                FrameReply::NoFrame | FrameReply::TimedOut => None,
+            })
+    }
+
+    async fn send_frame_request(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+        deadline: FrameDeadline,
+    ) -> Result<FrameReply, DecodeStalled> {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let adjusted_time = self.get_time(time);
 
         if self
@@ -711,18 +1308,39 @@ impl AsyncVideoDecoderHandle {
                 time = adjusted_time,
                 "decoder thread is gone; frame request dropped"
             );
-            return None;
+            return Ok(FrameReply::NoFrame);
         }
 
-        match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), rx).await {
-            Ok(result) => result.ok(),
-            Err(_) => {
-                tracing::warn!(
-                    time = adjusted_time,
-                    timeout_ms = timeout_ms,
-                    "Frame decode request timed out"
-                );
-                None
+        let started = tokio::time::Instant::now();
+        loop {
+            match tokio::time::timeout(Duration::from_millis(timeout_ms), &mut rx).await {
+                Ok(Ok(frame)) => return Ok(FrameReply::Frame(frame)),
+                Ok(Err(_)) => return Ok(FrameReply::NoFrame),
+                Err(_) if deadline == FrameDeadline::Wait => {
+                    let waited = started.elapsed();
+                    if waited >= EXPORT_STALL_LIMIT {
+                        tracing::error!(
+                            time = adjusted_time,
+                            waited_ms = waited.as_millis() as u64,
+                            "Frame decode request stalled"
+                        );
+                        return Err(DecodeStalled { waited });
+                    }
+                    tracing::warn!(
+                        time = adjusted_time,
+                        timeout_ms = timeout_ms,
+                        waited_ms = waited.as_millis() as u64,
+                        "Frame decode is slow; still waiting for the same frame"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        time = adjusted_time,
+                        timeout_ms = timeout_ms,
+                        "Frame decode request timed out"
+                    );
+                    return Ok(FrameReply::TimedOut);
+                }
             }
         }
     }
@@ -731,16 +1349,57 @@ impl AsyncVideoDecoderHandle {
         time + self.offset as f32
     }
 
+    /// Sets the grid rate of a [`Self::for_test`] handle, which turns on the
+    /// [`request_next_frame`] check.
+    #[cfg(test)]
+    pub(crate) fn with_test_fps(mut self, fps: u32) -> Self {
+        self.fps = fps;
+        self
+    }
+
+    /// A handle served by a test thread instead of a real decoder.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        sender: mpsc::Sender<VideoDecoderMessage>,
+        video_width: u32,
+        video_height: u32,
+    ) -> Self {
+        Self {
+            sender,
+            offset: 0.0,
+            status: DecoderStatus {
+                decoder_type: DecoderType::FFmpegSoftware,
+                video_width,
+                video_height,
+                fallback_reason: None,
+            },
+            max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+            fps: 0,
+            #[cfg(target_os = "macos")]
+            fallback: None,
+            #[cfg(target_os = "macos")]
+            sequential_access: None,
+        }
+    }
+
     pub fn decoder_status(&self) -> &DecoderStatus {
+        #[cfg(target_os = "macos")]
+        if let Some(Ok(decoder)) = self
+            .fallback
+            .as_ref()
+            .and_then(|fallback| fallback.decoder.get())
+        {
+            return &decoder.status;
+        }
         &self.status
     }
 
     pub fn decoder_type(&self) -> DecoderType {
-        self.status.decoder_type
+        self.decoder_status().decoder_type
     }
 
     pub fn is_hardware_accelerated(&self) -> bool {
-        self.status.decoder_type.is_hardware_accelerated()
+        self.decoder_type().is_hardware_accelerated()
     }
 
     pub fn video_dimensions(&self) -> (u32, u32) {
@@ -748,12 +1407,23 @@ impl AsyncVideoDecoderHandle {
     }
 
     pub fn fallback_reason(&self) -> Option<&str> {
-        self.status.fallback_reason.as_deref()
+        self.decoder_status().fallback_reason.as_deref()
     }
 
     pub fn with_max_fallback_distance(mut self, max_fallback_distance: u32) -> Self {
         self.max_fallback_distance = max_fallback_distance;
         self
+    }
+
+    /// For consumers that read front to back, such as export. The native
+    /// reader then keeps only a few decoded frames behind the newest request
+    /// instead of a playback-sized cache, and returns to the playback cache
+    /// if a request ever moves backwards.
+    pub fn prefer_sequential_access(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(sequential_access) = &self.sequential_access {
+            sequential_access.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -941,6 +1611,7 @@ pub struct ManagedVideoDecoder {
     ready: Option<oneshot::Receiver<Result<DecoderInitResult, String>>>,
     decoder: Option<AsyncVideoDecoderHandle>,
     offset: f64,
+    fps: u32,
     max_fallback_distance: u32,
 }
 
@@ -1003,6 +1674,11 @@ impl ManagedVideoDecoder {
             offset: self.offset,
             status: status.clone(),
             max_fallback_distance: self.max_fallback_distance,
+            fps: self.fps,
+            #[cfg(target_os = "macos")]
+            fallback: None,
+            #[cfg(target_os = "macos")]
+            sequential_access: None,
         });
         Ok(status)
     }
@@ -1042,6 +1718,64 @@ impl ManagedVideoDecoder {
     }
 
     async fn get_frame_with_timeout(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+    ) -> Result<DecodedFrame, ManagedVideoError> {
+        if let Some(error) = self.terminal_error() {
+            return Err(error);
+        }
+        let decoder = self.decoder.as_ref().ok_or(ManagedVideoError::NotReady)?;
+        Box::pin(read_presented_frame(
+            decoder.get_time(time),
+            decoder.fps,
+            time,
+            answered_frame,
+            std::convert::identity,
+            |time| self.fetch_frame_with_timeout(time, timeout_ms, max_fallback_distance),
+            |time| self.fetch_next_frame(time, timeout_ms, max_fallback_distance),
+        ))
+        .await
+    }
+
+    /// The next-index read of [`read_presented_frame`] for a managed worker:
+    /// at most [`LOOKAHEAD_TIMEOUT_MS`], and a miss or an error keeps the
+    /// grid answer without failing or stopping the worker. A worker that
+    /// really failed fails the next request instead.
+    async fn fetch_next_frame(
+        &self,
+        time: f32,
+        timeout_ms: u64,
+        max_fallback_distance: u32,
+    ) -> Result<Option<DecodedFrame>, ManagedVideoError> {
+        if self.terminal_error().is_some() {
+            return Ok(None);
+        }
+        let Some(decoder) = self.decoder.as_ref() else {
+            return Ok(None);
+        };
+        let (reply, receiver) = oneshot::channel();
+        if decoder
+            .sender
+            .send(VideoDecoderMessage::GetFrame(
+                decoder.get_time(time),
+                max_fallback_distance,
+                reply,
+            ))
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let wait = Duration::from_millis(timeout_ms.min(LOOKAHEAD_TIMEOUT_MS));
+        Ok(tokio::time::timeout(wait, receiver)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .filter(|_| self.terminal_error().is_none()))
+    }
+
+    async fn fetch_frame_with_timeout(
         &self,
         time: f32,
         timeout_ms: u64,
@@ -1151,6 +1885,7 @@ pub fn spawn_managed_decoder<'a>(
         decoder: None,
         offset,
         max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+        fps,
     })
 }
 
@@ -1161,12 +1896,13 @@ async fn spawn_ffmpeg_decoder(
     fps: u32,
     offset: f64,
     timeout_duration: Duration,
-    path_display: &str,
+    use_hw_acceleration: bool,
 ) -> Result<AsyncVideoDecoderHandle, String> {
+    let path_display = path.display().to_string();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<DecoderInitResult, String>>();
     let (tx, rx) = mpsc::channel();
 
-    ffmpeg::FfmpegDecoder::spawn_with_hw_config(name, path, fps, rx, ready_tx, true)
+    ffmpeg::FfmpegDecoder::spawn_with_hw_config(name, path, fps, rx, ready_tx, use_hw_acceleration)
         .map_err(|e| format!("'{name}' FFmpeg decoder / {e}"))?;
 
     match tokio::time::timeout(timeout_duration, ready_rx).await {
@@ -1186,6 +1922,11 @@ async fn spawn_ffmpeg_decoder(
                 offset,
                 status,
                 max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                fps,
+                #[cfg(target_os = "macos")]
+                fallback: None,
+                #[cfg(target_os = "macos")]
+                sequential_access: None,
             })
         }
         Ok(Ok(Err(e))) => Err(format!(
@@ -1217,15 +1958,22 @@ pub async fn spawn_decoder(
                 "Video '{}' using FFmpeg decoder",
                 name
             );
-            return spawn_ffmpeg_decoder(name, path, fps, offset, timeout_duration, &path_display)
-                .await;
+            return spawn_ffmpeg_decoder(name, path, fps, offset, timeout_duration, true).await;
         }
 
         let avasset_result = {
             let (ready_tx, ready_rx) = oneshot::channel::<Result<DecoderInitResult, String>>();
             let (tx, rx) = mpsc::channel();
+            let sequential_access = Arc::new(AtomicBool::new(false));
 
-            avassetreader::AVAssetReaderDecoder::spawn(name, path.clone(), fps, rx, ready_tx);
+            avassetreader::AVAssetReaderDecoder::spawn(
+                name,
+                path.clone(),
+                fps,
+                rx,
+                ready_tx,
+                sequential_access.clone(),
+            );
 
             match tokio::time::timeout(timeout_duration, ready_rx).await {
                 Ok(Ok(Ok(init_result))) => {
@@ -1244,6 +1992,15 @@ pub async fn spawn_decoder(
                         offset,
                         status,
                         max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                        fps,
+                        #[cfg(target_os = "macos")]
+                        fallback: Some(Arc::new(MacOsDecoderFallback::new(
+                            name,
+                            path.clone(),
+                            fps,
+                        ))),
+                        #[cfg(target_os = "macos")]
+                        sequential_access: Some(sequential_access),
                     })
                 }
                 Ok(Ok(Err(e))) => Err(format!("AVAssetReader initialization failed: {e}")),
@@ -1289,6 +2046,11 @@ pub async fn spawn_decoder(
                             offset,
                             status,
                             max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                            fps,
+                            #[cfg(target_os = "macos")]
+                            fallback: None,
+                            #[cfg(target_os = "macos")]
+                            sequential_access: None,
                         })
                     }
                     Ok(Ok(Err(e))) => Err(format!(
@@ -1332,6 +2094,11 @@ pub async fn spawn_decoder(
                         offset,
                         status,
                         max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                        fps,
+                        #[cfg(target_os = "macos")]
+                        fallback: None,
+                        #[cfg(target_os = "macos")]
+                        sequential_access: None,
                     })
                 }
                 Ok(Ok(Err(e))) => Err(format!(
@@ -1366,6 +2133,11 @@ pub async fn spawn_decoder(
                             offset,
                             status,
                             max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                            fps,
+                            #[cfg(target_os = "macos")]
+                            fallback: None,
+                            #[cfg(target_os = "macos")]
+                            sequential_access: None,
                         })
                     }
                     Ok(Ok(Err(e))) => Err(format!(
@@ -1419,6 +2191,11 @@ pub async fn spawn_decoder(
                             offset,
                             status,
                             max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                            fps,
+                            #[cfg(target_os = "macos")]
+                            fallback: None,
+                            #[cfg(target_os = "macos")]
+                            sequential_access: None,
                         })
                     }
                     Ok(Ok(Err(e))) => Err(format!(
@@ -1461,6 +2238,11 @@ pub async fn spawn_decoder(
                     offset,
                     status,
                     max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                    fps,
+                    #[cfg(target_os = "macos")]
+                    fallback: None,
+                    #[cfg(target_os = "macos")]
+                    sequential_access: None,
                 })
             }
             Ok(Ok(Err(e))) => Err(format!("'{name}' decoder initialization failed: {e}")),
@@ -1475,6 +2257,51 @@ pub async fn spawn_decoder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pts_hole_tracking_keeps_the_newest_holes_when_full() {
+        let mut holes = std::collections::BTreeMap::new();
+        let mut frame = 0u32;
+        for i in 0..(MAX_TRACKED_HOLES as u32 + 1000) {
+            let width = if i % 4 == 0 { 3 } else { 2 };
+            record_pts_hole(&mut holes, frame, frame + width);
+            assert_eq!(holes.get(&frame), Some(&(frame + width)));
+            frame += width;
+        }
+        assert_eq!(holes.len(), MAX_TRACKED_HOLES);
+        assert!(
+            holes
+                .keys()
+                .all(|&start| start as usize + 3 * MAX_TRACKED_HOLES >= frame as usize)
+        );
+    }
+
+    #[test]
+    fn pts_hole_tracking_drops_the_farthest_hole_after_a_backward_seek() {
+        let mut holes = std::collections::BTreeMap::new();
+        let last = MAX_TRACKED_HOLES as u32 - 1;
+        for i in 0..=last {
+            record_pts_hole(&mut holes, 1000 + i * 2, 1000 + i * 2 + 2);
+        }
+        record_pts_hole(&mut holes, 10, 40);
+        assert_eq!(holes.len(), MAX_TRACKED_HOLES);
+        assert_eq!(holes.get(&10), Some(&40));
+        assert!(holes.contains_key(&1000));
+        assert!(!holes.contains_key(&(1000 + last * 2)));
+    }
+
+    #[test]
+    fn pts_hole_tracking_keeps_an_old_static_hold_while_later_holes_arrive() {
+        let mut holes = std::collections::BTreeMap::new();
+        record_pts_hole(&mut holes, 1797, 2402);
+        let mut frame = 2402u32;
+        for i in 0..2000u32 {
+            let width = 2 + i % 7;
+            record_pts_hole(&mut holes, frame, frame + width);
+            frame += width;
+        }
+        assert_eq!(holes.get(&1797), Some(&2402));
+    }
 
     #[test]
     fn decoded_frame_storage_identity_matches_clones() {
@@ -1500,6 +2327,61 @@ mod tests {
             !original
                 .storage_identity()
                 .matches(&distinct.storage_identity())
+        );
+    }
+
+    #[test]
+    fn ffmpeg_backed_storage_identity_follows_the_shared_planes() {
+        let width = 4;
+        let height = 4;
+        let backing = Arc::new(::ffmpeg::frame::Video::new(
+            ::ffmpeg::format::Pixel::NV12,
+            width,
+            height,
+        ));
+        let y_stride = backing.stride(0) as u32;
+        let uv_stride = backing.stride(1) as u32;
+        let first = DecodedFrame::new_nv12_with_ffmpeg_frame(
+            Arc::clone(&backing),
+            width,
+            height,
+            y_stride,
+            uv_stride,
+        );
+        let repeated = DecodedFrame::new_nv12_with_ffmpeg_frame(
+            Arc::clone(&backing),
+            width,
+            height,
+            y_stride,
+            uv_stride,
+        );
+        let distinct = DecodedFrame::new_nv12_with_ffmpeg_frame(
+            Arc::new(::ffmpeg::frame::Video::new(
+                ::ffmpeg::format::Pixel::NV12,
+                width,
+                height,
+            )),
+            width,
+            height,
+            y_stride,
+            uv_stride,
+        );
+
+        assert!(
+            first
+                .storage_identity()
+                .matches(&repeated.storage_identity())
+        );
+        assert!(
+            !first
+                .storage_identity()
+                .matches(&distinct.storage_identity())
+        );
+        assert!(
+            !first.storage_identity().matches(
+                &DecodedFrame::new_nv12(vec![0; 24], width, height, y_stride, uv_stride)
+                    .storage_identity()
+            )
         );
     }
 
@@ -1539,6 +2421,58 @@ mod tests {
         assert_eq!(frame.uv_plane().unwrap(), vec![0x22; uv_size]);
         assert_eq!(frame.data().len(), y_size + uv_size);
         assert!(frame.with_image_buf(|_| ()).is_none());
+    }
+
+    #[test]
+    fn request_frame_maps_every_frame_time_back_to_its_frame() {
+        // Frame times as the renderer sends them: n / fps in an f32, for
+        // three hours. A plain f32 floor maps 126 / 30 s (4.1999998) to frame
+        // 125; uncapped slack maps frame 1,966,082 at 240 fps (8192.0088 s)
+        // to the next.
+        for fps in [24, 25, 30, 50, 60, 120, 144, 240] {
+            let frames = 3 * 3600 * fps;
+            for n in 0..frames {
+                let time = (f64::from(n) / f64::from(fps)) as f32;
+                assert_eq!(request_frame(time, fps), n, "{n} at {fps} fps");
+            }
+        }
+    }
+
+    #[test]
+    fn request_frame_keeps_times_inside_a_frame_on_that_frame() {
+        for (time, fps, frame) in [
+            (0.0, 30, 0),
+            (0.031, 30, 0),
+            (0.034, 30, 1),
+            (4.22, 30, 126),
+        ] {
+            assert_eq!(request_frame(time, fps), frame, "{time} at {fps} fps");
+        }
+        assert_eq!(request_frame(-0.5, 30), 0);
+    }
+
+    #[test]
+    fn request_next_frame_only_past_the_middle_of_a_cell() {
+        assert_eq!(request_next_frame(0.0, 60), None);
+        assert_eq!(request_next_frame(10.25 / 60.0, 60), None);
+        assert_eq!(request_next_frame(10.98 / 60.0, 60), Some(11));
+        // 60 fps output over a 30 fps grid lands exactly on the middle.
+        for n in 0..3 * 3600 * 60 {
+            let time = (f64::from(n) / 60.0) as f32;
+            assert_eq!(request_next_frame(time, 30), None, "{n}");
+        }
+        for time in [f32::INFINITY, f32::NAN, -1.0, f32::MAX] {
+            assert_eq!(request_next_frame(time, 60), None, "{time}");
+        }
+        assert_eq!(request_next_frame(1.0, u32::MAX), None);
+    }
+
+    #[test]
+    fn presented_by_allows_the_request_slack() {
+        let time = (10.98 / 60.0) as f32;
+        assert!(presented_by(10.75 / 60.0, time, 60));
+        assert!(presented_by(f64::from(time), time, 60));
+        assert!(!presented_by(10.99 / 60.0, time, 60));
     }
 
     #[test]
@@ -1897,8 +2831,99 @@ mod managed_worker_tests {
             ready: None,
             decoder: None,
             offset: 0.0,
+            fps: 30,
             max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
         }
+    }
+
+    /// A managed worker whose samples sit 0.75 of a frame after each grid
+    /// line, answering every grid index except `held`, which it keeps
+    /// unanswered. Requests are served from a task on the paused clock, so
+    /// only the held one lets time run.
+    async fn lookahead_worker(held: u32) -> (ManagedVideoDecoder, mpsc::Sender<()>) {
+        let (worker, requests, release) = {
+            let control = ManagedVideoControl::new();
+            let (wake, requests) = mpsc::channel();
+            let (release, released) = mpsc::channel::<()>();
+            let (ready_sender, ready_receiver) = oneshot::channel();
+            let (sent, ready_sent) = mpsc::channel();
+            let worker_control = control.clone();
+            let join = std::thread::spawn(move || {
+                worker_control.run_worker(|| {
+                    let _ = ready_sender.send(Ok(DecoderInitResult {
+                        width: 2,
+                        height: 2,
+                        decoder_type: DecoderType::FFmpegSoftware,
+                    }));
+                    let _ = sent.send(());
+                    while !worker_control.is_cancelled()
+                        && released.recv_timeout(Duration::from_millis(5)).is_err()
+                    {
+                    }
+                });
+            });
+            *control.join.lock().unwrap() = Some(join);
+            ready_sent.recv().unwrap();
+            let worker = ManagedVideoStopHandle { control, wake };
+            let mut decoder = pending_decoder(worker);
+            decoder.ready = Some(ready_receiver);
+            decoder.wait_ready().await.unwrap();
+            (decoder, requests, release)
+        };
+        tokio::spawn(async move {
+            let mut kept = Vec::new();
+            loop {
+                match requests.try_recv() {
+                    Ok(VideoDecoderMessage::GetFrame(time, _, reply)) => {
+                        let index = request_frame(time, 30);
+                        if index == held {
+                            kept.push(reply);
+                            continue;
+                        }
+                        let _ = reply.send(
+                            DecodedFrame::new(vec![index as u8; 16], 2, 2)
+                                .with_presentation_secs((f64::from(index) - 0.25) / 30.0),
+                        );
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
+        });
+        (worker, release)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_lookahead_past_its_wait_keeps_the_grid_frame_and_the_worker() {
+        let (decoder, release) = lookahead_worker(11).await;
+        let started = tokio::time::Instant::now();
+        let frame = decoder.get_frame(10.98 / 30.0).await.unwrap();
+        assert_eq!(frame.data()[0], 10);
+        assert!(started.elapsed() <= Duration::from_millis(LOOKAHEAD_TIMEOUT_MS + 50));
+        assert_eq!(decoder.terminal_error(), None);
+        assert!(!decoder.worker.control.is_cancelled());
+        let frame = decoder.get_frame_initial(10.98 / 30.0).await.unwrap();
+        assert_eq!(frame.data()[0], 10);
+        let frame = decoder.get_frame(5.98 / 30.0).await.unwrap();
+        assert_eq!(
+            frame.data()[0],
+            6,
+            "sample 6 is captured at 5.75, before 5.98"
+        );
+        assert_eq!(decoder.terminal_error(), None);
+        let _ = release.send(());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_grid_timeout_still_fails_the_worker() {
+        let (decoder, release) = lookahead_worker(10).await;
+        assert_eq!(
+            decoder.get_frame(10.98 / 30.0).await.unwrap_err(),
+            ManagedVideoError::FrameTimeout
+        );
+        let _ = release.send(());
     }
 
     #[tokio::test]
@@ -2060,6 +3085,70 @@ mod managed_worker_tests {
         paths
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stalled_native_decoder_falls_back_once_and_preserves_offsets_across_clones() {
+        let directory = tempfile::tempdir().unwrap();
+        encode_gapped_segments(directory.path());
+        let (sender, receiver) = mpsc::channel();
+        let decoder = AsyncVideoDecoderHandle {
+            sender,
+            offset: 0.25,
+            status: DecoderStatus {
+                decoder_type: DecoderType::AVAssetReader,
+                video_width: 160,
+                video_height: 120,
+                fallback_reason: None,
+            },
+            max_fallback_distance: 2,
+            fps: 30,
+            fallback: Some(Arc::new(MacOsDecoderFallback::new(
+                "screen",
+                directory.path().to_path_buf(),
+                30,
+            ))),
+            sequential_access: None,
+        };
+        let cloned = decoder.clone();
+        for _ in 1..MacOsDecoderFallback::MAX_TIMED_OUT_ROUNDS {
+            let (first, second) = tokio::join!(
+                decoder.get_frame_with_timeout(0.0, 200, 2, FrameDeadline::Drop),
+                cloned.get_frame_with_timeout(0.0, 200, 2, FrameDeadline::Drop)
+            );
+            assert!(matches!((first, second), (Ok(None), Ok(None))));
+            assert_eq!(decoder.decoder_type(), DecoderType::AVAssetReader);
+        }
+        let (first, second) = tokio::join!(
+            decoder.get_frame_with_timeout(0.0, 200, 2, FrameDeadline::Drop),
+            cloned.get_frame_with_timeout(0.0, 200, 2, FrameDeadline::Drop)
+        );
+        let first = first.unwrap().unwrap();
+        assert_eq!(
+            frame_pixels(&first),
+            frame_pixels(&second.unwrap().unwrap())
+        );
+        assert_eq!(decoder.decoder_type(), DecoderType::FFmpegSoftware);
+        assert_eq!(cloned.decoder_type(), DecoderType::FFmpegSoftware);
+        assert_eq!(
+            decoder.fallback_reason(),
+            Some("AVAssetReader stopped answering")
+        );
+        let (reference, join) = ordinary_worker(directory.path().to_path_buf(), 0.25, false).await;
+        assert_eq!(
+            frame_pixels(&first),
+            frame_pixels(&reference.get_frame_initial(0.0).await.unwrap())
+        );
+        let pending_before = receiver.try_iter().count();
+        assert_eq!(
+            pending_before,
+            2 * MacOsDecoderFallback::MAX_TIMED_OUT_ROUNDS as usize
+        );
+        assert!(decoder.get_frame_initial(0.5).await.is_some());
+        assert_eq!(receiver.try_iter().count(), 0);
+        drop(reference);
+        join.join().unwrap();
+    }
+
     async fn ordinary_worker(
         path: PathBuf,
         offset: f64,
@@ -2099,6 +3188,11 @@ mod managed_worker_tests {
                     fallback_reason: None,
                 },
                 max_fallback_distance: DEFAULT_MAX_FALLBACK_DISTANCE,
+                fps,
+                #[cfg(target_os = "macos")]
+                fallback: None,
+                #[cfg(target_os = "macos")]
+                sequential_access: None,
             },
             join,
         )
@@ -2270,7 +3364,7 @@ mod managed_worker_tests {
                 let pts = packet.pts().unwrap();
                 let frame = pts_to_frame(pts.checked_sub(start_time).unwrap(), time_base, fps);
                 let requested_time = ((f64::from(frame) + 0.25) / f64::from(fps)) as f32;
-                assert_eq!((requested_time * fps as f32).floor() as u32, frame);
+                assert_eq!(request_frame(requested_time, fps), frame);
                 println!(
                     "{}",
                     serde_json::json!({
@@ -2386,7 +3480,9 @@ mod managed_worker_tests {
         let ordinary = RecordingSegmentDecoders {
             screen: display.with_max_fallback_distance(crate::SCREEN_MAX_FALLBACK_DISTANCE),
             camera: Some(camera.with_max_fallback_distance(crate::CAMERA_MAX_FALLBACK_DISTANCE)),
+            source_video: None,
             segment_offset: 10.25,
+            transition_readers: None,
         };
         let input = ManagedSegmentVideoInput::new(
             0,

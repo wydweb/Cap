@@ -311,15 +311,9 @@ impl CameraProcessingFactory {
 
 #[cfg(target_os = "linux")]
 impl RecordingCameraWorker {
-    fn publish(
-        &self,
-        image: &gpui::RenderImage,
-        dims: (usize, usize),
-        timestamp: cap_timestamp::Timestamp,
-        mask: Option<cap_recording::instant_recording::LinuxCameraMaskReceipt>,
-    ) {
+    fn accept(&self, timestamp: cap_timestamp::Timestamp) -> bool {
         if self.publisher.is_cancelled() {
-            return;
+            return false;
         }
         match validate_recording_camera_frame(
             timestamp,
@@ -327,21 +321,42 @@ impl RecordingCameraWorker {
             self.epoch,
             self.current_epoch.load(Ordering::Acquire),
         ) {
-            Ok(true) => {}
-            Ok(false) => return,
+            Ok(true) => true,
+            Ok(false) => false,
             Err(error) => {
                 self.publisher.fail(error);
-                return;
+                false
             }
         }
-        let Some(bytes) = image.as_bytes(0) else {
+    }
+
+    fn publish_sample(&self, frame: cap_recording::instant_recording::LinuxProcessedCameraFrame) {
+        if self.accept(frame.timestamp) {
+            self.publisher.publish(frame);
+        }
+    }
+
+    fn publish(
+        &self,
+        image: &Arc<gpui::RenderImage>,
+        dims: (usize, usize),
+        timestamp: cap_timestamp::Timestamp,
+        mask: Option<cap_recording::instant_recording::LinuxCameraMaskReceipt>,
+    ) {
+        if !self.accept(timestamp) {
+            return;
+        }
+        if image.as_bytes(0).is_none() {
             self.publisher
                 .fail("Processed camera pixels unavailable".to_string());
             return;
-        };
+        }
         self.publisher.publish(
             cap_recording::instant_recording::LinuxProcessedCameraFrame {
-                bgra: Arc::from(bytes),
+                pixels: cap_recording::instant_recording::LinuxCameraPixels::new(
+                    RenderImagePixels(image.clone()),
+                ),
+                format: cap_recording::instant_recording::LinuxCameraSampleFormat::Bgra,
                 dimensions: (dims.0 as u32, dims.1 as u32),
                 stride: dims.0 * 4,
                 timestamp,
@@ -350,6 +365,34 @@ impl RecordingCameraWorker {
                 mask,
             },
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn yuyv_overlay_frame(
+    frame: &cap_recording::FFmpegVideoFrame,
+    blur: u8,
+    generation: u64,
+    processing: cap_recording::instant_recording::LinuxCameraProcessing,
+) -> Option<cap_recording::instant_recording::LinuxProcessedCameraFrame> {
+    if blur != 0 {
+        return None;
+    }
+    cap_recording::instant_recording::LinuxProcessedCameraFrame::from_yuyv422(
+        &frame.inner,
+        frame.timestamp,
+        generation,
+        processing,
+    )
+}
+
+#[cfg(target_os = "linux")]
+struct RenderImagePixels(Arc<gpui::RenderImage>);
+
+#[cfg(target_os = "linux")]
+impl AsRef<[u8]> for RenderImagePixels {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes(0).unwrap_or_default()
     }
 }
 
@@ -550,12 +593,29 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
                 .publisher
                 .fail("Requested camera blur is unavailable".to_string());
         }
+        #[cfg(target_os = "linux")]
+        let published_yuyv = recording.as_ref().is_some_and(|recording| {
+            let Some(sample) = yuyv_overlay_frame(
+                &frame,
+                requested_blur,
+                recording.generation,
+                recording.processing,
+            ) else {
+                return false;
+            };
+            recording.publish_sample(sample);
+            true
+        });
+        #[cfg(target_os = "linux")]
+        if published_yuyv && !active.load(Ordering::Acquire) {
+            continue;
+        }
         let max_dims = blur_mode.map(|_| crate::camera_blur_portable::MAX_DIMS);
         let Some((mut image, dims)) =
             camera_preview_image(&frame.inner, &mut scaler, requested_mirror, max_dims)
         else {
             #[cfg(target_os = "linux")]
-            if let Some(recording) = &recording {
+            if !published_yuyv && let Some(recording) = &recording {
                 recording
                     .publisher
                     .fail("Camera frame conversion failed".to_string());
@@ -645,7 +705,10 @@ fn run_camera_preview_worker(config: CameraPreviewWorkerConfig) {
             }
         }
         #[cfg(target_os = "linux")]
-        if effects_ready && let Some(recording) = &recording {
+        if !published_yuyv
+            && effects_ready
+            && let Some(recording) = &recording
+        {
             recording.publish(&image, dims, frame.timestamp, applied_mask);
         }
         if active.load(Ordering::Acquire) {
@@ -681,15 +744,24 @@ pub struct Feeds {
     camera_preview_not_before: Option<cap_timestamp::Timestamps>,
     mic_input_pending: bool,
     mic_input_released: bool,
+    /// The inputs were released while a Cap Notes note kept the microphone
+    /// open; the note releases it when it ends.
+    mic_release_deferred: bool,
     microphone_error: Option<String>,
     camera_ready: Option<InputReady>,
     microphone_ready: Option<InputReady>,
     /// Selected camera; `Some` while the preview window should exist.
     pub camera: Option<SelectedCamera>,
+    /// A still picture standing in for the camera. Never set together with
+    /// `camera`: choosing either one clears the other.
+    pub camera_picture: Option<Arc<crate::camera_picture::CameraPicture>>,
+    pub remembered_camera_picture: Option<std::path::PathBuf>,
+    pub picking_camera_picture: bool,
+    pub previous_camera: Option<SelectedCamera>,
     /// Selected microphone name.
     pub microphone: Option<String>,
-    /// Rolling 200ms max of the mic level, in dB FS. `-96` when silent/absent.
-    pub mic_level_db: f64,
+    mic_level: Entity<MicLevel>,
+    mic_level_shown: Arc<std::sync::atomic::AtomicU64>,
     pub camera_error: Option<String>,
     camera_preview_parked: bool,
     /// Bumped on every camera/mic selection change; async completions from a
@@ -712,6 +784,7 @@ pub struct Feeds {
     // Channel-holding tasks; dropping them ends the pumps.
     _frame_pump: Option<gpui::Task<()>>,
     _meter_pump: Option<gpui::Task<()>>,
+    mic_meter_tx: Option<flume::Sender<MicrophoneSamples>>,
     // The mic error channel must outlive the stream (see recording.rs).
     _mic_errors: Option<flume::Receiver<cpal::StreamError>>,
 }
@@ -727,8 +800,34 @@ pub struct SelectedCamera {
 struct FeedsGlobal(Entity<Feeds>);
 impl Global for FeedsGlobal {}
 
+/// The live mic level: rolling 200ms max in dB FS, `-96` when absent. Kept
+/// out of `Feeds` because windows read device state from `Feeds` in render,
+/// so each of its notifies redraws them, and the level changes up to 20
+/// times a second.
+pub struct MicLevel {
+    db: f64,
+}
+
+impl MicLevel {
+    pub fn db(&self) -> f64 {
+        self.db
+    }
+
+    fn set(&mut self, db: f64, cx: &mut Context<Self>) {
+        if self.db != db {
+            self.db = db;
+            cx.notify();
+        }
+    }
+}
+
 impl Feeds {
+    pub fn camera_input_pending(&self) -> bool {
+        self.camera_input_pending
+    }
+
     pub fn init(cx: &mut App) -> Entity<Self> {
+        let mic_level = cx.new(|_| MicLevel { db: -96.0 });
         let feeds = cx.new(|_| Self {
             camera_actor: None,
             camera_preview_sender: None,
@@ -743,12 +842,21 @@ impl Feeds {
             camera_preview_not_before: None,
             mic_input_pending: false,
             mic_input_released: false,
+            mic_release_deferred: false,
             microphone_error: None,
             camera_ready: None,
             microphone_ready: None,
             camera: None,
+            camera_picture: None,
+            remembered_camera_picture: crate::store::load()
+                .camera_picture
+                .map(|choice| choice.path)
+                .filter(|path| path.is_file()),
+            picking_camera_picture: false,
+            previous_camera: None,
             microphone: None,
-            mic_level_db: -96.0,
+            mic_level,
+            mic_level_shown: Arc::new(std::sync::atomic::AtomicU64::new((-96.0f64).to_bits())),
             camera_error: None,
             camera_preview_parked: false,
             camera_epoch: 0,
@@ -768,6 +876,7 @@ impl Feeds {
             camera_recording_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             _frame_pump: None,
             _meter_pump: None,
+            mic_meter_tx: None,
             _mic_errors: None,
         });
         cx.set_global(FeedsGlobal(feeds.clone()));
@@ -805,6 +914,12 @@ impl Feeds {
     pub fn mic_actor(&self) -> Option<ActorRef<MicrophoneFeed>> {
         self.microphone.as_ref()?;
         self.mic_actor.clone().filter(|actor| actor.is_alive())
+    }
+
+    /// The level meter's input, for a recording that has to open its own
+    /// microphone feed.
+    pub fn mic_meter(&self) -> Option<flume::Sender<MicrophoneSamples>> {
+        self.mic_meter_tx.clone()
     }
 
     pub fn input_readiness(&self) -> InputReadiness {
@@ -879,6 +994,12 @@ impl Feeds {
         self.camera_epoch += 1;
         self.camera_input_epoch
             .store(self.camera_epoch, Ordering::Release);
+        if selection.is_some() {
+            self.previous_camera = None;
+            if self.camera_picture.take().is_some() {
+                persist_camera_picture(None, cx);
+            }
+        }
         self.camera = selection.clone();
         self.camera_ready = None;
         self.camera_settings = settings;
@@ -895,10 +1016,68 @@ impl Feeds {
             Some(_) => self.remove_camera_input(cx),
             None => {
                 self.remove_camera_input(cx);
-                cx.defer(app_windows::close_camera_window);
+                if self.camera_picture.is_none() {
+                    cx.defer(app_windows::close_camera_window);
+                }
             }
         }
         self.camera_epoch
+    }
+
+    pub fn set_camera_picture(
+        &mut self,
+        picture: Option<Arc<crate::camera_picture::CameraPicture>>,
+        cx: &mut Context<Self>,
+    ) {
+        let same = match (&self.camera_picture, &picture) {
+            (Some(current), Some(next)) => current.path == next.path,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        if picture.is_some()
+            && let Some(camera) = self.camera.clone()
+        {
+            self.camera_picture = picture.clone();
+            self.set_camera_with_settings(None, None, cx);
+            self.previous_camera = Some(camera);
+        }
+        if let Some(picture) = &picture {
+            self.remembered_camera_picture = Some(picture.path.clone());
+            let kept = picture.path.clone();
+            cx.background_executor()
+                .spawn(async move { crate::camera_picture::retire_older(&kept) })
+                .detach();
+        }
+        let had_picture = self.camera_picture.is_some();
+        self.camera_picture = picture.clone();
+        persist_camera_picture(picture.as_ref().map(|picture| picture.path.clone()), cx);
+        cx.notify();
+        match picture {
+            Some(_) => {
+                if !self.camera_preview_parked {
+                    cx.defer(app_windows::open_camera_window);
+                }
+            }
+            None if had_picture && self.camera.is_none() => {
+                cx.defer(app_windows::close_camera_window);
+            }
+            None => {}
+        }
+    }
+
+    pub fn forget_camera_picture(&mut self, cx: &mut Context<Self>) {
+        if self.remembered_camera_picture.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn use_previous_camera(&mut self, cx: &mut Context<Self>) {
+        if let Some(camera) = self.previous_camera.clone() {
+            self.set_camera(Some(camera), cx);
+        }
     }
 
     pub(crate) fn camera_preview_epoch(&self) -> Option<u64> {
@@ -965,6 +1144,7 @@ impl Feeds {
         }
 
         self.camera_preview_parked = false;
+        self.mic_release_deferred = false;
         #[cfg(not(target_os = "macos"))]
         self.camera_preview_active.store(true, Ordering::Release);
         if let Some(selection) = self.camera.clone() {
@@ -973,6 +1153,8 @@ impl Feeds {
                 .store(self.camera_epoch, Ordering::Release);
             self.start_camera_preview(selection, cx);
             tracing::info!("camera preview resumed");
+        } else if self.camera_picture.is_some() {
+            cx.defer(app_windows::open_camera_window);
         }
     }
 
@@ -1040,6 +1222,7 @@ impl Feeds {
                     return;
                 }
                 this.camera_input_pending = false;
+                crate::media_access::MediaAccess::refresh_global(cx);
                 match result {
                     Ok(settings) => {
                         this.applied_settings.camera = settings.camera;
@@ -1111,7 +1294,7 @@ impl Feeds {
         self.microphone_error = None;
         self.mic_input_pending = label.is_some();
         self.mic_input_released = false;
-        self.mic_level_db = -96.0;
+        self.set_mic_level(-96.0, cx);
         let epoch = self.mic_epoch;
         let actor = self.ensure_mic_actor(cx);
         let gate = self.mic_input_gate.clone();
@@ -1172,6 +1355,7 @@ impl Feeds {
                     return;
                 }
                 this.mic_input_pending = false;
+                crate::media_access::MediaAccess::refresh_global(cx);
                 match result {
                     Ok(settings) => this.applied_settings.microphone = settings.microphone,
                     Err(error) => {
@@ -1223,8 +1407,98 @@ impl Feeds {
             })
             .detach();
         }
-        self.mic_level_db = -96.0;
+        self.set_mic_level(-96.0, cx);
         cx.notify();
+    }
+
+    /// `release_inputs` while a note records: the camera is parked the same
+    /// way and the microphone stays open for the note, which calls
+    /// [`Self::finish_deferred_mic_release`] when it ends.
+    pub fn release_inputs_except_note_mic(&mut self, cx: &mut Context<Self>) {
+        self.park_camera_preview(cx);
+        self.mic_release_deferred = true;
+    }
+
+    pub fn mic_input_released(&self) -> bool {
+        self.mic_input_released
+    }
+
+    /// A note reopened a microphone the inputs had released.
+    pub fn defer_mic_release(&mut self) {
+        self.mic_release_deferred = true;
+    }
+
+    /// A note ended: releases the microphone it kept open, unless a screen
+    /// recording now holds the feed.
+    pub fn finish_deferred_mic_release(&mut self, screen_idle: bool, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.mic_release_deferred) && screen_idle {
+            self.release_inputs(cx);
+        }
+    }
+
+    /// Opens the selected camera again on the same feed, for a camera that was
+    /// unplugged and is back. A feed a recording holds takes the same device
+    /// back without a new lock. The camera epoch stays: it is the same
+    /// selection, and a Linux Instant recording's camera worker checks the
+    /// epoch on every frame, so a new one would end its video. The input
+    /// watch never runs two reopens at once.
+    pub fn restart_camera(&mut self, cx: &mut Context<Self>) {
+        let Some(selection) = self.camera.clone() else {
+            return;
+        };
+        if self.camera_preview_parked {
+            return;
+        }
+        self.camera_ready = None;
+        self.start_camera_preview(selection, cx);
+        cx.notify();
+    }
+
+    /// An Instant recording moved onto `label`, opened on a feed of its own.
+    /// Selects it (the main window persists that) and lets the app feed close
+    /// the microphone the recording left, so the level meter only hears the
+    /// new one. The app feed reopens the selection after the recording.
+    pub fn adopt_recording_microphone(&mut self, label: String, cx: &mut Context<Self>) {
+        self.mic_epoch += 1;
+        self.mic_input_epoch
+            .store(self.mic_epoch, Ordering::Release);
+        self.microphone_settings = crate::store::RecordingDeviceSettings::for_microphone(&label);
+        self.microphone = Some(label);
+        self.mic_input_pending = false;
+        self.mic_input_released = true;
+        self.microphone_error = None;
+        self.applied_settings.microphone = None;
+        self.microphone_ready = None;
+        if let Some(actor) = self.mic_actor.clone() {
+            let gate = self.mic_input_gate.clone();
+            let current_epoch = self.mic_input_epoch.clone();
+            let epoch = self.mic_epoch;
+            gpui_tokio::Tokio::spawn(cx, async move {
+                if let Err(error) = camera_input_operation(&gate, &current_epoch, epoch, async {
+                    actor
+                        .ask(microphone::RemoveInput)
+                        .await
+                        .map_err(|error| error.to_string())
+                })
+                .await
+                {
+                    tracing::warn!(
+                        "releasing the microphone a recording switched away from: {error}"
+                    );
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub fn mic_level(&self) -> &Entity<MicLevel> {
+        &self.mic_level
+    }
+
+    fn set_mic_level(&mut self, db: f64, cx: &mut Context<Self>) {
+        self.mic_level_shown.store(db.to_bits(), Ordering::Release);
+        self.mic_level.update(cx, |level, cx| level.set(db, cx));
     }
 
     fn ensure_camera_actor(&mut self, cx: &mut Context<Self>) -> ActorRef<CameraFeed> {
@@ -1273,6 +1547,7 @@ impl Feeds {
             let blur = self.camera_preview_blur.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name("camera-preview".into())
+                .stack_size(crate::MEDIA_THREAD_STACK_SIZE)
                 .spawn(move || {
                     run_camera_preview_worker(CameraPreviewWorkerConfig {
                         frames: frame_rx,
@@ -1317,6 +1592,7 @@ impl Feeds {
         // Meter channel, attached once for the actor's lifetime -- the same
         // shape as the Tauri `mic_meter_sender`.
         let (meter_tx, meter_rx) = flume::bounded::<MicrophoneSamples>(16);
+        self.mic_meter_tx = Some(meter_tx.clone());
         {
             let actor = actor.clone();
             gpui_tokio::Tokio::spawn(cx, async move {
@@ -1327,45 +1603,31 @@ impl Feeds {
             .detach();
         }
 
-        let pump = cx.spawn(async move |this, cx| {
-            // Port of `audio_meter.rs`: a 200ms max-hold window, coalesced to
-            // ~20 updates/s so the meter does not repaint the window per audio
-            // callback.
-            let mut window_entries: Vec<(Instant, f64)> = Vec::new();
-            let mut last_push = Instant::now() - Duration::from_secs(1);
+        // Port of `audio_meter.rs`. The windowing runs off the main thread so
+        // an audio callback (50-100/s) only wakes the UI when the level it
+        // would draw has changed.
+        let (wake, wakes) = flume::bounded::<()>(1);
+        let latest = Arc::new(std::sync::atomic::AtomicU64::new((-96.0f64).to_bits()));
+        let mut sender = MeterSender {
+            window: MeterWindow::default(),
+            shown: self.mic_level_shown.clone(),
+            latest: latest.clone(),
+            wake,
+        };
+        let meter = cx.background_executor().spawn(async move {
             while let Ok(samples) = meter_rx.recv_async().await {
-                let now = Instant::now();
-                let db = db_fs(&samples);
-                window_entries.push((now, db));
-                window_entries
-                    .retain(|(at, _)| now.duration_since(*at) <= Duration::from_millis(200));
-                if now.duration_since(last_push) < Duration::from_millis(50) {
-                    continue;
-                }
-                last_push = now;
-                let max = window_entries
-                    .iter()
-                    .map(|(_, db)| *db)
-                    .fold(f64::MIN, f64::max);
-                // Quantized to 0.5dB -- under a pixel on both level mappings --
-                // so an unchanged level (a silent or absent signal pins at
-                // -96.0) stops waking every `Feeds` observer and the controls
-                // bar at 20Hz for a bar that would not visibly move.
-                let quantized = (max * 2.0).round() / 2.0;
-                let changed = this.update(cx, |this: &mut Feeds, cx| {
-                    if this.mic_level_db == quantized {
-                        return false;
-                    }
-                    this.mic_level_db = quantized;
-                    cx.notify();
-                    true
-                });
-                match changed {
-                    Err(_) => return,
-                    Ok(true) => {
-                        cx.update(app_windows::refresh_controls_window);
-                    }
-                    Ok(false) => {}
+                sender.push(Instant::now(), db_fs(&samples));
+            }
+        });
+        let pump = cx.spawn(async move |this, cx| {
+            let _meter = meter;
+            while wakes.recv_async().await.is_ok() {
+                let level = f64::from_bits(latest.load(Ordering::Acquire));
+                if this
+                    .update(cx, |this: &mut Feeds, cx| this.set_mic_level(level, cx))
+                    .is_err()
+                {
+                    return;
                 }
             }
         });
@@ -1426,32 +1688,73 @@ pub(crate) fn camera_preview_image(
 
     let width = width as usize;
     let height = height as usize;
-    let row_bytes = width.checked_mul(4)?;
-    let stride = source.stride(0);
-    if stride < row_bytes {
-        return None;
-    }
-    let input = source.data(0);
-    if input.len() < height.checked_mul(stride)? {
-        return None;
-    }
-    let mut pixels = vec![0; height.checked_mul(row_bytes)?];
-    for (row, output) in pixels.chunks_exact_mut(row_bytes).enumerate() {
-        let input = &input[row * stride..row * stride + row_bytes];
-        if mirrored {
-            for (destination, source) in output.chunks_exact_mut(4).zip(input.chunks_exact(4).rev())
-            {
-                destination.copy_from_slice(source);
-            }
-        } else {
-            output.copy_from_slice(input);
-        }
-    }
+    let pixels = cap_gpui_kernels::frame::copy_rows(
+        source.data(0),
+        width.checked_mul(4)?,
+        source.stride(0),
+        height,
+        mirrored,
+    )?;
     let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels)?;
     let image = Arc::new(gpui::RenderImage::new(smallvec::smallvec![
         image::Frame::new(image)
     ]));
     Some((image, (width, height)))
+}
+
+/// The quietest level any meter draws: `bar_level` bottoms out at -60 dB and
+/// `picker_level` at -40 dB, so anything below looks identical everywhere.
+const METER_FLOOR_DB: f64 = -60.0;
+
+/// A 200ms max-hold window, coalesced to ~20 updates/s and quantized to
+/// 0.5dB (under a pixel on both level mappings).
+#[derive(Default)]
+struct MeterWindow {
+    entries: Vec<(Instant, f64)>,
+    last_push: Option<Instant>,
+}
+
+impl MeterWindow {
+    fn push(&mut self, now: Instant, db: f64) -> Option<f64> {
+        self.entries.push((now, db));
+        self.entries
+            .retain(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_millis(200));
+        if self
+            .last_push
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_millis(50))
+        {
+            return None;
+        }
+        self.last_push = Some(now);
+        let max = self
+            .entries
+            .iter()
+            .map(|(_, db)| *db)
+            .fold(f64::MIN, f64::max);
+        Some((max * 2.0).round() / 2.0)
+    }
+}
+
+/// Only the newest level is kept, so a UI thread that falls behind draws the
+/// current level rather than a queued one.
+struct MeterSender {
+    window: MeterWindow,
+    shown: Arc<std::sync::atomic::AtomicU64>,
+    latest: Arc<std::sync::atomic::AtomicU64>,
+    wake: flume::Sender<()>,
+}
+
+impl MeterSender {
+    fn push(&mut self, now: Instant, db: f64) {
+        let Some(level) = self.window.push(now, db) else {
+            return;
+        };
+        let level = level.max(METER_FLOOR_DB);
+        self.latest.store(level.to_bits(), Ordering::Release);
+        if level.to_bits() != self.shown.load(Ordering::Acquire) {
+            let _ = self.wake.try_send(());
+        }
+    }
 }
 
 /// `db_fs` from `src-tauri/src/audio_meter.rs`: peak of the batch as dB FS,
@@ -1599,6 +1902,90 @@ mod meter_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meter_window_coalesces_to_one_update_per_50ms_with_a_200ms_max_hold() {
+        let start = Instant::now();
+        let mut window = MeterWindow::default();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        assert_eq!(window.push(at(0), -20.2), Some(-20.0));
+        assert_eq!(window.push(at(10), -10.0), None);
+        assert_eq!(window.push(at(49), -30.0), None);
+        assert_eq!(window.push(at(50), -40.0), Some(-10.0));
+        assert_eq!(window.push(at(205), -50.0), Some(-10.0));
+        assert_eq!(window.push(at(260), -50.0), Some(-50.0));
+    }
+
+    #[test]
+    fn the_meter_wakes_the_ui_for_new_levels_only_and_keeps_the_newest() {
+        use std::sync::atomic::AtomicU64;
+
+        let shown = Arc::new(AtomicU64::new((-96.0f64).to_bits()));
+        let latest = Arc::new(AtomicU64::new((-96.0f64).to_bits()));
+        let (wake, wakes) = flume::bounded(1);
+        let mut sender = MeterSender {
+            window: MeterWindow::default(),
+            shown: shown.clone(),
+            latest: latest.clone(),
+            wake,
+        };
+        let start = Instant::now();
+        let at = |callback: u64| start + Duration::from_micros(callback * 10_667);
+
+        for callback in 0..10 {
+            sender.push(at(callback), -20.0);
+        }
+        for callback in 40..50 {
+            sender.push(at(callback), -30.0);
+        }
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert!(wakes.try_recv().is_err());
+        assert_eq!(f64::from_bits(latest.load(Ordering::Acquire)), -30.0);
+
+        shown.store((-30.0f64).to_bits(), Ordering::Release);
+        for callback in 50..150 {
+            sender.push(at(callback), -30.0);
+        }
+        assert!(wakes.try_recv().is_err());
+    }
+
+    #[test]
+    fn input_below_every_meter_floor_never_wakes_the_ui() {
+        use std::sync::atomic::AtomicU64;
+
+        let shown = Arc::new(AtomicU64::new((-96.0f64).to_bits()));
+        let latest = Arc::new(AtomicU64::new((-96.0f64).to_bits()));
+        let (wake, wakes) = flume::bounded(1);
+        let mut sender = MeterSender {
+            window: MeterWindow::default(),
+            shown: shown.clone(),
+            latest: latest.clone(),
+            wake,
+        };
+        let start = Instant::now();
+        let at = |callback: u64| start + Duration::from_micros(callback * 10_667);
+
+        sender.push(at(0), -72.0);
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert_eq!(
+            f64::from_bits(latest.load(Ordering::Acquire)),
+            METER_FLOOR_DB
+        );
+
+        shown.store(METER_FLOOR_DB.to_bits(), Ordering::Release);
+        for callback in 1..400 {
+            let db = -96.0 + (callback % 7) as f64 * 5.0;
+            sender.push(at(callback), db);
+        }
+        assert!(wakes.try_recv().is_err());
+
+        sender.push(at(400), -42.0);
+        sender.push(at(410), -42.0);
+        assert_eq!(wakes.try_recv(), Ok(()));
+        assert_eq!(f64::from_bits(latest.load(Ordering::Acquire)), -42.0);
+        assert_eq!(picker_level(METER_FLOOR_DB), picker_level(-96.0));
+        assert_eq!(bar_level(METER_FLOOR_DB), bar_level(-96.0));
+    }
 
     #[test]
     fn preview_rejects_frames_queued_before_input_readiness() {
@@ -2035,6 +2422,78 @@ mod tests {
         assert!(scaler.is_some());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blur_off_yuyv_recording_keeps_the_packed_plane() {
+        use cap_recording::instant_recording::{
+            LinuxCameraBlur, LinuxCameraProcessing, LinuxCameraSampleFormat,
+        };
+        use cap_timestamp::Timestamp;
+
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUYV422, 4, 2);
+        let stride = frame.stride(0);
+        let row = 8;
+        frame.data_mut(0).fill(0xAB);
+        for y in 0..2 {
+            frame.data_mut(0)[y * stride..y * stride + row]
+                .copy_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
+        }
+        let timestamp = Timestamp::Instant(std::time::Instant::now());
+        let processing = LinuxCameraProcessing {
+            mirrored: true,
+            blur: LinuxCameraBlur::Off,
+        };
+        let packed = cap_recording::FFmpegVideoFrame {
+            inner: frame,
+            timestamp,
+        };
+        let sample = yuyv_overlay_frame(&packed, 0, 4, processing).expect("yuyv sample");
+        assert_eq!(sample.format, LinuxCameraSampleFormat::Yuyv422);
+        assert_eq!(sample.dimensions, (4, 2));
+        assert_eq!(sample.stride, row);
+        assert_eq!(sample.generation, 4);
+        assert_eq!(sample.processing, processing);
+        assert!(sample.mask.is_none());
+        assert_eq!(
+            &*sample.pixels,
+            &[
+                10, 20, 30, 40, 50, 60, 70, 80, 10, 20, 30, 40, 50, 60, 70, 80
+            ]
+        );
+
+        let mut blurred = packed;
+        assert!(yuyv_overlay_frame(&blurred, 1, 4, processing).is_none());
+        blurred.inner = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, 4, 2);
+        assert!(yuyv_overlay_frame(&blurred, 0, 4, processing).is_none());
+        let heavy = LinuxCameraProcessing {
+            blur: LinuxCameraBlur::Heavy,
+            ..processing
+        };
+        let mut yuyv = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::YUYV422, 4, 2);
+        yuyv.data_mut(0).fill(1);
+        let source = cap_recording::FFmpegVideoFrame {
+            inner: yuyv,
+            timestamp,
+        };
+        assert!(yuyv_overlay_frame(&source, 0, 4, heavy).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn recording_camera_pixels_share_the_preview_image() {
+        let mut frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, 2, 1);
+        frame.data_mut(0)[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let (image, dims) = camera_preview_image(&frame, &mut None, false, None).unwrap();
+
+        let shared = RenderImagePixels(image.clone());
+        let pixels = cap_recording::instant_recording::LinuxCameraPixels::new(shared);
+
+        let preview = image.as_bytes(0).unwrap();
+        assert_eq!(pixels.as_ptr(), preview.as_ptr());
+        assert_eq!(&*pixels, preview);
+        assert_eq!(pixels.len(), dims.0 * dims.1 * 4);
+    }
+
     #[test]
     fn camera_preview_downscales_only_when_blur_requires_it() {
         let frame = ffmpeg::frame::Video::new(ffmpeg::format::Pixel::BGRA, 64, 32);
@@ -2137,4 +2596,26 @@ mod capture_consent_tests {
         send.send(()).unwrap();
         assert_eq!(configure.await.unwrap(), Some(()));
     }
+}
+
+/// Remembers the picture in the app state so the next launch picks it again;
+/// clearing keeps the file listed so the menu can offer it back.
+fn persist_camera_picture(path: Option<std::path::PathBuf>, cx: &mut Context<Feeds>) {
+    cx.background_executor()
+        .spawn(async move {
+            crate::store::update(|state| {
+                state.camera_picture = match (path, state.camera_picture.take()) {
+                    (Some(path), _) => Some(crate::store::CameraPictureChoice {
+                        path,
+                        selected: true,
+                    }),
+                    (None, Some(previous)) => Some(crate::store::CameraPictureChoice {
+                        selected: false,
+                        ..previous
+                    }),
+                    (None, None) => None,
+                };
+            });
+        })
+        .detach();
 }

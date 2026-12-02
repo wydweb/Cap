@@ -464,18 +464,20 @@ async function setupWindowsOnnxRuntime() {
 	const assets = {
 		x86_64: {
 			version: "1.24.2",
-			name: "onnxruntime-win-x64-1.24.2.zip",
+			name: "microsoft.ml.onnxruntime.1.24.2.zip",
+			rid: "win-x64",
 		},
 		aarch64: {
 			version: "1.24.2",
-			name: "onnxruntime-win-arm64-1.24.2.zip",
+			name: "microsoft.ml.onnxruntime.1.24.2.zip",
+			rid: "win-arm64",
 		},
 	};
 	const asset = assets[arch];
 	if (!asset)
 		throw new Error(`Unsupported Windows arch for ONNX Runtime: ${arch}`);
 
-	const url = `https://github.com/microsoft/onnxruntime/releases/download/v${asset.version}/${asset.name}`;
+	const url = `https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${asset.version}/microsoft.ml.onnxruntime.${asset.version}.nupkg`;
 	const archivePath = path.join(targetDir, asset.name);
 	const extractDir = path.join(targetDir, asset.name.replace(/\.zip$/, ""));
 	const outputDir = path.join(targetDir, "native-deps", "onnxruntime", "lib");
@@ -493,15 +495,18 @@ async function setupWindowsOnnxRuntime() {
 		console.log(`Downloaded ${asset.name}`);
 	} else console.log(`Using cached ${asset.name}`);
 
-	if (!(await fileExists(outputPath)) || marker !== asset.name) {
+	if (
+		!(await fileExists(outputPath)) ||
+		marker !== `${asset.name}:${asset.rid}`
+	) {
 		await fs.rm(extractDir, { recursive: true, force: true }).catch(() => {});
 		await exec(
-			`Expand-Archive -Path "${archivePath}" -DestinationPath "${targetDir}" -Force`,
+			`Expand-Archive -Path "${archivePath}" -DestinationPath "${extractDir}" -Force`,
 			{ shell: "powershell.exe" },
 		);
 		await fs.rm(outputDir, { recursive: true, force: true }).catch(() => {});
 		await fs.mkdir(outputDir, { recursive: true });
-		const libDir = path.join(extractDir, "lib");
+		const libDir = path.join(extractDir, "runtimes", asset.rid, "native");
 		const dllNames = (await fs.readdir(libDir)).filter((name) =>
 			name.toLowerCase().endsWith(".dll"),
 		);
@@ -511,7 +516,7 @@ async function setupWindowsOnnxRuntime() {
 		for (const name of dllNames) {
 			await fs.copyFile(path.join(libDir, name), path.join(outputDir, name));
 		}
-		await fs.writeFile(markerPath, asset.name);
+		await fs.writeFile(markerPath, `${asset.name}:${asset.rid}`);
 		console.log("Prepared ONNX Runtime DLLs");
 	} else console.log("Using cached ONNX Runtime DLLs");
 

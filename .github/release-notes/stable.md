@@ -2,6 +2,8 @@
 
 基于 [Cap 官方 0.6.3](https://github.com/CapSoftware/Cap/releases/tag/cap-v0.6.3) 源码构建。
 
+源码基线为 `029aa29a4c1cebf66f585829aef5ff8dbbca908c`。本次重编译仅将 Windows ONNX Runtime 1.24.2 的失效下载地址改为微软 NuGet 同版本包，并调整解压路径。
+
 ### 新功能
 
 - 支持通过文字稿编辑 Studio 录制：删除文字即可剪掉对应视频，也可恢复、搜索和批量删除。

@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: windows-release-${{ github.ref }}
+  group: windows-release-${{ github.ref }}-${{ inputs.release_kind }}
   cancel-in-progress: false
 
 jobs:
@@ -69,6 +69,7 @@ jobs:
 
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
+          "asset_version=$($tag -replace '^cap-v', '')" >> $env:GITHUB_OUTPUT
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@1.88.0
@@ -131,12 +132,12 @@ jobs:
           }
 
           New-Item -ItemType Directory -Path "release-assets" -Force | Out-Null
-          Copy-Item $installer.FullName "release-assets/Cap-${{ steps.metadata.outputs.version }}-windows-x64-setup.exe"
+          Copy-Item $installer.FullName "release-assets/Cap-${{ steps.metadata.outputs.asset_version }}-windows-x64-setup.exe"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Cap-${{ steps.metadata.outputs.version }}-windows-x64
+          name: Cap-${{ steps.metadata.outputs.asset_version }}-windows-x64
           path: release-assets/*.exe
           if-no-files-found: error
 

@@ -8,7 +8,7 @@ use std::{
     fmt::Display,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
-    os::windows::ffi::OsStringExt,
+    os::windows::ffi::{OsStrExt, OsStringExt},
     slice::from_raw_parts,
     sync::{
         OnceLock,
@@ -24,7 +24,7 @@ use windows::Win32::{
         Performance::QueryPerformanceCounter,
     },
 };
-use windows_core::{ComObjectInner, Interface, PWSTR, implement};
+use windows_core::{ComObjectInner, Interface, PCWSTR, PWSTR, implement};
 
 pub fn initialize_mediafoundation() -> windows_core::Result<()> {
     unsafe { CoInitialize(None) }.ok()?;
@@ -157,17 +157,6 @@ impl Device {
         self.media_source.get().ok_or_else(|| E_FAIL.into())
     }
 
-    /// Retires this instance's Media Foundation path for good, releasing the
-    /// device at the driver so another backend can open it. Any cached source
-    /// stays shut down afterwards; only call this when abandoning MF for this
-    /// device.
-    pub fn shutdown(&self) {
-        if let Some(media_source) = self.media_source.get() {
-            let _ = unsafe { media_source.Shutdown() };
-        }
-        let _ = unsafe { self.activate.ShutdownObject() };
-    }
-
     pub fn name(&self) -> windows_core::Result<OsString> {
         unsafe { self.read_allocated_string(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME) }
     }
@@ -199,23 +188,28 @@ impl Device {
             .and_then(|v| get_device_model_id(&v.to_string_lossy()))
     }
 
-    // Returns an iterator of IMFMediaTypes available for this device.
-    // Creates and disposes an IMFSourceReader internally,
-    // so this device must be shut down manually after calling this function.
     pub fn formats(&self) -> windows_core::Result<impl Iterator<Item = IMFMediaType>> {
-        let media_source = self.media_source()?;
+        let id: Vec<u16> = self.id()?.encode_wide().chain([0]).collect();
         let mut stream_index = 0;
 
         let reader = unsafe {
             let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1)?;
-            let attributes =
-                attributes.ok_or_else(|| windows_core::Error::from_hresult(S_FALSE))?;
-            // Media source shuts down on drop if this isn't specified
-            attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1)?;
-            MFCreateSourceReaderFromMediaSource(media_source, &attributes)
-                .map(|inner| SourceReader { inner })
-        }?;
+            MFCreateAttributes(&mut attributes, 2)?;
+            let attributes = attributes.ok_or(E_FAIL)?;
+            attributes.SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+            )?;
+            attributes.SetString(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+                PCWSTR(id.as_ptr()),
+            )?;
+            let source = MFCreateDeviceSource(&attributes)?;
+            // Readers that don't shut down their source can hang on release with vivo virtual cameras.
+            MFCreateSourceReaderFromMediaSource(&source, None).inspect_err(|_| {
+                let _ = source.Shutdown();
+            })?
+        };
 
         Ok(std::iter::from_fn(move || {
             let media_type = unsafe {

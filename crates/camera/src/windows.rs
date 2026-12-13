@@ -25,7 +25,7 @@ impl CameraInfo {
 
         let mut ret = vec![];
 
-        for format in device.into_formats() {
+        for format in device.formats() {
             // Read before `inner` is moved out of `format`.
             let pixel_format = format!("{:?}", format.pixel_format());
             ret.push(Format {

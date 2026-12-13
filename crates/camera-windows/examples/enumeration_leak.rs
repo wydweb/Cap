@@ -45,9 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mf-formats" => {
                 let mut count = 0;
                 for device in cap_camera_mediafoundation::DeviceSourcesIterator::new()? {
-                    let formats = device.formats().map(Iterator::count);
-                    device.shutdown();
-                    format_count += formats?;
+                    format_count += device.formats()?.count();
                     count += 1;
                 }
                 count
@@ -67,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let devices = cap_camera_windows::get_devices()?;
                 let count = devices.len();
                 for device in devices {
-                    format_count += device.into_formats().len();
+                    format_count += device.formats().len();
                 }
                 count
             }

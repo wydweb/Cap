@@ -399,16 +399,6 @@ impl VideoDeviceInfo {
         Ok(res)
     }
 
-    pub fn into_formats(self) -> Vec<VideoFormat> {
-        let formats = self.formats();
-        // Format-only callers own a temporary device. Shut it down after the
-        // reader is dropped without racing a live capture engine's teardown.
-        if let VideoDeviceInfoInner::MediaFoundation { device, .. } = &self.inner {
-            device.shutdown();
-        }
-        formats
-    }
-
     pub fn formats(&self) -> Vec<VideoFormat> {
         match &self.inner {
             VideoDeviceInfoInner::MediaFoundation {
@@ -427,12 +417,6 @@ impl VideoDeviceInfo {
                 if !formats.is_empty() {
                     return formats;
                 }
-
-                // MF yielded nothing for this device, so release it at the
-                // driver: repeated format requests must not accumulate
-                // half-open sources, and exclusive drivers reject
-                // DirectShow's bind while the failed source holds the device.
-                device.shutdown();
 
                 dshow_fallback.as_ref().map(ds_formats).unwrap_or_default()
             }

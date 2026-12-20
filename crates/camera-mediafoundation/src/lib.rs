@@ -8,7 +8,7 @@ use std::{
     fmt::Display,
     mem::MaybeUninit,
     ops::{Deref, DerefMut},
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::ffi::OsStringExt,
     slice::from_raw_parts,
     sync::{
         OnceLock,
@@ -24,7 +24,7 @@ use windows::Win32::{
         Performance::QueryPerformanceCounter,
     },
 };
-use windows_core::{ComObjectInner, Interface, PCWSTR, PWSTR, implement};
+use windows_core::{ComObjectInner, Interface, PWSTR, implement};
 
 pub fn initialize_mediafoundation() -> windows_core::Result<()> {
     unsafe { CoInitialize(None) }.ok()?;
@@ -189,26 +189,29 @@ impl Device {
     }
 
     pub fn formats(&self) -> windows_core::Result<impl Iterator<Item = IMFMediaType>> {
-        let id: Vec<u16> = self.id()?.encode_wide().chain([0]).collect();
         let mut stream_index = 0;
-
+        // A disconnected reader can hang on release on Windows virtual cameras (#5369).
+        // Let the reader shut down a dedicated source, never the cached capture source.
         let reader = unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 2)?;
-            let attributes = attributes.ok_or(E_FAIL)?;
+            let attributes = attributes.ok_or_else(|| windows_core::Error::from_hresult(E_FAIL))?;
             attributes.SetGUID(
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
             )?;
             attributes.SetString(
                 &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
-                PCWSTR(id.as_ptr()),
+                &windows_core::HSTRING::from(self.id()?),
             )?;
             let source = MFCreateDeviceSource(&attributes)?;
-            // Readers that don't shut down their source can hang on release with vivo virtual cameras.
-            MFCreateSourceReaderFromMediaSource(&source, None).inspect_err(|_| {
-                let _ = source.Shutdown();
-            })?
+            match MFCreateSourceReaderFromMediaSource(&source, None) {
+                Ok(inner) => SourceReader { inner },
+                Err(error) => {
+                    let _ = source.Shutdown();
+                    return Err(error);
+                }
+            }
         };
 
         Ok(std::iter::from_fn(move || {
